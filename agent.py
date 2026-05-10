@@ -7,9 +7,9 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
 # ---------- CONFIGURATION (via variables d'environnement) ----------
-TELEGRAM_TOKEN = os.getenv("8535813108:AAFxnghiqH2UQtOJ4WXdWiil3WerF7OLbo0")
-ARTISAN_CHAT_ID = int(os.getenv("7046098151", "0"))
-ANTHROPIC_API_KEY = os.getenv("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")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+ARTISAN_CHAT_ID = int(os.getenv("ARTISAN_CHAT_ID", "0"))
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 
 if not TELEGRAM_TOKEN or not ANTHROPIC_API_KEY or ARTISAN_CHAT_ID == 0:
     print("❌ Variables d'environnement manquantes. Vérifie TELEGRAM_BOT_TOKEN, ARTISAN_CHAT_ID, ANTHROPIC_API_KEY.")
