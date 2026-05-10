@@ -8,7 +8,7 @@ import nest_asyncio
 nest_asyncio.apply()
 
 # ---------- CONFIGURATION ----------
-TELEGRAM_TOKEN = os.getenv("8535813108:AAFxnghiqH2UQtOJ4WXdWiil3WerF7OLbo0")   # ← ton token Telegram
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")   # ← ton token Telegram
 DEVIS_FILE = "devis.json"
 
 MESSAGE_RELANCE = (
