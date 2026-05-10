@@ -1,0 +1,4 @@
+anthropic
+python-telegram-bot
+python-dotenv
+nest-asyncio

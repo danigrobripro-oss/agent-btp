@@ -1,0 +1,23 @@
+[
+  {
+    "client_id": 6251749539,
+    "client_name": "armelle dakoury",
+    "date": "2026-05-09T15:49:38+00:00",
+    "message": "Bonjour je voudrais un devis pour une salle de bain \u00e0 nantes",
+    "relance": true
+  },
+  {
+    "client_id": 6251749539,
+    "client_name": "armelle dakoury",
+    "date": "2026-05-09T16:00:04+00:00",
+    "message": "Slt c'est pour un devis",
+    "relance": true
+  },
+  {
+    "client_id": 6251749539,
+    "client_name": "armelle dakoury",
+    "date": "2026-05-09T16:03:23+00:00",
+    "message": "Puis avoir un devis d\u00e9taill\u00e9 svp",
+    "relance": true
+  }
+]
