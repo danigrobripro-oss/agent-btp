@@ -2,9 +2,24 @@
 import os
 import json
 import asyncio
+import threading
 import anthropic
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+
+# ---------- Mini-serveur HTTP pour empêcher la mise en veille Render ----------
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+def run_health_server():
+    server = HTTPServer(('0.0.0.0', 8000), HealthCheckHandler)
+    server.serve_forever()
+
+threading.Thread(target=run_health_server, daemon=True).start()
 
 # ---------- CONFIGURATION (via variables d'environnement) ----------
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
