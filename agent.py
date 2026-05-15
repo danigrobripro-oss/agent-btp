@@ -12,12 +12,21 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        self.send_header('Content-type', 'text/plain')
         self.end_headers()
-        self.wfile.write(b"OK")
+        self.wfile.write(b"OK - Bot is alive")
+    
+    def log_message(self, format, *args):
+        pass  # Désactive les logs du serveur HTTP
 
 def run_health_server():
-    server = HTTPServer(('0.0.0.0', 8000), HealthCheckHandler)
-    server.serve_forever()
+    try:
+        port = int(os.getenv("PORT", 8000))
+        server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
+        print(f"✅ Serveur HTTP démarré sur le port {port}")
+        server.serve_forever()
+    except Exception as e:
+        print(f"⚠️ Erreur serveur HTTP : {e}")
 
 threading.Thread(target=run_health_server, daemon=True).start()
 
