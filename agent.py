@@ -8,25 +8,18 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
-# ---------- Mini-serveur HTTP pour empêcher la mise en veille Render ----------
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header('Content-type', 'text/plain')
-        self.end_headers()
-        self.wfile.write(b"OK - Bot is alive")
-    
-    def log_message(self, format, *args):
-        pass  # Désactive les logs du serveur HTTP
+# ---------- Mini-serveur HTTP avec Flask pour UptimeRobot ----------
+from flask import Flask
+
+app = Flask(__name__)
+
+@app.route('/')
+def health_check():
+    return "OK - Bot is alive", 200
 
 def run_health_server():
-    try:
-        port = int(os.getenv("PORT", 8000))
-        server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
-        print(f"✅ Serveur HTTP démarré sur le port {port}")
-        server.serve_forever()
-    except Exception as e:
-        print(f"⚠️ Erreur serveur HTTP : {e}")
+    port = int(os.getenv("PORT", 8000))
+    app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
 
 threading.Thread(target=run_health_server, daemon=True).start()
 
