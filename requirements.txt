@@ -1,5 +1,8 @@
-anthropic
-python-telegram-bot
-python-dotenv
-nest-asyncio
-flask
+anthropic>=0.30.0
+python-telegram-bot>=21.0
+python-dotenv>=1.0.0
+flask>=3.0.0
+gunicorn>=22.0.0
+stripe>=8.0.0
+httpx>=0.27.0
+pytz
