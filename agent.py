@@ -96,18 +96,34 @@ def purchase_lead():
 
 @flask_app.route('/stripe-webhook', methods=['POST'])
 def stripe_webhook():
+    import logging
+    logging.basicConfig(level=logging.INFO)
+    logging.info("📡 Requête POST reçue sur /stripe-webhook")
+    logging.info(f"Headers: {request.headers}")
+    
     payload = request.get_data(as_text=True)
+    logging.info(f"Payload brut (100 premiers caractères) : {payload[:100]}")
     sig_header = request.headers.get('Stripe-Signature')
+    
     try:
-        event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
-    except Exception:
-        return '', 400
+        event = stripe.Webhook.construct_event(
+            payload, sig_header, STRIPE_WEBHOOK_SECRET
+        )
+    except ValueError as e:
+        logging.error(f"❌ Payload invalide : {e}")
+        return "Invalid payload", 400
+    except stripe.error.SignatureVerificationError as e:
+        logging.error(f"❌ Signature invalide (vérifie STRIPE_WEBHOOK_SECRET) : {e}")
+        return "Invalid signature", 400
+
+    logging.info(f"✅ Événement reçu : {event['type']} - ID: {event['id']}")
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         lead_id = session['metadata'].get('lead_id')
         artisan_id = session['metadata'].get('artisan_id')
         if lead_id and artisan_id:
             fulfill_lead_purchase(int(lead_id), int(artisan_id), session.get('payment_intent'))
+            logging.info(f"💰 Lead #{lead_id} marqué comme vendu pour artisan #{artisan_id}")
     return '', 200
 
 # ========== ROUTE D'INSCRIPTION ARTISAN (depuis site web) ==========
