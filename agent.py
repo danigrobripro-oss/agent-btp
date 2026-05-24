@@ -5,6 +5,8 @@ import json
 import threading
 import anthropic
 import stripe
+from dotenv import load_dotenv
+load_dotenv()
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify
 from telegram import Update
@@ -28,7 +30,7 @@ from config import (
 # ---------- Configuration ----------
 stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
-ARTISAN_CHAT_ID = int(os.getenv("ARTISAN_CHAT_ID", 0))
+ARTISAN_CHAT_ID = int(os.getenv("7046098151", 0))
 
 # ---------- Base de données ----------
 init_db()
@@ -36,7 +38,7 @@ init_db()
 # ---------- Client Claude ----------
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
-    raise RuntimeError("ANTHROPIC_API_KEY manquante")
+    raise RuntimeError("ANTHROPIC_API_KEY")
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 MODEL_NAME = "claude-3-5-sonnet-20241022"  # ou claude-sonnet-4-20250514
 
