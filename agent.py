@@ -38,9 +38,21 @@ init_db()
 # ---------- Client Claude ----------
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
-    raise RuntimeError("ANTHROPIC_API_KEY")
+    raise RuntimeError("ANTHROPIC_API_KEY manquante")
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 MODEL_NAME = "claude-3-5-sonnet-20241022"  # ou claude-sonnet-4-20250514
+
+# === TEST DE L'API CLAUDE AU DÉMARRAGE ===
+try:
+    test_response = client.messages.create(
+        model=MODEL_NAME,
+        max_tokens=5,
+        messages=[{"role": "user", "content": "ping"}]
+    )
+    print("✅ Claude API OK (test réussi)")
+except Exception as e:
+    print(f"❌ Claude API erreur au démarrage : {e}")
+    # Ne pas interrompre le bot, mais l'erreur sera loggée
 
 # Prompt système – remplacement de Sarah par Bati
 SYSTEM_PROMPT = """Tu es Bati, l'assistant virtuel de BatiFlash (plateforme BTP).
@@ -196,6 +208,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_name = update.effective_user.full_name or "Client"
     print(f"📨 Message de {user_name} (ID {user_id}) : {user_message}")
 
+    # Afficher le début de la clé API pour vérifier qu'elle est chargée
+    print(f"🔑 Clé API Anthropic utilisée : {ANTHROPIC_API_KEY[:20]}...")
+
     # Appel à Claude
     try:
         response = client.messages.create(
@@ -206,7 +221,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         ai_answer = response.content[0].text
     except Exception as e:
-        print(f"❌ Erreur Claude : {e}")
+        import traceback
+        print(f"❌ Erreur Claude détaillée : {e}")
+        traceback.print_exc()
         ai_answer = "⚠️ Problème technique. L'artisan vous rappelle bientôt."
 
     await update.message.reply_text(ai_answer)
