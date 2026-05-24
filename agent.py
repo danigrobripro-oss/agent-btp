@@ -40,7 +40,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY manquante")
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-MODEL_NAME = "claude-3-5-sonnet-20241022"  # ou claude-sonnet-4-20250514
+MODEL_NAME = "claude-sonnet-4-20250514" 
 
 # === TEST DE L'API CLAUDE AU DÉMARRAGE ===
 try:
