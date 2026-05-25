@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-# agent.py – Version optimisée (BatiFlash) avec CORS
+# agent.py – Version finale unifiée (Flask seul, CORS, toutes routes)
 import os
-import json
 import threading
 import anthropic
 import stripe
@@ -9,14 +8,14 @@ from dotenv import load_dotenv
 load_dotenv()
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify
-from flask_cors import CORS  # ← AJOUT
+from flask_cors import CORS
 from telegram import Update
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
     ConversationHandler, ContextTypes
 )
 
-# ---------- Modules internes ----------
+# Modules internes
 from database import (
     init_db, create_lead, append_photos_to_latest_lead, list_available_leads,
     get_artisan_by_token, reserve_lead_for_checkout, fulfill_lead_purchase,
@@ -31,7 +30,6 @@ from config import (
 # ---------- Configuration ----------
 stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
-# CORRECTION : la variable d'environnement doit s'appeler "ARTISAN_CHAT_ID"
 ARTISAN_CHAT_ID = int(os.getenv("ARTISAN_CHAT_ID", 0))
 
 # ---------- Base de données ----------
@@ -42,16 +40,12 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY manquante")
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-MODEL_NAME = "claude-sonnet-4-20250514"
+MODEL_NAME = "claude-sonnet-4-20250514"  # modèle qui fonctionne
 
-# === TEST DE L'API CLAUDE AU DÉMARRAGE ===
+# Test de l'API Claude au démarrage
 try:
-    test_response = client.messages.create(
-        model=MODEL_NAME,
-        max_tokens=5,
-        messages=[{"role": "user", "content": "ping"}]
-    )
-    print("✅ Claude API OK (test réussi)")
+    client.messages.create(model=MODEL_NAME, max_tokens=5, messages=[{"role": "user", "content": "ping"}])
+    print("✅ Claude API OK")
 except Exception as e:
     print(f"❌ Claude API erreur au démarrage : {e}")
 
@@ -65,8 +59,8 @@ Règles :
 
 # ---------- Flask (API Stripe + dashboard) ----------
 flask_app = Flask(__name__)
-# Activation CORS (autorise les requêtes depuis ton site statique)
-CORS(flask_app, origins=["https://batiflash.onrender.com"])  # ← AJOUT
+# Autorise les requêtes depuis ton site statique
+CORS(flask_app, origins=["https://batiflash.onrender.com"])
 flask_app.secret_key = FLASK_SECRET_KEY
 
 @flask_app.route('/')
@@ -101,8 +95,8 @@ def purchase_lead():
                 'quantity': 1,
             }],
             mode='payment',
-            success_url = f"{PUBLIC_BASE_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url = f"{PUBLIC_BASE_URL}/artisan-dashboard.html",
+            success_url=f"{PUBLIC_BASE_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{PUBLIC_BASE_URL}/artisan-dashboard.html",
             metadata={'lead_id': lead_id, 'artisan_id': artisan['id']}
         )
         reserve_lead_for_checkout(lead_id, artisan['id'], checkout_session.id)
@@ -114,35 +108,20 @@ def purchase_lead():
 def stripe_webhook():
     import logging
     logging.basicConfig(level=logging.INFO)
-    logging.info("📡 Requête POST reçue sur /stripe-webhook")
-    logging.info(f"Headers: {request.headers}")
-    
     payload = request.get_data(as_text=True)
-    logging.info(f"Payload brut (100 premiers caractères) : {payload[:100]}")
     sig_header = request.headers.get('Stripe-Signature')
-    
     try:
-        event = stripe.Webhook.construct_event(
-            payload, sig_header, STRIPE_WEBHOOK_SECRET
-        )
-    except ValueError as e:
-        logging.error(f"❌ Payload invalide : {e}")
-        return "Invalid payload", 400
-    except stripe.error.SignatureVerificationError as e:
-        logging.error(f"❌ Signature invalide (vérifie STRIPE_WEBHOOK_SECRET) : {e}")
-        return "Invalid signature", 400
-
-    logging.info(f"✅ Événement reçu : {event['type']} - ID: {event['id']}")
+        event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+    except Exception:
+        return '', 400
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         lead_id = session['metadata'].get('lead_id')
         artisan_id = session['metadata'].get('artisan_id')
         if lead_id and artisan_id:
             fulfill_lead_purchase(int(lead_id), int(artisan_id), session.get('payment_intent'))
-            logging.info(f"💰 Lead #{lead_id} marqué comme vendu pour artisan #{artisan_id}")
     return '', 200
 
-# ========== ROUTE D'INSCRIPTION ARTISAN (depuis site web) ==========
 @flask_app.route('/api/artisan/register', methods=['POST'])
 def register_artisan():
     data = request.get_json()
@@ -150,16 +129,12 @@ def register_artisan():
     email = data.get('email')
     phone = data.get('phone')
     trade = data.get('trade')
-    zone = data.get('zone')
-
     if not name or not email:
         return jsonify({'error': 'Nom et email sont requis'}), 400
-
     existing = get_artisan_by_email(email)
     if existing:
         dashboard_url = f"{PUBLIC_BASE_URL}/artisan-dashboard.html?token={existing['auth_token']}"
-        return jsonify({'error': 'Cet email est déjà inscrit', 'dashboard_url': dashboard_url}), 409
-
+        return jsonify({'error': 'Email déjà inscrit', 'dashboard_url': dashboard_url}), 409
     artisan = create_artisan(
         name=name,
         phone=phone,
@@ -207,8 +182,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_name = update.effective_user.full_name or "Client"
     print(f"📨 Message de {user_name} (ID {user_id}) : {user_message}")
-    print(f"🔑 Clé API Anthropic utilisée : {ANTHROPIC_API_KEY[:20]}...")
 
+    # Appel à Claude
     try:
         response = client.messages.create(
             model=MODEL_NAME,
@@ -218,13 +193,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         ai_answer = response.content[0].text
     except Exception as e:
-        import traceback
-        print(f"❌ Erreur Claude détaillée : {e}")
-        traceback.print_exc()
+        print(f"❌ Erreur Claude : {e}")
         ai_answer = "⚠️ Problème technique. L'artisan vous rappelle bientôt."
 
     await update.message.reply_text(ai_answer)
 
+    # Horodatage corrigé (Europe/Paris)
     try:
         from zoneinfo import ZoneInfo
         now_paris = update.message.date.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Paris"))
@@ -232,6 +206,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
+    # Envoi du résumé à l'artisan (si configuré)
     if ARTISAN_CHAT_ID:
         resume = (
             f"📋 **Nouveau message client**\n"
@@ -245,6 +220,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             print(f"Erreur envoi résumé : {e}")
 
+    # Enregistrement du lead en base
     lead_id = create_lead(
         client_telegram_id=user_id,
         trade_type="Non précisé",
@@ -266,6 +242,7 @@ async def collect_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         append_photos_to_latest_lead(user_id, [file_id])
         await update.message.reply_text("📸 Photo reçue, merci !")
 
+# ---------- Handlers pour l'inscription artisan (Telegram) ----------
 async def artisan_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['artisan_name'] = update.message.text
     await update.message.reply_text("Votre numéro de téléphone professionnel ?")
@@ -302,6 +279,7 @@ async def pro_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.args = ["artisan"]
     return await start(update, context)
 
+# ConversationHandler pour l'inscription artisan via Telegram
 artisan_conv = ConversationHandler(
     entry_points=[CommandHandler("pro", pro_command)],
     states={
@@ -312,6 +290,7 @@ artisan_conv = ConversationHandler(
     fallbacks=[CommandHandler("cancel", cancel)],
 )
 
+# ---------- Lancement du bot ----------
 if __name__ == "__main__":
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
