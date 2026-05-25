@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# agent.py – Version optimisée (BatiFlash)
+# agent.py – Version optimisée (BatiFlash) avec CORS
 import os
 import json
 import threading
@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify
+from flask_cors import CORS  # ← AJOUT
 from telegram import Update
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
@@ -20,7 +21,7 @@ from database import (
     init_db, create_lead, append_photos_to_latest_lead, list_available_leads,
     get_artisan_by_token, reserve_lead_for_checkout, fulfill_lead_purchase,
     get_lead, get_artisan_by_telegram, update_artisan_telegram, create_artisan,
-    get_artisan_by_email                          # ← import ajouté
+    get_artisan_by_email
 )
 from config import (
     TELEGRAM_BOT_TOKEN, PUBLIC_BASE_URL, STRIPE_SECRET_KEY,
@@ -30,7 +31,8 @@ from config import (
 # ---------- Configuration ----------
 stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
-ARTISAN_CHAT_ID = int(os.getenv("7046098151", 0))
+# CORRECTION : la variable d'environnement doit s'appeler "ARTISAN_CHAT_ID"
+ARTISAN_CHAT_ID = int(os.getenv("ARTISAN_CHAT_ID", 0))
 
 # ---------- Base de données ----------
 init_db()
@@ -40,7 +42,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY manquante")
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-MODEL_NAME = "claude-sonnet-4-20250514" 
+MODEL_NAME = "claude-sonnet-4-20250514"
 
 # === TEST DE L'API CLAUDE AU DÉMARRAGE ===
 try:
@@ -52,9 +54,7 @@ try:
     print("✅ Claude API OK (test réussi)")
 except Exception as e:
     print(f"❌ Claude API erreur au démarrage : {e}")
-    # Ne pas interrompre le bot, mais l'erreur sera loggée
 
-# Prompt système – remplacement de Sarah par Bati
 SYSTEM_PROMPT = """Tu es Bati, l'assistant virtuel de BatiFlash (plateforme BTP).
 Règles :
 1. Sois poli et rassurant.
@@ -65,6 +65,8 @@ Règles :
 
 # ---------- Flask (API Stripe + dashboard) ----------
 flask_app = Flask(__name__)
+# Activation CORS (autorise les requêtes depuis ton site statique)
+CORS(flask_app, origins=["https://batiflash.onrender.com"])  # ← AJOUT
 flask_app.secret_key = FLASK_SECRET_KEY
 
 @flask_app.route('/')
@@ -148,7 +150,7 @@ def register_artisan():
     email = data.get('email')
     phone = data.get('phone')
     trade = data.get('trade')
-    zone = data.get('zone')  # non utilisé directement
+    zone = data.get('zone')
 
     if not name or not email:
         return jsonify({'error': 'Nom et email sont requis'}), 400
@@ -183,7 +185,6 @@ threading.Thread(target=run_flask, daemon=True).start()
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0] == "artisan":
-        # Inscription artisan via Telegram (commande /start artisan)
         user = update.effective_user
         existing = get_artisan_by_telegram(user.id)
         if existing:
@@ -196,7 +197,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("👷 Inscription artisan BatiFlash\nQuel est votre nom / raison sociale ?")
         return "ARTISAN_NAME"
     else:
-        # Client normal
         await update.message.reply_text(
             "👋 Bonjour ! Je suis Bati, l'assistant BatiFlash.\nDécrivez votre besoin (type de travaux, localisation, urgence, budget)."
         )
@@ -207,11 +207,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_name = update.effective_user.full_name or "Client"
     print(f"📨 Message de {user_name} (ID {user_id}) : {user_message}")
-
-    # Afficher le début de la clé API pour vérifier qu'elle est chargée
     print(f"🔑 Clé API Anthropic utilisée : {ANTHROPIC_API_KEY[:20]}...")
 
-    # Appel à Claude
     try:
         response = client.messages.create(
             model=MODEL_NAME,
@@ -228,16 +225,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(ai_answer)
 
-    # Horodatage corrigé (Europe/Paris)
     try:
         from zoneinfo import ZoneInfo
         now_paris = update.message.date.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Paris"))
     except ImportError:
-        # Fallback si zoneinfo absent (Python < 3.9)
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
-    # Résumé pour l'artisan (si un ID est configuré)
     if ARTISAN_CHAT_ID:
         resume = (
             f"📋 **Nouveau message client**\n"
@@ -251,10 +245,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             print(f"Erreur envoi résumé : {e}")
 
-    # Enregistrement du lead dans SQLite (toujours)
     lead_id = create_lead(
         client_telegram_id=user_id,
-        trade_type="Non précisé",   # pourrait être amélioré avec une reconnaissance plus fine
+        trade_type="Non précisé",
         location_city=None,
         budget_min=None,
         budget_max=None,
@@ -273,7 +266,6 @@ async def collect_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         append_photos_to_latest_lead(user_id, [file_id])
         await update.message.reply_text("📸 Photo reçue, merci !")
 
-# ---------- Handlers pour l'inscription artisan via Telegram ----------
 async def artisan_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['artisan_name'] = update.message.text
     await update.message.reply_text("Votre numéro de téléphone professionnel ?")
@@ -307,11 +299,9 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 async def pro_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Commande /pro → lance l'inscription artisan
     context.args = ["artisan"]
     return await start(update, context)
 
-# ---------- ConversationHandler pour l'inscription artisan ----------
 artisan_conv = ConversationHandler(
     entry_points=[CommandHandler("pro", pro_command)],
     states={
@@ -322,12 +312,12 @@ artisan_conv = ConversationHandler(
     fallbacks=[CommandHandler("cancel", cancel)],
 )
 
-# ---------- Lancement du bot ----------
 if __name__ == "__main__":
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(artisan_conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
-    print("🚀 Bot BatiFlash démarré (Claude + SQLite + Stripe)")
+    print("🚀 Bot BatiFlash démarré (Claude + SQLite + Stripe + CORS)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+    
