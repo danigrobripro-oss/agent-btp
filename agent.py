@@ -68,14 +68,25 @@ def get_artisan_from_request():
     token = None
     # 1. Depuis l'en-tête Authorization
     auth_header = request.headers.get('Authorization', '')
+    print(f"🔍 Headers reçus : Authorization = {auth_header[:50] if auth_header else 'absent'}")
     if auth_header.startswith('Bearer '):
         token = auth_header[7:]
+        print(f"🔑 Token extrait de l'en-tête : {token[:20]}...")
     # 2. Depuis l'URL (paramètre 'token')
     if not token:
         token = request.args.get('token')
+        if token:
+            print(f"🔑 Token extrait de l'URL : {token[:20]}...")
+        else:
+            print("❌ Aucun token trouvé dans l'URL")
     if not token:
+        print("❌ Aucun token trouvé")
         return None
     artisan = get_artisan_by_token(token)
+    if artisan:
+        print(f"✅ Artisan trouvé : {artisan['name']} (id {artisan['id']})")
+    else:
+        print(f"❌ Artisan non trouvé pour ce token")
     return artisan
 
 @flask_app.route('/')
@@ -87,14 +98,23 @@ def api_available_leads():
     leads = list_available_leads()
     return jsonify(leads)
 
+@flask_app.route('/api/artisan/me')
+def artisan_me():
+    artisan = get_artisan_from_request()
+    if not artisan:
+        return jsonify({'error': 'Non autorisé'}), 401
+    return jsonify({'id': artisan['id'], 'name': artisan['name'], 'email': artisan['email']})
+
 @flask_app.route('/api/leads/purchase', methods=['POST'])
 def purchase_lead():
+    print("📡 Appel à /api/leads/purchase")
     artisan = get_artisan_from_request()
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
 
     data = request.get_json()
     lead_id = data.get('lead_id')
+    print(f"Lead ID reçu : {lead_id}")
     lead = get_lead(lead_id)
     if not lead or lead['status'] != 'available':
         return jsonify({'error': 'Lead non disponible'}), 400
