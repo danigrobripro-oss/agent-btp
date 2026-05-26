@@ -40,7 +40,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY manquante")
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-MODEL_NAME = "claude-sonnet-4-20250514"  # modèle qui fonctionne
+MODEL_NAME = "claude-sonnet-4-20250514"
 
 # Test de l'API Claude au démarrage
 try:
@@ -59,9 +59,24 @@ Règles :
 
 # ---------- Flask (API Stripe + dashboard) ----------
 flask_app = Flask(__name__)
-# Autorise les requêtes depuis ton site statique
 CORS(flask_app, origins=["https://batiflash.onrender.com"])
 flask_app.secret_key = FLASK_SECRET_KEY
+
+# ---------- Fonction utilitaire pour extraire l'artisan depuis la requête ----------
+def get_artisan_from_request():
+    """Extrait le token (header Bearer ou paramètre ?token=) et retourne l'artisan."""
+    token = None
+    # 1. Depuis l'en-tête Authorization
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer '):
+        token = auth_header[7:]
+    # 2. Depuis l'URL (paramètre 'token')
+    if not token:
+        token = request.args.get('token')
+    if not token:
+        return None
+    artisan = get_artisan_by_token(token)
+    return artisan
 
 @flask_app.route('/')
 def health():
@@ -74,15 +89,16 @@ def api_available_leads():
 
 @flask_app.route('/api/leads/purchase', methods=['POST'])
 def purchase_lead():
-    data = request.get_json()
-    lead_id = data.get('lead_id')
-    artisan_token = request.headers.get('Authorization', '').replace('Bearer ', '')
-    artisan = get_artisan_by_token(artisan_token)
+    artisan = get_artisan_from_request()
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
+
+    data = request.get_json()
+    lead_id = data.get('lead_id')
     lead = get_lead(lead_id)
     if not lead or lead['status'] != 'available':
         return jsonify({'error': 'Lead non disponible'}), 400
+
     try:
         checkout_session = stripe.checkout.Session.create(
             payment_method_types=['card'],
@@ -299,4 +315,3 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
     print("🚀 Bot BatiFlash démarré (Claude + SQLite + Stripe + CORS)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
-    
