@@ -32,6 +32,9 @@ stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
 ARTISAN_CHAT_ID = int(os.getenv("ARTISAN_CHAT_ID", 0))
 
+# ---------- URL du frontend (site statique) ----------
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://batiflash.onrender.com")
+
 # ---------- Base de données ----------
 init_db()
 
@@ -131,8 +134,8 @@ def purchase_lead():
                 'quantity': 1,
             }],
             mode='payment',
-            success_url=f"{PUBLIC_BASE_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url=f"{PUBLIC_BASE_URL}/artisan-dashboard.html",
+            success_url=f"{FRONTEND_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{FRONTEND_URL}/artisan-dashboard.html",
             metadata={'lead_id': lead_id, 'artisan_id': artisan['id']}
         )
         reserve_lead_for_checkout(lead_id, artisan['id'], checkout_session.id)
@@ -169,7 +172,7 @@ def register_artisan():
         return jsonify({'error': 'Nom et email sont requis'}), 400
     existing = get_artisan_by_email(email)
     if existing:
-        dashboard_url = f"{PUBLIC_BASE_URL}/artisan-dashboard.html?token={existing['auth_token']}"
+        dashboard_url = f"{FRONTEND_URL}/artisan-dashboard.html?token={existing['auth_token']}"
         return jsonify({'error': 'Email déjà inscrit', 'dashboard_url': dashboard_url}), 409
     artisan = create_artisan(
         name=name,
@@ -178,7 +181,7 @@ def register_artisan():
         telegram_user_id=None,
         telegram_chat_id=None
     )
-    dashboard_url = f"{PUBLIC_BASE_URL}/artisan-dashboard.html?token={artisan['auth_token']}"
+    dashboard_url = f"{FRONTEND_URL}/artisan-dashboard.html?token={artisan['auth_token']}"
     return jsonify({
         'success': True,
         'dashboard_url': dashboard_url,
@@ -201,7 +204,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if existing:
             update_artisan_telegram(existing["id"], user.id, update.effective_chat.id)
             await update.message.reply_text(
-                f"Bienvenue {existing['name']} ! Votre espace pro : {PUBLIC_BASE_URL}/artisan-dashboard.html?token={existing['auth_token']}"
+                f"Bienvenue {existing['name']} ! Votre espace pro : {FRONTEND_URL}/artisan-dashboard.html?token={existing['auth_token']}"
             )
             return ConversationHandler.END
         context.user_data['artisan_reg'] = True
@@ -301,7 +304,7 @@ async def artisan_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
         telegram_chat_id=chat.id
     )
     await update.message.reply_text(
-        f"✅ Inscription réussie !\nVotre espace pro : {PUBLIC_BASE_URL}/artisan-dashboard.html?token={artisan['auth_token']}"
+        f"✅ Inscription réussie !\nVotre espace pro : {FRONTEND_URL}/artisan-dashboard.html?token={artisan['auth_token']}"
     )
     context.user_data.clear()
     return ConversationHandler.END
