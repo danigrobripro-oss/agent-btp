@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# agent.py – Version finale unifiée (Flask seul, CORS, toutes routes)
+# agent.py – Version finale (avec FRONTEND_URL direct)
 import os
 import threading
 import anthropic
@@ -45,7 +45,6 @@ if not ANTHROPIC_API_KEY:
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 MODEL_NAME = "claude-sonnet-4-20250514"
 
-# Test de l'API Claude au démarrage
 try:
     client.messages.create(model=MODEL_NAME, max_tokens=5, messages=[{"role": "user", "content": "ping"}])
     print("✅ Claude API OK")
@@ -60,37 +59,21 @@ Règles :
 4. Pour un devis, propose un créneau de rappel ou envoi de photos.
 5. Réponds en français, concis, sans balises."""
 
-# ---------- Flask (API Stripe + dashboard) ----------
+# ---------- Flask ----------
 flask_app = Flask(__name__)
 CORS(flask_app, origins=["https://batiflash.onrender.com"])
 flask_app.secret_key = FLASK_SECRET_KEY
 
-# ---------- Fonction utilitaire pour extraire l'artisan depuis la requête ----------
 def get_artisan_from_request():
-    """Extrait le token (header Bearer ou paramètre ?token=) et retourne l'artisan."""
     token = None
-    # 1. Depuis l'en-tête Authorization
     auth_header = request.headers.get('Authorization', '')
-    print(f"🔍 Headers reçus : Authorization = {auth_header[:50] if auth_header else 'absent'}")
     if auth_header.startswith('Bearer '):
         token = auth_header[7:]
-        print(f"🔑 Token extrait de l'en-tête : {token[:20]}...")
-    # 2. Depuis l'URL (paramètre 'token')
     if not token:
         token = request.args.get('token')
-        if token:
-            print(f"🔑 Token extrait de l'URL : {token[:20]}...")
-        else:
-            print("❌ Aucun token trouvé dans l'URL")
     if not token:
-        print("❌ Aucun token trouvé")
         return None
-    artisan = get_artisan_by_token(token)
-    if artisan:
-        print(f"✅ Artisan trouvé : {artisan['name']} (id {artisan['id']})")
-    else:
-        print(f"❌ Artisan non trouvé pour ce token")
-    return artisan
+    return get_artisan_by_token(token)
 
 @flask_app.route('/')
 def health():
@@ -110,14 +93,12 @@ def artisan_me():
 
 @flask_app.route('/api/leads/purchase', methods=['POST'])
 def purchase_lead():
-    print("📡 Appel à /api/leads/purchase")
     artisan = get_artisan_from_request()
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
 
     data = request.get_json()
     lead_id = data.get('lead_id')
-    print(f"Lead ID reçu : {lead_id}")
     lead = get_lead(lead_id)
     if not lead or lead['status'] != 'available':
         return jsonify({'error': 'Lead non disponible'}), 400
@@ -189,13 +170,13 @@ def register_artisan():
         'message': 'Inscription réussie'
     })
 
-# ---------- Lancement du serveur Flask dans un thread ----------
+# ---------- Lancement du serveur Flask ----------
 def run_flask():
     flask_app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
 
 threading.Thread(target=run_flask, daemon=True).start()
 
-# ---------- Fonctions du bot Telegram ----------
+# ---------- Bot Telegram ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0] == "artisan":
@@ -222,7 +203,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_name = update.effective_user.full_name or "Client"
     print(f"📨 Message de {user_name} (ID {user_id}) : {user_message}")
 
-    # Appel à Claude
     try:
         response = client.messages.create(
             model=MODEL_NAME,
@@ -237,7 +217,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(ai_answer)
 
-    # Horodatage corrigé (Europe/Paris)
     try:
         from zoneinfo import ZoneInfo
         now_paris = update.message.date.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Paris"))
@@ -245,7 +224,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
-    # Envoi du résumé à l'artisan (si configuré)
     if ARTISAN_CHAT_ID:
         resume = (
             f"📋 **Nouveau message client**\n"
@@ -259,7 +237,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             print(f"Erreur envoi résumé : {e}")
 
-    # Enregistrement du lead en base
     lead_id = create_lead(
         client_telegram_id=user_id,
         trade_type="Non précisé",
@@ -281,7 +258,6 @@ async def collect_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         append_photos_to_latest_lead(user_id, [file_id])
         await update.message.reply_text("📸 Photo reçue, merci !")
 
-# ---------- Handlers pour l'inscription artisan (Telegram) ----------
 async def artisan_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['artisan_name'] = update.message.text
     await update.message.reply_text("Votre numéro de téléphone professionnel ?")
@@ -318,7 +294,6 @@ async def pro_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.args = ["artisan"]
     return await start(update, context)
 
-# ConversationHandler pour l'inscription artisan via Telegram
 artisan_conv = ConversationHandler(
     entry_points=[CommandHandler("pro", pro_command)],
     states={
@@ -329,7 +304,6 @@ artisan_conv = ConversationHandler(
     fallbacks=[CommandHandler("cancel", cancel)],
 )
 
-# ---------- Lancement du bot ----------
 if __name__ == "__main__":
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
