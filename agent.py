@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# agent.py – Version finale (avec FRONTEND_URL direct)
+# agent.py – Version finale avec abonnement + leads unitaires
 import os
 import threading
 import anthropic
@@ -15,24 +15,20 @@ from telegram.ext import (
     ConversationHandler, ContextTypes
 )
 
-# Modules internes
 from database import (
     init_db, create_lead, append_photos_to_latest_lead, list_available_leads,
     get_artisan_by_token, reserve_lead_for_checkout, fulfill_lead_purchase,
     get_lead, get_artisan_by_telegram, update_artisan_telegram, create_artisan,
-    get_artisan_by_email
+    get_artisan_by_email, get_active_subscribers, update_subscription_status
 )
 from config import (
     TELEGRAM_BOT_TOKEN, PUBLIC_BASE_URL, STRIPE_SECRET_KEY,
-    STRIPE_WEBHOOK_SECRET, FLASK_SECRET_KEY
+    STRIPE_WEBHOOK_SECRET, FLASK_SECRET_KEY, STRIPE_SUBSCRIPTION_PRICE_ID
 )
 
 # ---------- Configuration ----------
 stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
-ARTISAN_CHAT_ID = int(os.getenv("ARTISAN_CHAT_ID", 0))
-
-# ---------- URL du frontend (site statique) ----------
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://batiflash.onrender.com")
 
 # ---------- Base de données ----------
@@ -124,6 +120,34 @@ def purchase_lead():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+@flask_app.route('/api/artisan/subscribe', methods=['POST'])
+def subscribe():
+    artisan = get_artisan_from_request()
+    if not artisan:
+        return jsonify({'error': 'Non autorisé'}), 401
+    try:
+        checkout_session = stripe.checkout.Session.create(
+            payment_method_types=['card'],
+            line_items=[{
+                'price': STRIPE_SUBSCRIPTION_PRICE_ID,
+                'quantity': 1,
+            }],
+            mode='subscription',
+            success_url=f"{FRONTEND_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{FRONTEND_URL}/artisan-dashboard.html",
+            metadata={'artisan_id': artisan['id']}
+        )
+        return jsonify({'sessionId': checkout_session.id, 'url': checkout_session.url})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@flask_app.route('/api/artisan/subscription/status', methods=['GET'])
+def subscription_status():
+    artisan = get_artisan_from_request()
+    if not artisan:
+        return jsonify({'error': 'Non autorisé'}), 401
+    return jsonify({'active': bool(artisan.get('subscription_active', 0))})
+
 @flask_app.route('/stripe-webhook', methods=['POST'])
 def stripe_webhook():
     import logging
@@ -134,12 +158,25 @@ def stripe_webhook():
         event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
     except Exception:
         return '', 400
+
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
-        lead_id = session['metadata'].get('lead_id')
-        artisan_id = session['metadata'].get('artisan_id')
-        if lead_id and artisan_id:
-            fulfill_lead_purchase(int(lead_id), int(artisan_id), session.get('payment_intent'))
+        if session.get('mode') == 'subscription':
+            artisan_id = session['metadata'].get('artisan_id')
+            if artisan_id:
+                update_subscription_status(int(artisan_id), True, session.get('subscription'))
+        elif session.get('mode') == 'payment':
+            lead_id = session['metadata'].get('lead_id')
+            artisan_id = session['metadata'].get('artisan_id')
+            if lead_id and artisan_id:
+                fulfill_lead_purchase(int(lead_id), int(artisan_id), session.get('payment_intent'))
+    elif event['type'] == 'customer.subscription.deleted':
+        sub = event['data']['object']
+        from database import get_db
+        with get_db() as conn:
+            row = conn.execute("SELECT id FROM artisans WHERE stripe_subscription_id = ?", (sub['id'],)).fetchone()
+            if row:
+                update_subscription_status(row['id'], False)
     return '', 200
 
 @flask_app.route('/api/artisan/register', methods=['POST'])
@@ -224,19 +261,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
-    if ARTISAN_CHAT_ID:
-        resume = (
-            f"📋 **Nouveau message client**\n"
-            f"👤 Client : {user_name} (ID: {user_id})\n"
-            f"💬 Message : {user_message}\n"
-            f"🤖 Réponse Bati : {ai_answer}\n"
-            f"🕒 {horodatage}"
-        )
+    # Envoi à tous les artisans abonnés
+    resume = (
+        f"📋 **Nouveau message client**\n"
+        f"👤 Client : {user_name} (ID: {user_id})\n"
+        f"💬 Message : {user_message}\n"
+        f"🤖 Réponse Bati : {ai_answer}\n"
+        f"🕒 {horodatage}"
+    )
+    for chat_id in get_active_subscribers():
         try:
-            await context.bot.send_message(chat_id=ARTISAN_CHAT_ID, text=resume)
+            await context.bot.send_message(chat_id=chat_id, text=resume)
         except Exception as e:
-            print(f"Erreur envoi résumé : {e}")
+            print(f"Erreur envoi résumé à {chat_id} : {e}")
 
+    # Enregistrement du lead
     lead_id = create_lead(
         client_telegram_id=user_id,
         trade_type="Non précisé",
@@ -310,5 +349,5 @@ if __name__ == "__main__":
     app.add_handler(artisan_conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
-    print("🚀 Bot BatiFlash démarré (Claude + SQLite + Stripe + CORS)")
+    print("🚀 Bot BatiFlash démarré (Claude + SQLite + Stripe + Abonnement)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
