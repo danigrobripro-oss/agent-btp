@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# agent.py – Version finale avec abonnement + leads unitaires
+# agent.py – Version finale avec abonnement + leads unitaires + logs debug
 import os
 import threading
 import anthropic
@@ -31,7 +31,6 @@ stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://batiflash.onrender.com")
 
-# ---------- Base de données ----------
 init_db()
 
 # ---------- Client Claude ----------
@@ -63,13 +62,24 @@ flask_app.secret_key = FLASK_SECRET_KEY
 def get_artisan_from_request():
     token = None
     auth_header = request.headers.get('Authorization', '')
+    print(f"🔍 Headers Authorization: {auth_header[:50] if auth_header else 'absent'}")
     if auth_header.startswith('Bearer '):
         token = auth_header[7:]
+        print(f"🔑 Token extrait du header: {token[:20]}...")
     if not token:
         token = request.args.get('token')
+        if token:
+            print(f"🔑 Token extrait de l'URL: {token[:20]}...")
+        else:
+            print("❌ Aucun token trouvé ni dans header ni dans URL")
     if not token:
         return None
-    return get_artisan_by_token(token)
+    artisan = get_artisan_by_token(token)
+    if artisan:
+        print(f"✅ Artisan trouvé: {artisan['name']} (id {artisan['id']})")
+    else:
+        print(f"❌ Artisan non trouvé pour ce token")
+    return artisan
 
 @flask_app.route('/')
 def health():
@@ -89,14 +99,18 @@ def artisan_me():
 
 @flask_app.route('/api/leads/purchase', methods=['POST'])
 def purchase_lead():
+    print("📡 Requête POST /api/leads/purchase reçue")
     artisan = get_artisan_from_request()
     if not artisan:
+        print("❌ Aucun artisan authentifié")
         return jsonify({'error': 'Non autorisé'}), 401
 
     data = request.get_json()
     lead_id = data.get('lead_id')
+    print(f"Lead ID reçu: {lead_id}")
     lead = get_lead(lead_id)
     if not lead or lead['status'] != 'available':
+        print(f"Lead non disponible: {lead_id}")
         return jsonify({'error': 'Lead non disponible'}), 400
 
     try:
@@ -116,8 +130,10 @@ def purchase_lead():
             metadata={'lead_id': lead_id, 'artisan_id': artisan['id']}
         )
         reserve_lead_for_checkout(lead_id, artisan['id'], checkout_session.id)
+        print(f"✅ Session Stripe créée: {checkout_session.id}")
         return jsonify({'sessionId': checkout_session.id, 'url': checkout_session.url})
     except Exception as e:
+        print(f"❌ Erreur Stripe: {e}")
         return jsonify({'error': str(e)}), 500
 
 @flask_app.route('/api/artisan/subscribe', methods=['POST'])
@@ -213,7 +229,7 @@ def run_flask():
 
 threading.Thread(target=run_flask, daemon=True).start()
 
-# ---------- Bot Telegram ----------
+# ---------- Bot Telegram (inchangé, gardé intact) ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0] == "artisan":
@@ -261,7 +277,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
-    # Envoi à tous les artisans abonnés
     resume = (
         f"📋 **Nouveau message client**\n"
         f"👤 Client : {user_name} (ID: {user_id})\n"
@@ -275,7 +290,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             print(f"Erreur envoi résumé à {chat_id} : {e}")
 
-    # Enregistrement du lead
     lead_id = create_lead(
         client_telegram_id=user_id,
         trade_type="Non précisé",
