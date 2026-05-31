@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# agent.py – Version finale avec abonnement + leads unitaires + logs debug
+# agent.py – Version finale avec abonnement + leads unitaires + Twilio (appels manqués)
 import os
 import threading
 import anthropic
@@ -14,6 +14,10 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
     ConversationHandler, ContextTypes
 )
+
+# Twilio
+from twilio.rest import Client as TwilioClient
+from twilio.twiml.voice_response import VoiceResponse
 
 from database import (
     init_db, create_lead, append_photos_to_latest_lead, list_available_leads,
@@ -31,6 +35,13 @@ stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://batiflash.onrender.com")
 
+# Twilio configuration
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
+TWILIO_PHONE_NUMBER = os.getenv("TWILIO_PHONE_NUMBER")
+twilio_client = TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN else None
+
+# ---------- Base de données ----------
 init_db()
 
 # ---------- Client Claude ----------
@@ -62,17 +73,15 @@ flask_app.secret_key = FLASK_SECRET_KEY
 def get_artisan_from_request():
     token = None
     auth_header = request.headers.get('Authorization', '')
-    print(f"🔍 Headers Authorization: {auth_header[:50] if auth_header else 'absent'}")
     if auth_header.startswith('Bearer '):
         token = auth_header[7:]
-        print(f"🔑 Token extrait du header: {token[:20]}...")
+        print(f"🔑 Token trouvé dans Authorization header: {token[:20]}...")
     if not token:
         token = request.args.get('token')
         if token:
-            print(f"🔑 Token extrait de l'URL: {token[:20]}...")
-        else:
-            print("❌ Aucun token trouvé ni dans header ni dans URL")
+            print(f"🔑 Token trouvé dans URL param: {token[:20]}...")
     if not token:
+        print("❌ Aucun token trouvé")
         return None
     artisan = get_artisan_by_token(token)
     if artisan:
@@ -99,18 +108,15 @@ def artisan_me():
 
 @flask_app.route('/api/leads/purchase', methods=['POST'])
 def purchase_lead():
-    print("📡 Requête POST /api/leads/purchase reçue")
+    print("📡 Appel à /api/leads/purchase")
     artisan = get_artisan_from_request()
     if not artisan:
-        print("❌ Aucun artisan authentifié")
         return jsonify({'error': 'Non autorisé'}), 401
 
     data = request.get_json()
     lead_id = data.get('lead_id')
-    print(f"Lead ID reçu: {lead_id}")
     lead = get_lead(lead_id)
     if not lead or lead['status'] != 'available':
-        print(f"Lead non disponible: {lead_id}")
         return jsonify({'error': 'Lead non disponible'}), 400
 
     try:
@@ -130,10 +136,8 @@ def purchase_lead():
             metadata={'lead_id': lead_id, 'artisan_id': artisan['id']}
         )
         reserve_lead_for_checkout(lead_id, artisan['id'], checkout_session.id)
-        print(f"✅ Session Stripe créée: {checkout_session.id}")
         return jsonify({'sessionId': checkout_session.id, 'url': checkout_session.url})
     except Exception as e:
-        print(f"❌ Erreur Stripe: {e}")
         return jsonify({'error': str(e)}), 500
 
 @flask_app.route('/api/artisan/subscribe', methods=['POST'])
@@ -223,13 +227,38 @@ def register_artisan():
         'message': 'Inscription réussie'
     })
 
+# ========== TWILIO : GESTION DES APPELS MANQUÉS ==========
+@flask_app.route('/voice/missed', methods=['POST'])
+def handle_missed_call():
+    """Reçoit les webhooks d'appel manqué de Twilio et envoie un SMS."""
+    from_number = request.form.get('From')
+    print(f"📞 Appel manqué de {from_number}")
+
+    if twilio_client and TWILIO_PHONE_NUMBER and from_number:
+        try:
+            message = twilio_client.messages.create(
+                body="Bonjour, vous avez tenté de joindre un artisan. Décrivez votre besoin par SMS ou via Telegram : https://t.me/my_artisan_bot",
+                from_=TWILIO_PHONE_NUMBER,
+                to=from_number
+            )
+            print(f"✅ SMS envoyé à {from_number}, SID: {message.sid}")
+        except Exception as e:
+            print(f"❌ Erreur envoi SMS : {e}")
+    else:
+        print("❌ Twilio non configuré (variables manquantes)")
+
+    # Réponse XML Twilio (obligatoire)
+    response = VoiceResponse()
+    response.hangup()
+    return str(response), 200, {'Content-Type': 'text/xml'}
+
 # ---------- Lancement du serveur Flask ----------
 def run_flask():
     flask_app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
 
 threading.Thread(target=run_flask, daemon=True).start()
 
-# ---------- Bot Telegram (inchangé, gardé intact) ----------
+# ---------- Bot Telegram ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0] == "artisan":
@@ -277,6 +306,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
+    # Envoi à tous les artisans abonnés
     resume = (
         f"📋 **Nouveau message client**\n"
         f"👤 Client : {user_name} (ID: {user_id})\n"
@@ -290,6 +320,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             print(f"Erreur envoi résumé à {chat_id} : {e}")
 
+    # Enregistrement du lead
     lead_id = create_lead(
         client_telegram_id=user_id,
         trade_type="Non précisé",
@@ -363,5 +394,5 @@ if __name__ == "__main__":
     app.add_handler(artisan_conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
-    print("🚀 Bot BatiFlash démarré (Claude + SQLite + Stripe + Abonnement)")
+    print("🚀 Bot BatiFlash démarré (Claude + SQLite + Stripe + Abonnement + Twilio)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
