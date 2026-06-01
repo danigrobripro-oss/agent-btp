@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# agent.py – BatiSwift avec Infobip (SMS + WhatsApp)
+# agent.py – BatiSwift complet : appels, SMS, WhatsApp, Claude, Stripe, relance
 import os
 import threading
 import anthropic
@@ -16,89 +16,69 @@ from telegram.ext import (
     ConversationHandler, ContextTypes
 )
 
+# Modules internes
 from database import (
     init_db, create_lead, append_photos_to_latest_lead, list_available_leads,
     get_artisan_by_token, reserve_lead_for_checkout, fulfill_lead_purchase,
     get_lead, get_artisan_by_telegram, update_artisan_telegram, create_artisan,
-    get_artisan_by_email, get_active_subscribers, update_subscription_status
+    get_artisan_by_email, get_active_subscribers, update_subscription_status,
+    get_db  # pour les relances
 )
 from config import (
     TELEGRAM_BOT_TOKEN, PUBLIC_BASE_URL, STRIPE_SECRET_KEY,
     STRIPE_WEBHOOK_SECRET, FLASK_SECRET_KEY, STRIPE_SUBSCRIPTION_PRICE_ID
 )
 
-# ---------- Configuration Infobip ----------
+# ---------- Infobip ----------
 INFOBIP_API_KEY = os.getenv("INFOBIP_API_KEY")
 INFOBIP_BASE_URL = os.getenv("INFOBIP_BASE_URL")
 INFOBIP_SENDER_SMS = os.getenv("INFOBIP_SENDER_SMS", "BatiSwift")
 INFOBIP_SENDER_WHATSAPP = os.getenv("INFOBIP_SENDER_WHATSAPP")
 
-def send_sms_client(to_number: str, message: str) -> dict:
-    """
-    Envoie un SMS via Infobip.
-    to_number : numéro international (ex: +33612345678)
-    message : texte du SMS
-    """
+def send_sms(to_number: str, message: str) -> dict:
+    """Envoie un SMS via Infobip."""
     if not INFOBIP_API_KEY or not INFOBIP_BASE_URL:
-        print("❌ Infobip non configuré (clés manquantes)")
+        print("❌ Infobip non configuré")
         return {"error": "Infobip non configuré"}
     url = f"{INFOBIP_BASE_URL}/sms/2/text/advanced"
     payload = {
-        "messages": [
-            {
-                "from": INFOBIP_SENDER_SMS,
-                "destinations": [{"to": to_number}],
-                "text": message
-            }
-        ]
+        "messages": [{
+            "from": INFOBIP_SENDER_SMS,
+            "destinations": [{"to": to_number}],
+            "text": message
+        }]
     }
-    headers = {
-        "Authorization": f"App {INFOBIP_API_KEY}",
-        "Content-Type": "application/json",
-        "Accept": "application/json"
-    }
+    headers = {"Authorization": f"App {INFOBIP_API_KEY}", "Content-Type": "application/json"}
     try:
-        response = requests.post(url, json=payload, headers=headers, timeout=10)
-        response.raise_for_status()
+        r = requests.post(url, json=payload, headers=headers, timeout=10)
+        r.raise_for_status()
         print(f"✅ SMS envoyé à {to_number}")
-        return response.json()
+        return r.json()
     except Exception as e:
-        print(f"❌ Erreur envoi SMS : {e}")
+        print(f"❌ Erreur SMS : {e}")
         return {"error": str(e)}
 
-def send_whatsapp_artisan(to_number: str, summary_text: str) -> dict:
-    """
-    Envoie un message WhatsApp via Infobip.
-    to_number : numéro WhatsApp de l'artisan (au format international)
-    summary_text : texte du résumé
-    """
+def send_whatsapp(to_number: str, text: str) -> dict:
+    """Envoie un message WhatsApp via Infobip."""
     if not INFOBIP_API_KEY or not INFOBIP_BASE_URL or not INFOBIP_SENDER_WHATSAPP:
-        print("❌ Infobip WhatsApp non configuré")
-        return {"error": "Infobip WhatsApp non configuré"}
+        print("❌ WhatsApp non configuré")
+        return {"error": "WhatsApp non configuré"}
     url = f"{INFOBIP_BASE_URL}/whatsapp/1/message/text"
-    payload = {
-        "from": INFOBIP_SENDER_WHATSAPP,
-        "to": to_number,
-        "text": summary_text
-    }
-    headers = {
-        "Authorization": f"App {INFOBIP_API_KEY}",
-        "Content-Type": "application/json",
-        "Accept": "application/json"
-    }
+    payload = {"from": INFOBIP_SENDER_WHATSAPP, "to": to_number, "text": text}
+    headers = {"Authorization": f"App {INFOBIP_API_KEY}", "Content-Type": "application/json"}
     try:
-        response = requests.post(url, json=payload, headers=headers, timeout=10)
-        response.raise_for_status()
+        r = requests.post(url, json=payload, headers=headers, timeout=10)
+        r.raise_for_status()
         print(f"✅ WhatsApp envoyé à {to_number}")
-        return response.json()
+        return r.json()
     except Exception as e:
-        print(f"❌ Erreur envoi WhatsApp : {e}")
+        print(f"❌ Erreur WhatsApp : {e}")
         return {"error": str(e)}
 
-# ---------- Configuration Stripe & Flask ----------
+# ---------- Stripe & Flask ----------
 stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
-FRONTEND_URL = os.getenv("FRONTEND_URL", "https://batiflash.onrender.com")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://batiswift.onrender.com")
 
 init_db()
 
@@ -107,7 +87,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY manquante")
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-MODEL_NAME = "claude-sonnet-4-20250514"
+MODEL_NAME = "claude-sonnet-4-20250514"  # ou claude-3-5-sonnet-20241022
 
 try:
     client.messages.create(model=MODEL_NAME, max_tokens=5, messages=[{"role": "user", "content": "ping"}])
@@ -125,28 +105,23 @@ Règles :
 
 # ---------- Flask ----------
 flask_app = Flask(__name__)
-CORS(flask_app, origins=["https://batiflash.onrender.com"])
+CORS(flask_app, origins=["https://batiswift.onrender.com", "https://batiflash.onrender.com"])
 flask_app.secret_key = FLASK_SECRET_KEY
 
 def get_artisan_from_request():
-    token = None
-    auth_header = request.headers.get('Authorization', '')
-    if auth_header.startswith('Bearer '):
-        token = auth_header[7:]
-    if not token:
-        token = request.args.get('token')
+    token = request.headers.get('Authorization', '').replace('Bearer ', '') or request.args.get('token')
     if not token:
         return None
     return get_artisan_by_token(token)
 
+# ---------- Routes API existantes (leads, abonnement, webhooks Stripe) ----------
 @flask_app.route('/')
 def health():
     return "OK - BatiSwift API"
 
 @flask_app.route('/api/leads/available')
 def api_available_leads():
-    leads = list_available_leads()
-    return jsonify(leads)
+    return jsonify(list_available_leads())
 
 @flask_app.route('/api/artisan/me')
 def artisan_me():
@@ -166,23 +141,23 @@ def purchase_lead():
     if not lead or lead['status'] != 'available':
         return jsonify({'error': 'Lead non disponible'}), 400
     try:
-        checkout_session = stripe.checkout.Session.create(
+        checkout = stripe.checkout.Session.create(
             payment_method_types=['card'],
             line_items=[{
                 'price_data': {
                     'currency': 'eur',
                     'unit_amount': lead['price_cents'],
-                    'product_data': {'name': f"Lead BatiSwift - {lead['trade_type']}"},
+                    'product_data': {'name': f"Lead BatiSwift - {lead['trade_type']}"}
                 },
-                'quantity': 1,
+                'quantity': 1
             }],
             mode='payment',
             success_url=f"{FRONTEND_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
             cancel_url=f"{FRONTEND_URL}/artisan-dashboard.html",
             metadata={'lead_id': lead_id, 'artisan_id': artisan['id']}
         )
-        reserve_lead_for_checkout(lead_id, artisan['id'], checkout_session.id)
-        return jsonify({'sessionId': checkout_session.id, 'url': checkout_session.url})
+        reserve_lead_for_checkout(lead_id, artisan['id'], checkout.id)
+        return jsonify({'sessionId': checkout.id, 'url': checkout.url})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -192,7 +167,7 @@ def subscribe():
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
     try:
-        checkout_session = stripe.checkout.Session.create(
+        checkout = stripe.checkout.Session.create(
             payment_method_types=['card'],
             line_items=[{'price': STRIPE_SUBSCRIPTION_PRICE_ID, 'quantity': 1}],
             mode='subscription',
@@ -200,7 +175,7 @@ def subscribe():
             cancel_url=f"{FRONTEND_URL}/artisan-dashboard.html",
             metadata={'artisan_id': artisan['id']}
         )
-        return jsonify({'sessionId': checkout_session.id, 'url': checkout_session.url})
+        return jsonify({'sessionId': checkout.id, 'url': checkout.url})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -210,6 +185,44 @@ def subscription_status():
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
     return jsonify({'active': bool(artisan.get('subscription_active', 0))})
+
+@flask_app.route('/api/artisan/settings', methods=['GET'])
+def get_settings():
+    artisan = get_artisan_from_request()
+    if not artisan:
+        return jsonify({'error': 'Non autorisé'}), 401
+    return jsonify({
+        'phone': artisan.get('artisan_phone', ''),
+        'whatsapp': artisan.get('artisan_whatsapp', ''),
+        'auto_relance': bool(artisan.get('auto_relance', 0))
+    })
+
+@flask_app.route('/api/artisan/settings', methods=['POST'])
+def update_settings():
+    artisan = get_artisan_from_request()
+    if not artisan:
+        return jsonify({'error': 'Non autorisé'}), 401
+    data = request.get_json()
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE artisans SET artisan_phone = ?, artisan_whatsapp = ?, auto_relance = ? WHERE id = ?",
+            (data.get('phone', ''), data.get('whatsapp', ''), 1 if data.get('auto_relance') else 0, artisan['id'])
+        )
+    return jsonify({'success': True})
+
+@flask_app.route('/api/artisan/register', methods=['POST'])
+def register_artisan():
+    data = request.get_json()
+    name = data.get('name')
+    email = data.get('email')
+    phone = data.get('phone')
+    if not name or not email:
+        return jsonify({'error': 'Nom et email requis'}), 400
+    existing = get_artisan_by_email(email)
+    if existing:
+        return jsonify({'error': 'Email déjà inscrit', 'dashboard_url': f"{FRONTEND_URL}/artisan-dashboard.html?token={existing['auth_token']}"}), 409
+    artisan = create_artisan(name=name, phone=phone, email=email)
+    return jsonify({'success': True, 'dashboard_url': f"{FRONTEND_URL}/artisan-dashboard.html?token={artisan['auth_token']}", 'token': artisan['auth_token']})
 
 @flask_app.route('/stripe-webhook', methods=['POST'])
 def stripe_webhook():
@@ -234,51 +247,93 @@ def stripe_webhook():
                 fulfill_lead_purchase(int(lead_id), int(artisan_id), session.get('payment_intent'))
     elif event['type'] == 'customer.subscription.deleted':
         sub = event['data']['object']
-        from database import get_db
         with get_db() as conn:
             row = conn.execute("SELECT id FROM artisans WHERE stripe_subscription_id = ?", (sub['id'],)).fetchone()
             if row:
                 update_subscription_status(row['id'], False)
     return '', 200
 
-@flask_app.route('/api/artisan/register', methods=['POST'])
-def register_artisan():
-    data = request.get_json()
-    name = data.get('name')
-    email = data.get('email')
-    phone = data.get('phone')
-    trade = data.get('trade')
-    if not name or not email:
-        return jsonify({'error': 'Nom et email sont requis'}), 400
-    existing = get_artisan_by_email(email)
-    if existing:
-        dashboard_url = f"{FRONTEND_URL}/artisan-dashboard.html?token={existing['auth_token']}"
-        return jsonify({'error': 'Email déjà inscrit', 'dashboard_url': dashboard_url}), 409
-    artisan = create_artisan(
-        name=name,
-        phone=phone,
-        email=email,
-        telegram_user_id=None,
-        telegram_chat_id=None
-    )
-    dashboard_url = f"{FRONTEND_URL}/artisan-dashboard.html?token={artisan['auth_token']}"
-    return jsonify({'success': True, 'dashboard_url': dashboard_url, 'token': artisan['auth_token']})
-
-# ---------- Détection d'appel manqué (webhook Infobip) ----------
+# ---------- INFOBIP WEBHOOKS ----------
 @flask_app.route('/voice/missed', methods=['POST'])
 def handle_missed_call():
+    """Appel manqué → SMS de prise de contact."""
+    from_number = request.json.get('from') or request.form.get('From')
+    print(f"📞 Appel manqué de {from_number}")
+    if from_number:
+        send_sms(from_number, "Bonjour, vous avez tenté de joindre un artisan. Décrivez votre besoin par SMS ou sur Telegram : https://t.me/my_artisan_bot")
+    return jsonify({"status": "ok"}), 200
+
+@flask_app.route('/sms/inbound', methods=['POST'])
+def handle_inbound_sms():
     """
-    Reçoit les webhooks d'appel manqué depuis Infobip (si vous utilisez leur service Voice).
-    Structure du payload à adapter selon la doc Infobip.
+    Reçoit un SMS de réponse du client, le traite via Claude, envoie la réponse par SMS,
+    et crée un lead. (Adaptez les champs selon la structure Infobip)
     """
     data = request.json or {}
-    from_number = data.get('from') or request.form.get('From')
-    print(f"📞 Appel manqué de {from_number}")
+    from_number = data.get('from') or data.get('sender')  # selon Infobip
+    text = data.get('text') or data.get('message')
+    print(f"📨 SMS reçu de {from_number} : {text}")
 
-    if from_number:
-        message = "Bonjour, vous avez tenté de joindre un artisan. Décrivez votre besoin par SMS ou via Telegram : https://t.me/my_artisan_bot"
-        send_sms_client(from_number, message)
+    if not from_number or not text:
+        return jsonify({"status": "error", "reason": "missing fields"}), 400
+
+    # Utiliser Claude pour répondre (même logique que Telegram)
+    try:
+        response = client.messages.create(
+            model=MODEL_NAME,
+            max_tokens=300,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": text}]
+        )
+        ai_answer = response.content[0].text
+    except Exception as e:
+        print(f"❌ Erreur Claude SMS : {e}")
+        ai_answer = "⚠️ Problème technique. L'artisan vous rappelle bientôt."
+
+    # Envoyer la réponse par SMS
+    send_sms(from_number, ai_answer)
+
+    # Créer un lead associé (client téléphone)
+    lead_id = create_lead(
+        client_phone=from_number,
+        description=text,
+        client_name=None,
+        urgency="normal",
+        trade_type="Non précisé"
+    )
+    print(f"📝 Lead SMS enregistré : #{lead_id}")
+
+    # Notifier l'artisan (Telegram + WhatsApp) si abonné
+    subscribers = get_active_subscribers()
+    resume = (
+        f"📋 **Nouveau client (SMS)**\n"
+        f"📞 Tél : {from_number}\n"
+        f"💬 Message : {text}\n"
+        f"🤖 Réponse Bati : {ai_answer}\n"
+        f"🕒 {datetime.now().strftime('%d/%m/%Y %H:%M')}"
+    )
+    for artisan_id in subscribers:
+        artisan = get_artisan_by_id(artisan_id)
+        if not artisan:
+            continue
+        # Envoi Telegram
+        if artisan.get('telegram_chat_id'):
+            import asyncio
+            asyncio.create_task(send_telegram_message(artisan['telegram_chat_id'], resume))
+        # Envoi WhatsApp si numéro renseigné
+        if artisan.get('artisan_whatsapp'):
+            send_whatsapp(artisan['artisan_whatsapp'], resume)
+
     return jsonify({"status": "ok"}), 200
+
+async def send_telegram_message(chat_id: int, text: str):
+    """Helper pour envoyer un message Telegram de manière asynchrone."""
+    from telegram import Bot
+    bot = Bot(token=TELEGRAM_BOT_TOKEN)
+    try:
+        await bot.send_message(chat_id=chat_id, text=text)
+    except Exception as e:
+        print(f"Erreur envoi Telegram à {chat_id} : {e}")
 
 # ---------- Lancement du serveur Flask ----------
 def run_flask():
@@ -286,7 +341,7 @@ def run_flask():
 
 threading.Thread(target=run_flask, daemon=True).start()
 
-# ---------- Bot Telegram (partie conversationnelle) ----------
+# ---------- Bot Telegram ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0] == "artisan":
@@ -311,7 +366,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_message = update.message.text
     user_id = update.effective_user.id
     user_name = update.effective_user.full_name or "Client"
-    print(f"📨 Message de {user_name} (ID {user_id}) : {user_message}")
+    print(f"📨 Message Telegram de {user_name} (ID {user_id}) : {user_message}")
 
     try:
         response = client.messages.create(
@@ -335,36 +390,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
-    # Envoi du résumé aux artisans abonnés (Telegram)
+    # Résumé pour les artisans abonnés
     resume = (
-        f"📋 **Nouveau message client**\n"
+        f"📋 **Nouveau message client Telegram**\n"
         f"👤 Client : {user_name} (ID: {user_id})\n"
         f"💬 Message : {user_message}\n"
         f"🤖 Réponse Bati : {ai_answer}\n"
         f"🕒 {horodatage}"
     )
-    for chat_id in get_active_subscribers():
-        try:
-            await context.bot.send_message(chat_id=chat_id, text=resume)
-        except Exception as e:
-            print(f"Erreur envoi résumé Telegram à {chat_id} : {e}")
-
-    # Optionnel : envoi WhatsApp aux artisans abonnés (si numéro WhatsApp renseigné)
-    # Récupérer le numéro WhatsApp de l'artisan (à stocker dans la base)
-    # Pour l'exemple, on suppose un champ whatsapp_number dans la table artisans.
-    # Vous devrez étendre la base et la fonction get_active_subscribers_with_whatsapp()
-    # Exemple :
-    # for artisan in get_active_subscribers_with_whatsapp():
-    #     send_whatsapp_artisan(artisan['whatsapp_number'], resume)
+    for subscriber in get_active_subscribers():
+        artisan = get_artisan_by_id(subscriber)
+        if not artisan:
+            continue
+        # Telegram
+        if artisan.get('telegram_chat_id'):
+            await context.bot.send_message(chat_id=artisan['telegram_chat_id'], text=resume)
+        # WhatsApp si renseigné
+        if artisan.get('artisan_whatsapp'):
+            send_whatsapp(artisan['artisan_whatsapp'], resume)
 
     # Enregistrement du lead
     lead_id = create_lead(
         client_telegram_id=user_id,
         trade_type="Non précisé",
-        location_city=None,
-        budget_min=None,
-        budget_max=None,
-        urgency="normal",
         description=user_message,
         client_name=user_name,
         client_phone=None,
@@ -379,6 +427,7 @@ async def collect_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         append_photos_to_latest_lead(user_id, [file_id])
         await update.message.reply_text("📸 Photo reçue, merci !")
 
+# ------- Conversation inscription artisan (Telegram) -------
 async def artisan_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['artisan_name'] = update.message.text
     await update.message.reply_text("Votre numéro de téléphone professionnel ?")
@@ -425,11 +474,12 @@ artisan_conv = ConversationHandler(
     fallbacks=[CommandHandler("cancel", cancel)],
 )
 
+# ---------- Lancement du bot ----------
 if __name__ == "__main__":
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(artisan_conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
-    print("🚀 Bot BatiSwift démarré (Claude + SQLite + Stripe + Infobip)")
+    print("🚀 Bot BatiSwift démarré (Claude + SQLite + Stripe + Infobip + WhatsApp)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
