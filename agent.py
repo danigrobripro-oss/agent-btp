@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-# agent.py – Version finale avec abonnement + leads unitaires + Twilio (appels manqués)
+# agent.py – BatiSwift avec Infobip (SMS + WhatsApp)
 import os
 import threading
 import anthropic
 import stripe
+import requests
 from dotenv import load_dotenv
 load_dotenv()
 from datetime import datetime, timedelta
@@ -14,10 +15,6 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
     ConversationHandler, ContextTypes
 )
-
-# Twilio
-from twilio.rest import Client as TwilioClient
-from twilio.twiml.voice_response import VoiceResponse
 
 from database import (
     init_db, create_lead, append_photos_to_latest_lead, list_available_leads,
@@ -30,21 +27,82 @@ from config import (
     STRIPE_WEBHOOK_SECRET, FLASK_SECRET_KEY, STRIPE_SUBSCRIPTION_PRICE_ID
 )
 
-# ---------- Configuration ----------
+# ---------- Configuration Infobip ----------
+INFOBIP_API_KEY = os.getenv("INFOBIP_API_KEY")
+INFOBIP_BASE_URL = os.getenv("INFOBIP_BASE_URL")
+INFOBIP_SENDER_SMS = os.getenv("INFOBIP_SENDER_SMS", "BatiSwift")
+INFOBIP_SENDER_WHATSAPP = os.getenv("INFOBIP_SENDER_WHATSAPP")
+
+def send_sms_client(to_number: str, message: str) -> dict:
+    """
+    Envoie un SMS via Infobip.
+    to_number : numéro international (ex: +33612345678)
+    message : texte du SMS
+    """
+    if not INFOBIP_API_KEY or not INFOBIP_BASE_URL:
+        print("❌ Infobip non configuré (clés manquantes)")
+        return {"error": "Infobip non configuré"}
+    url = f"{INFOBIP_BASE_URL}/sms/2/text/advanced"
+    payload = {
+        "messages": [
+            {
+                "from": INFOBIP_SENDER_SMS,
+                "destinations": [{"to": to_number}],
+                "text": message
+            }
+        ]
+    }
+    headers = {
+        "Authorization": f"App {INFOBIP_API_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json"
+    }
+    try:
+        response = requests.post(url, json=payload, headers=headers, timeout=10)
+        response.raise_for_status()
+        print(f"✅ SMS envoyé à {to_number}")
+        return response.json()
+    except Exception as e:
+        print(f"❌ Erreur envoi SMS : {e}")
+        return {"error": str(e)}
+
+def send_whatsapp_artisan(to_number: str, summary_text: str) -> dict:
+    """
+    Envoie un message WhatsApp via Infobip.
+    to_number : numéro WhatsApp de l'artisan (au format international)
+    summary_text : texte du résumé
+    """
+    if not INFOBIP_API_KEY or not INFOBIP_BASE_URL or not INFOBIP_SENDER_WHATSAPP:
+        print("❌ Infobip WhatsApp non configuré")
+        return {"error": "Infobip WhatsApp non configuré"}
+    url = f"{INFOBIP_BASE_URL}/whatsapp/1/message/text"
+    payload = {
+        "from": INFOBIP_SENDER_WHATSAPP,
+        "to": to_number,
+        "text": summary_text
+    }
+    headers = {
+        "Authorization": f"App {INFOBIP_API_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json"
+    }
+    try:
+        response = requests.post(url, json=payload, headers=headers, timeout=10)
+        response.raise_for_status()
+        print(f"✅ WhatsApp envoyé à {to_number}")
+        return response.json()
+    except Exception as e:
+        print(f"❌ Erreur envoi WhatsApp : {e}")
+        return {"error": str(e)}
+
+# ---------- Configuration Stripe & Flask ----------
 stripe.api_key = STRIPE_SECRET_KEY
 PORT = int(os.getenv("PORT", 8000))
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://batiflash.onrender.com")
 
-# Twilio configuration
-TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
-TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
-TWILIO_PHONE_NUMBER = os.getenv("TWILIO_PHONE_NUMBER")
-twilio_client = TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN else None
-
-# ---------- Base de données ----------
 init_db()
 
-# ---------- Client Claude ----------
+# ---------- Claude ----------
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY manquante")
@@ -57,7 +115,7 @@ try:
 except Exception as e:
     print(f"❌ Claude API erreur au démarrage : {e}")
 
-SYSTEM_PROMPT = """Tu es Bati, l'assistant virtuel de BatiFlash (plateforme BTP).
+SYSTEM_PROMPT = """Tu es Bati, l'assistant virtuel de BatiSwift (plateforme BTP).
 Règles :
 1. Sois poli et rassurant.
 2. Demande systématiquement : localisation, type d'urgence, type de travaux.
@@ -75,24 +133,15 @@ def get_artisan_from_request():
     auth_header = request.headers.get('Authorization', '')
     if auth_header.startswith('Bearer '):
         token = auth_header[7:]
-        print(f"🔑 Token trouvé dans Authorization header: {token[:20]}...")
     if not token:
         token = request.args.get('token')
-        if token:
-            print(f"🔑 Token trouvé dans URL param: {token[:20]}...")
     if not token:
-        print("❌ Aucun token trouvé")
         return None
-    artisan = get_artisan_by_token(token)
-    if artisan:
-        print(f"✅ Artisan trouvé: {artisan['name']} (id {artisan['id']})")
-    else:
-        print(f"❌ Artisan non trouvé pour ce token")
-    return artisan
+    return get_artisan_by_token(token)
 
 @flask_app.route('/')
 def health():
-    return "OK - BatiFlash API"
+    return "OK - BatiSwift API"
 
 @flask_app.route('/api/leads/available')
 def api_available_leads():
@@ -108,17 +157,14 @@ def artisan_me():
 
 @flask_app.route('/api/leads/purchase', methods=['POST'])
 def purchase_lead():
-    print("📡 Appel à /api/leads/purchase")
     artisan = get_artisan_from_request()
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
-
     data = request.get_json()
     lead_id = data.get('lead_id')
     lead = get_lead(lead_id)
     if not lead or lead['status'] != 'available':
         return jsonify({'error': 'Lead non disponible'}), 400
-
     try:
         checkout_session = stripe.checkout.Session.create(
             payment_method_types=['card'],
@@ -126,7 +172,7 @@ def purchase_lead():
                 'price_data': {
                     'currency': 'eur',
                     'unit_amount': lead['price_cents'],
-                    'product_data': {'name': f"Lead BatiFlash - {lead['trade_type']}"},
+                    'product_data': {'name': f"Lead BatiSwift - {lead['trade_type']}"},
                 },
                 'quantity': 1,
             }],
@@ -148,10 +194,7 @@ def subscribe():
     try:
         checkout_session = stripe.checkout.Session.create(
             payment_method_types=['card'],
-            line_items=[{
-                'price': STRIPE_SUBSCRIPTION_PRICE_ID,
-                'quantity': 1,
-            }],
+            line_items=[{'price': STRIPE_SUBSCRIPTION_PRICE_ID, 'quantity': 1}],
             mode='subscription',
             success_url=f"{FRONTEND_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
             cancel_url=f"{FRONTEND_URL}/artisan-dashboard.html",
@@ -178,7 +221,6 @@ def stripe_webhook():
         event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
     except Exception:
         return '', 400
-
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         if session.get('mode') == 'subscription':
@@ -220,37 +262,23 @@ def register_artisan():
         telegram_chat_id=None
     )
     dashboard_url = f"{FRONTEND_URL}/artisan-dashboard.html?token={artisan['auth_token']}"
-    return jsonify({
-        'success': True,
-        'dashboard_url': dashboard_url,
-        'token': artisan['auth_token'],
-        'message': 'Inscription réussie'
-    })
+    return jsonify({'success': True, 'dashboard_url': dashboard_url, 'token': artisan['auth_token']})
 
-# ========== TWILIO : GESTION DES APPELS MANQUÉS ==========
+# ---------- Détection d'appel manqué (webhook Infobip) ----------
 @flask_app.route('/voice/missed', methods=['POST'])
 def handle_missed_call():
-    """Reçoit les webhooks d'appel manqué de Twilio et envoie un SMS."""
-    from_number = request.form.get('From')
+    """
+    Reçoit les webhooks d'appel manqué depuis Infobip (si vous utilisez leur service Voice).
+    Structure du payload à adapter selon la doc Infobip.
+    """
+    data = request.json or {}
+    from_number = data.get('from') or request.form.get('From')
     print(f"📞 Appel manqué de {from_number}")
 
-    if twilio_client and TWILIO_PHONE_NUMBER and from_number:
-        try:
-            message = twilio_client.messages.create(
-                body="Bonjour, vous avez tenté de joindre un artisan. Décrivez votre besoin par SMS ou via Telegram : https://t.me/my_artisan_bot",
-                from_=TWILIO_PHONE_NUMBER,
-                to=from_number
-            )
-            print(f"✅ SMS envoyé à {from_number}, SID: {message.sid}")
-        except Exception as e:
-            print(f"❌ Erreur envoi SMS : {e}")
-    else:
-        print("❌ Twilio non configuré (variables manquantes)")
-
-    # Réponse XML Twilio (obligatoire)
-    response = VoiceResponse()
-    response.hangup()
-    return str(response), 200, {'Content-Type': 'text/xml'}
+    if from_number:
+        message = "Bonjour, vous avez tenté de joindre un artisan. Décrivez votre besoin par SMS ou via Telegram : https://t.me/my_artisan_bot"
+        send_sms_client(from_number, message)
+    return jsonify({"status": "ok"}), 200
 
 # ---------- Lancement du serveur Flask ----------
 def run_flask():
@@ -258,7 +286,7 @@ def run_flask():
 
 threading.Thread(target=run_flask, daemon=True).start()
 
-# ---------- Bot Telegram ----------
+# ---------- Bot Telegram (partie conversationnelle) ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0] == "artisan":
@@ -271,11 +299,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return ConversationHandler.END
         context.user_data['artisan_reg'] = True
-        await update.message.reply_text("👷 Inscription artisan BatiFlash\nQuel est votre nom / raison sociale ?")
+        await update.message.reply_text("👷 Inscription artisan BatiSwift\nQuel est votre nom / raison sociale ?")
         return "ARTISAN_NAME"
     else:
         await update.message.reply_text(
-            "👋 Bonjour ! Je suis Bati, l'assistant BatiFlash.\nDécrivez votre besoin (type de travaux, localisation, urgence, budget)."
+            "👋 Bonjour ! Je suis Bati, l'assistant BatiSwift.\nDécrivez votre besoin (type de travaux, localisation, urgence, budget)."
         )
         return
 
@@ -299,6 +327,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(ai_answer)
 
+    # Horodatage
     try:
         from zoneinfo import ZoneInfo
         now_paris = update.message.date.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Paris"))
@@ -306,7 +335,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
-    # Envoi à tous les artisans abonnés
+    # Envoi du résumé aux artisans abonnés (Telegram)
     resume = (
         f"📋 **Nouveau message client**\n"
         f"👤 Client : {user_name} (ID: {user_id})\n"
@@ -318,7 +347,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(chat_id=chat_id, text=resume)
         except Exception as e:
-            print(f"Erreur envoi résumé à {chat_id} : {e}")
+            print(f"Erreur envoi résumé Telegram à {chat_id} : {e}")
+
+    # Optionnel : envoi WhatsApp aux artisans abonnés (si numéro WhatsApp renseigné)
+    # Récupérer le numéro WhatsApp de l'artisan (à stocker dans la base)
+    # Pour l'exemple, on suppose un champ whatsapp_number dans la table artisans.
+    # Vous devrez étendre la base et la fonction get_active_subscribers_with_whatsapp()
+    # Exemple :
+    # for artisan in get_active_subscribers_with_whatsapp():
+    #     send_whatsapp_artisan(artisan['whatsapp_number'], resume)
 
     # Enregistrement du lead
     lead_id = create_lead(
@@ -394,5 +431,5 @@ if __name__ == "__main__":
     app.add_handler(artisan_conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
-    print("🚀 Bot BatiFlash démarré (Claude + SQLite + Stripe + Abonnement + Twilio)")
+    print("🚀 Bot BatiSwift démarré (Claude + SQLite + Stripe + Infobip)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
