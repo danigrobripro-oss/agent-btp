@@ -1,4 +1,4 @@
-"""Base SQLite BatiFlash — artisans et leads."""
+"""Base SQLite BatiSwift — artisans et leads."""
 from __future__ import annotations
 
 import json
@@ -43,7 +43,10 @@ def init_db() -> None:
                 auth_token TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL,
                 subscription_active INTEGER DEFAULT 0,
-                stripe_subscription_id TEXT
+                stripe_subscription_id TEXT,
+                artisan_phone TEXT,
+                artisan_whatsapp TEXT,
+                auto_relance INTEGER DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS leads (
@@ -76,6 +79,19 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_artisans_email ON artisans(email);
             """
         )
+        # Pour les bases existantes, on ajoute les colonnes manquantes (sécurité)
+        try:
+            conn.execute("ALTER TABLE artisans ADD COLUMN artisan_phone TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute("ALTER TABLE artisans ADD COLUMN artisan_whatsapp TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute("ALTER TABLE artisans ADD COLUMN auto_relance INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
 
 
 def compute_lead_price_cents(budget_min: int | None, budget_max: int | None) -> int:
