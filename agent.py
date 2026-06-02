@@ -10,7 +10,7 @@ load_dotenv()
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from telegram import Update
+from telegram import Update, Bot
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
     ConversationHandler, ContextTypes
@@ -22,7 +22,7 @@ from database import (
     get_artisan_by_token, reserve_lead_for_checkout, fulfill_lead_purchase,
     get_lead, get_artisan_by_telegram, update_artisan_telegram, create_artisan,
     get_artisan_by_email, get_active_subscribers, update_subscription_status,
-    get_db  # pour les relances
+    get_db
 )
 from config import (
     TELEGRAM_BOT_TOKEN, PUBLIC_BASE_URL, STRIPE_SECRET_KEY,
@@ -87,7 +87,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY manquante")
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-MODEL_NAME = "claude-sonnet-4-20250514"  # ou claude-3-5-sonnet-20241022
+MODEL_NAME = "claude-sonnet-4-20250514"
 
 try:
     client.messages.create(model=MODEL_NAME, max_tokens=5, messages=[{"role": "user", "content": "ping"}])
@@ -114,7 +114,7 @@ def get_artisan_from_request():
         return None
     return get_artisan_by_token(token)
 
-# ---------- Routes API existantes (leads, abonnement, webhooks Stripe) ----------
+# ---------- Routes API ----------
 @flask_app.route('/')
 def health():
     return "OK - BatiSwift API"
@@ -256,7 +256,6 @@ def stripe_webhook():
 # ---------- INFOBIP WEBHOOKS ----------
 @flask_app.route('/voice/missed', methods=['POST'])
 def handle_missed_call():
-    """Appel manqué → SMS de prise de contact."""
     from_number = request.json.get('from') or request.form.get('From')
     print(f"📞 Appel manqué de {from_number}")
     if from_number:
@@ -265,19 +264,14 @@ def handle_missed_call():
 
 @flask_app.route('/sms/inbound', methods=['POST'])
 def handle_inbound_sms():
-    """
-    Reçoit un SMS de réponse du client, le traite via Claude, envoie la réponse par SMS,
-    et crée un lead. (Adaptez les champs selon la structure Infobip)
-    """
     data = request.json or {}
-    from_number = data.get('from') or data.get('sender')  # selon Infobip
+    from_number = data.get('from') or data.get('sender')
     text = data.get('text') or data.get('message')
     print(f"📨 SMS reçu de {from_number} : {text}")
 
     if not from_number or not text:
         return jsonify({"status": "error", "reason": "missing fields"}), 400
 
-    # Utiliser Claude pour répondre (même logique que Telegram)
     try:
         response = client.messages.create(
             model=MODEL_NAME,
@@ -290,10 +284,8 @@ def handle_inbound_sms():
         print(f"❌ Erreur Claude SMS : {e}")
         ai_answer = "⚠️ Problème technique. L'artisan vous rappelle bientôt."
 
-    # Envoyer la réponse par SMS
     send_sms(from_number, ai_answer)
 
-    # Créer un lead associé (client téléphone)
     lead_id = create_lead(
         client_phone=from_number,
         description=text,
@@ -303,7 +295,6 @@ def handle_inbound_sms():
     )
     print(f"📝 Lead SMS enregistré : #{lead_id}")
 
-    # Notifier l'artisan (Telegram + WhatsApp) si abonné
     subscribers = get_active_subscribers()
     resume = (
         f"📋 **Nouveau client (SMS)**\n"
@@ -316,24 +307,71 @@ def handle_inbound_sms():
         artisan = get_artisan_by_id(artisan_id)
         if not artisan:
             continue
-        # Envoi Telegram
         if artisan.get('telegram_chat_id'):
             import asyncio
             asyncio.create_task(send_telegram_message(artisan['telegram_chat_id'], resume))
-        # Envoi WhatsApp si numéro renseigné
         if artisan.get('artisan_whatsapp'):
             send_whatsapp(artisan['artisan_whatsapp'], resume)
 
     return jsonify({"status": "ok"}), 200
 
 async def send_telegram_message(chat_id: int, text: str):
-    """Helper pour envoyer un message Telegram de manière asynchrone."""
     from telegram import Bot
     bot = Bot(token=TELEGRAM_BOT_TOKEN)
     try:
         await bot.send_message(chat_id=chat_id, text=text)
     except Exception as e:
         print(f"Erreur envoi Telegram à {chat_id} : {e}")
+
+# ---------- RELANCE AUTOMATIQUE (thread) ----------
+def run_relance():
+    """Fonction de relance tournant en arrière-plan (vérifie toutes les heures)."""
+    import asyncio
+    from telegram import Bot as TGBot
+    
+    async def relancer():
+        bot = TGBot(token=TELEGRAM_BOT_TOKEN)
+        while True:
+            try:
+                with get_db() as conn:
+                    # Leads non vendus (available) datant de plus de 3 jours
+                    trois_jours = datetime.now() - timedelta(days=3)
+                    rows = conn.execute(
+                        "SELECT id, client_telegram_id, client_phone, description FROM leads "
+                        "WHERE status = 'available' AND created_at < ? AND (relance_envoyee IS NULL OR relance_envoyee = 0)",
+                        (trois_jours.isoformat(),)
+                    ).fetchall()
+                    
+                    for row in rows:
+                        lead = dict(row)
+                        message = "👷 Bonjour ! Bati ici, de la part de l'artisan. Vous aviez demandé un devis il y a quelques jours. Souhaitez-vous qu'on le relance ou que l'on précise certains points ?"
+                        
+                        # Envoyer via Telegram si client_telegram_id existe
+                        if lead.get('client_telegram_id'):
+                            try:
+                                await bot.send_message(chat_id=lead['client_telegram_id'], text=message)
+                                print(f"📨 Relance Telegram envoyée pour lead #{lead['id']}")
+                            except Exception as e:
+                                print(f"❌ Erreur envoi relance Telegram lead #{lead['id']}: {e}")
+                        
+                        # Marquer comme relancé
+                        conn.execute(
+                            "UPDATE leads SET relance_envoyee = 1 WHERE id = ?",
+                            (lead['id'],)
+                        )
+                    conn.commit()
+            except Exception as e:
+                print(f"❌ Erreur dans le thread de relance : {e}")
+            
+            await asyncio.sleep(3600)  # 1 heure
+    
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(relancer())
+
+# Démarrer le thread de relance (daemon pour ne pas bloquer l'arrêt)
+relance_thread = threading.Thread(target=run_relance, daemon=True)
+relance_thread.start()
 
 # ---------- Lancement du serveur Flask ----------
 def run_flask():
@@ -382,7 +420,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(ai_answer)
 
-    # Horodatage
     try:
         from zoneinfo import ZoneInfo
         now_paris = update.message.date.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Paris"))
@@ -390,7 +427,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_paris = update.message.date + timedelta(hours=2)
     horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
 
-    # Résumé pour les artisans abonnés
     resume = (
         f"📋 **Nouveau message client Telegram**\n"
         f"👤 Client : {user_name} (ID: {user_id})\n"
@@ -402,14 +438,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         artisan = get_artisan_by_id(subscriber)
         if not artisan:
             continue
-        # Telegram
         if artisan.get('telegram_chat_id'):
             await context.bot.send_message(chat_id=artisan['telegram_chat_id'], text=resume)
-        # WhatsApp si renseigné
         if artisan.get('artisan_whatsapp'):
             send_whatsapp(artisan['artisan_whatsapp'], resume)
 
-    # Enregistrement du lead
     lead_id = create_lead(
         client_telegram_id=user_id,
         trade_type="Non précisé",
@@ -427,7 +460,6 @@ async def collect_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         append_photos_to_latest_lead(user_id, [file_id])
         await update.message.reply_text("📸 Photo reçue, merci !")
 
-# ------- Conversation inscription artisan (Telegram) -------
 async def artisan_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['artisan_name'] = update.message.text
     await update.message.reply_text("Votre numéro de téléphone professionnel ?")
@@ -474,12 +506,11 @@ artisan_conv = ConversationHandler(
     fallbacks=[CommandHandler("cancel", cancel)],
 )
 
-# ---------- Lancement du bot ----------
 if __name__ == "__main__":
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(artisan_conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
-    print("🚀 Bot BatiSwift démarré (Claude + SQLite + Stripe + Infobip + WhatsApp)")
+    print("🚀 Bot BatiSwift démarré (Claude + SQLite + Stripe + Infobip + WhatsApp + Relance)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
