@@ -1,4 +1,4 @@
-"""Base SQLite BatiSwift — artisans et leads."""
+"""Base SQLite BatiSwift — artisans, leads, logs, relances."""
 from __future__ import annotations
 
 import json
@@ -52,6 +52,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS leads (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 client_telegram_id INTEGER,
+                client_phone TEXT,
                 trade_type TEXT NOT NULL,
                 location_city TEXT,
                 location_postal TEXT,
@@ -61,7 +62,6 @@ def init_db() -> None:
                 urgency TEXT DEFAULT 'normal',
                 description TEXT,
                 client_name TEXT,
-                client_phone TEXT,
                 client_email TEXT,
                 photo_urls TEXT DEFAULT '[]',
                 price_cents INTEGER NOT NULL,
@@ -71,31 +71,55 @@ def init_db() -> None:
                 stripe_payment_intent TEXT,
                 created_at TEXT NOT NULL,
                 sold_at TEXT,
+                relance_envoyee INTEGER DEFAULT 0,
+                relance_date TEXT,
+                notes TEXT,
+                source TEXT DEFAULT 'telegram',
                 FOREIGN KEY (buyer_artisan_id) REFERENCES artisans(id)
             );
 
+            CREATE TABLE IF NOT EXISTS relance_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lead_id INTEGER,
+                canal TEXT,
+                status TEXT,
+                message TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (lead_id) REFERENCES leads(id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
+            CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at);
             CREATE INDEX IF NOT EXISTS idx_artisans_token ON artisans(auth_token);
             CREATE INDEX IF NOT EXISTS idx_artisans_email ON artisans(email);
             """
         )
-        # Pour les bases existantes, on ajoute les colonnes manquantes (sécurité)
-        try:
-            conn.execute("ALTER TABLE artisans ADD COLUMN artisan_phone TEXT")
-        except sqlite3.OperationalError:
-            pass
-        try:
-            conn.execute("ALTER TABLE artisans ADD COLUMN artisan_whatsapp TEXT")
-        except sqlite3.OperationalError:
-            pass
+        # Ajout des colonnes pour les bases existantes
+        for col in ['artisan_phone', 'artisan_whatsapp', 'auto_relance']:
+            try:
+                conn.execute(f"ALTER TABLE artisans ADD COLUMN {col} TEXT DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
         try:
             conn.execute("ALTER TABLE artisans ADD COLUMN auto_relance INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+        for col in ['relance_envoyee', 'relance_date', 'notes', 'source']:
+            try:
+                conn.execute(f"ALTER TABLE leads ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass
+        try:
+            conn.execute("ALTER TABLE leads ADD COLUMN relance_envoyee INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute("ALTER TABLE leads ADD COLUMN client_phone TEXT")
         except sqlite3.OperationalError:
             pass
 
 
 def compute_lead_price_cents(budget_min: int | None, budget_max: int | None) -> int:
-    """10 € / 15 € / 20 € selon l'enveloppe budgétaire."""
     bmax = budget_max or budget_min or 0
     if bmax <= 500:
         return 1000
@@ -136,7 +160,7 @@ def create_artisan(
         )
         artisan_id = cur.lastrowid
         row = conn.execute("SELECT * FROM artisans WHERE id = ?", (artisan_id,)).fetchone()
-    return _row_to_dict(row)  # type: ignore[return-value]
+    return _row_to_dict(row)
 
 
 def get_artisan_by_token(token: str) -> dict[str, Any] | None:
@@ -147,19 +171,13 @@ def get_artisan_by_token(token: str) -> dict[str, Any] | None:
 
 def get_artisan_by_telegram(telegram_user_id: int) -> dict[str, Any] | None:
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM artisans WHERE telegram_user_id = ?",
-            (telegram_user_id,),
-        ).fetchone()
+        row = conn.execute("SELECT * FROM artisans WHERE telegram_user_id = ?", (telegram_user_id,)).fetchone()
     return _row_to_dict(row)
 
 
 def get_artisan_by_email(email: str) -> dict[str, Any] | None:
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM artisans WHERE LOWER(email) = LOWER(?)",
-            (email.strip(),),
-        ).fetchone()
+        row = conn.execute("SELECT * FROM artisans WHERE LOWER(email) = LOWER(?)", (email.strip(),)).fetchone()
     return _row_to_dict(row)
 
 
@@ -172,10 +190,7 @@ def get_artisan_by_id(artisan_id: int) -> dict[str, Any] | None:
 def update_artisan_telegram(artisan_id: int, telegram_user_id: int, telegram_chat_id: int) -> None:
     with get_db() as conn:
         conn.execute(
-            """
-            UPDATE artisans SET telegram_user_id = ?, telegram_chat_id = ?
-            WHERE id = ?
-            """,
+            "UPDATE artisans SET telegram_user_id = ?, telegram_chat_id = ? WHERE id = ?",
             (telegram_user_id, telegram_chat_id, artisan_id),
         )
 
@@ -183,6 +198,7 @@ def update_artisan_telegram(artisan_id: int, telegram_user_id: int, telegram_cha
 def create_lead(
     *,
     client_telegram_id: int | None = None,
+    client_phone: str | None = None,
     trade_type: str = "Autre",
     location_city: str | None = None,
     location_postal: str | None = None,
@@ -192,9 +208,9 @@ def create_lead(
     urgency: str = "normal",
     description: str | None = None,
     client_name: str | None = None,
-    client_phone: str | None = None,
     client_email: str | None = None,
     photo_urls: list[str] | None = None,
+    source: str = "telegram",
 ) -> int:
     price = compute_lead_price_cents(budget_min, budget_max)
     photos_json = json.dumps(photo_urls or [])
@@ -202,14 +218,15 @@ def create_lead(
         cur = conn.execute(
             """
             INSERT INTO leads (
-                client_telegram_id, trade_type, location_city, location_postal, location_address,
+                client_telegram_id, client_phone, trade_type, location_city, location_postal, location_address,
                 budget_min, budget_max, urgency, description,
-                client_name, client_phone, client_email, photo_urls,
-                price_cents, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?)
+                client_name, client_email, photo_urls,
+                price_cents, status, created_at, source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?)
             """,
             (
                 client_telegram_id,
+                client_phone,
                 trade_type,
                 location_city,
                 location_postal,
@@ -219,18 +236,17 @@ def create_lead(
                 urgency,
                 description,
                 client_name,
-                client_phone,
                 client_email,
                 photos_json,
                 price,
                 _now(),
+                source,
             ),
         )
         return int(cur.lastrowid)
 
 
 def append_photos_to_latest_lead(client_telegram_id: int, file_ids: list[str]) -> bool:
-    """Ajoute des photos au dernier lead du client (complément Telegram)."""
     with get_db() as conn:
         row = conn.execute(
             """
@@ -247,10 +263,7 @@ def append_photos_to_latest_lead(client_telegram_id: int, file_ids: list[str]) -
             ref = f"telegram://{fid}"
             if ref not in photos:
                 photos.append(ref)
-        conn.execute(
-            "UPDATE leads SET photo_urls = ? WHERE id = ?",
-            (json.dumps(photos), row["id"]),
-        )
+        conn.execute("UPDATE leads SET photo_urls = ? WHERE id = ?", (json.dumps(photos), row["id"]))
     return True
 
 
@@ -272,24 +285,50 @@ def list_available_leads() -> list[dict[str, Any]]:
                 created_at DESC
             """
         ).fetchall()
-    return [_mask_lead_public(_row_to_dict(r)) for r in rows]  # type: ignore[arg-type]
+    return [_mask_lead_public(_row_to_dict(r)) for r in rows]
 
 
 def list_purchased_leads(artisan_id: int) -> list[dict[str, Any]]:
     with get_db() as conn:
         rows = conn.execute(
-            """
-            SELECT * FROM leads
-            WHERE buyer_artisan_id = ? AND status = 'sold'
-            ORDER BY sold_at DESC
-            """,
+            "SELECT * FROM leads WHERE buyer_artisan_id = ? AND status = 'sold' ORDER BY sold_at DESC",
             (artisan_id,),
         ).fetchall()
-    return [_row_to_dict(r) for r in rows]  # type: ignore[misc]
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_leads_for_relance(days: int = 3, limit: int = 50) -> list[dict[str, Any]]:
+    """Retourne les leads non vendus, sans relance envoyée, vieux de plus de X jours."""
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, client_telegram_id, client_phone, description, client_name, created_at
+            FROM leads
+            WHERE status = 'available'
+              AND (relance_envoyee IS NULL OR relance_envoyee = 0)
+              AND created_at < ?
+            ORDER BY created_at ASC
+            LIMIT ?
+            """,
+            (cutoff, limit),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def mark_relance_sent(lead_id: int, canal: str = "telegram", status: str = "sent", message: str = "") -> None:
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE leads SET relance_envoyee = 1, relance_date = ? WHERE id = ?",
+            (_now(), lead_id),
+        )
+        conn.execute(
+            "INSERT INTO relance_logs (lead_id, canal, status, message, created_at) VALUES (?, ?, ?, ?, ?)",
+            (lead_id, canal, status, message, _now()),
+        )
 
 
 def _mask_lead_public(lead: dict[str, Any]) -> dict[str, Any]:
-    """Masque les coordonnées tant que le lead n'est pas acheté."""
     photos = lead.get("photo_urls") or []
     return {
         "id": lead["id"],
@@ -321,9 +360,7 @@ def _budget_label(bmin: int | None, bmax: int | None) -> str:
 
 
 def _urgency_label(urgency: str | None) -> str:
-    return {"urgent": "Urgent", "normal": "Normal", "low": "Pas pressé"}.get(
-        urgency or "", urgency or "—"
-    )
+    return {"urgent": "Urgent", "normal": "Normal", "low": "Pas pressé"}.get(urgency or "", urgency or "—")
 
 
 def _preview(text: str | None, n: int) -> str:
@@ -333,12 +370,10 @@ def _preview(text: str | None, n: int) -> str:
 
 
 def reserve_lead_for_checkout(lead_id: int, artisan_id: int, stripe_session_id: str) -> bool:
-    """Réserve le lead le temps du paiement Stripe."""
     with get_db() as conn:
         cur = conn.execute(
             """
-            UPDATE leads
-            SET status = 'reserved', buyer_artisan_id = ?, stripe_session_id = ?
+            UPDATE leads SET status = 'reserved', buyer_artisan_id = ?, stripe_session_id = ?
             WHERE id = ? AND status = 'available'
             """,
             (artisan_id, stripe_session_id, lead_id),
@@ -349,52 +384,28 @@ def reserve_lead_for_checkout(lead_id: int, artisan_id: int, stripe_session_id: 
 def release_reserved_lead(lead_id: int) -> None:
     with get_db() as conn:
         conn.execute(
-            """
-            UPDATE leads
-            SET status = 'available', buyer_artisan_id = NULL, stripe_session_id = NULL
-            WHERE id = ? AND status = 'reserved'
-            """,
+            "UPDATE leads SET status = 'available', buyer_artisan_id = NULL, stripe_session_id = NULL WHERE id = ? AND status = 'reserved'",
             (lead_id,),
         )
 
 
-def fulfill_lead_purchase(
-    lead_id: int,
-    artisan_id: int,
-    stripe_payment_intent: str | None = None,
-) -> dict[str, Any] | None:
-    """Marque le lead comme vendu après paiement confirmé."""
+def fulfill_lead_purchase(lead_id: int, artisan_id: int, stripe_payment_intent: str | None = None) -> dict[str, Any] | None:
     with get_db() as conn:
-        cur = conn.execute(
-            """
-            UPDATE leads
-            SET status = 'sold', sold_at = ?, stripe_payment_intent = ?,
-                buyer_artisan_id = ?
-            WHERE id = ? AND status IN ('reserved', 'available')
-            """,
+        conn.execute(
+            "UPDATE leads SET status = 'sold', sold_at = ?, stripe_payment_intent = ?, buyer_artisan_id = ? WHERE id = ?",
             (_now(), stripe_payment_intent, artisan_id, lead_id),
         )
-        if cur.rowcount == 0:
-            row = conn.execute(
-                "SELECT * FROM leads WHERE id = ? AND status = 'sold' AND buyer_artisan_id = ?",
-                (lead_id, artisan_id),
-            ).fetchone()
-            return _row_to_dict(row) if row else None
         row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
     return _row_to_dict(row)
 
 
 def get_lead_by_stripe_session(session_id: str) -> dict[str, Any] | None:
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM leads WHERE stripe_session_id = ?",
-            (session_id,),
-        ).fetchone()
+        row = conn.execute("SELECT * FROM leads WHERE stripe_session_id = ?", (session_id,)).fetchone()
     return _row_to_dict(row)
 
 
 def get_active_subscribers() -> list[int]:
-    """Retourne les telegram_chat_id des artisans avec abonnement actif."""
     with get_db() as conn:
         rows = conn.execute(
             "SELECT telegram_chat_id FROM artisans WHERE subscription_active = 1 AND telegram_chat_id IS NOT NULL"
@@ -410,7 +421,4 @@ def update_subscription_status(artisan_id: int, active: bool, stripe_subscriptio
                 (1 if active else 0, stripe_subscription_id, artisan_id),
             )
         else:
-            conn.execute(
-                "UPDATE artisans SET subscription_active = ? WHERE id = ?",
-                (1 if active else 0, artisan_id),
-            )
+            conn.execute("UPDATE artisans SET subscription_active = ? WHERE id = ?", (1 if active else 0, artisan_id))
