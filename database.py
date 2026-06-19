@@ -273,6 +273,24 @@ def compute_lead_price_cents(budget_min: int | None, budget_max: int | None) -> 
     return 2000
 
 
+# ========== PHOTOS ==========
+def append_photos_to_latest_lead(client_telegram_id: int, file_ids: list[str]) -> bool:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, photo_urls FROM leads WHERE client_telegram_id = ? AND status = 'available' ORDER BY id DESC LIMIT 1",
+            (client_telegram_id,)
+        ).fetchone()
+        if not row:
+            return False
+        photos = json.loads(row["photo_urls"] or "[]")
+        for fid in file_ids:
+            ref = f"telegram://{fid}"
+            if ref not in photos:
+                photos.append(ref)
+        conn.execute("UPDATE leads SET photo_urls = ? WHERE id = ?", (json.dumps(photos), row["id"]))
+    return True
+
+
 # ========== ZONES ==========
 def get_artisan_zones(artisan_id: int) -> list[str]:
     with get_db() as conn:
