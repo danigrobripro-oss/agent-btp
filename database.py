@@ -162,6 +162,14 @@ def get_artisan_by_id(artisan_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+def update_artisan_telegram(artisan_id: int, telegram_user_id: int, telegram_chat_id: int) -> None:
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE artisans SET telegram_user_id = ?, telegram_chat_id = ? WHERE id = ?",
+            (telegram_user_id, telegram_chat_id, artisan_id),
+        )
+
+
 def get_active_subscribers() -> list[int]:
     with get_db() as conn:
         rows = conn.execute("SELECT telegram_chat_id FROM artisans WHERE subscription_active = 1 AND telegram_chat_id IS NOT NULL").fetchall()
