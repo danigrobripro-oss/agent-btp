@@ -48,6 +48,7 @@ def send_sms(to_number: str, message: str) -> dict:
         r.raise_for_status()
         return r.json()
     except Exception as e:
+        print(f"❌ Erreur SMS : {e}")
         return {"error": str(e)}
 
 def send_whatsapp(to_number: str, text: str) -> dict:
@@ -61,6 +62,7 @@ def send_whatsapp(to_number: str, text: str) -> dict:
         r.raise_for_status()
         return r.json()
     except Exception as e:
+        print(f"❌ Erreur WhatsApp : {e}")
         return {"error": str(e)}
 
 # ---------- Stripe & Flask ----------
@@ -83,7 +85,7 @@ SYSTEM_PROMPT = """Tu es Bati, l'assistant virtuel de BatiSwift (plateforme BTP)
 Règles :
 1. Sois poli, rassurant, et professionnel.
 2. Demande systématiquement : localisation (ville), type d'urgence, type de travaux, budget estimé.
-3. Si le client mentionne une ville ou code postal, vérifie si c'est dans la zone de chalandise de l'artisan (si fourni).
+3. Si le client mentionne une ville ou code postal, vérifie si c'est dans la zone de chalandise de l'artisan (si fournie).
 4. Classe la demande en [🚨 URGENCE ABSOLUE] (fuite, panne électrique) ou [📅 À TRAITER CE SOIR] (devis, peinture).
 5. Pour une urgence, dis que tu préviens l'artisan immédiatement.
 6. Pour un devis, propose un créneau de rappel et demande 1-2 photos.
@@ -154,7 +156,8 @@ def purchase_lead():
         )
         reserve_lead_for_checkout(lead_id, artisan['id'], checkout.id)
         return jsonify({'sessionId': checkout.id, 'url': checkout.url})
-    except Exception as e: return jsonify({'error': str(e)}), 500
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 @flask_app.route('/api/artisan/subscribe', methods=['POST'])
 def subscribe():
@@ -170,7 +173,8 @@ def subscribe():
             metadata={'artisan_id': artisan['id']}
         )
         return jsonify({'sessionId': checkout.id, 'url': checkout.url})
-    except Exception as e: return jsonify({'error': str(e)}), 500
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 @flask_app.route('/api/artisan/subscription/status', methods=['GET'])
 def subscription_status():
@@ -295,10 +299,7 @@ def handle_inbound_sms():
             messages=[{"role": "user", "content": text}]
         )
         ai_answer = response.content[0].text
-        # Extraire le tag d'urgence
-        urgency_tag = "normal"
-        if "[🚨" in ai_answer: urgency_tag = "urgent"
-        elif "[📅" in ai_answer: urgency_tag = "normal"
+        urgency_tag = "urgent" if "[🚨" in ai_answer else "normal"
     except Exception as e:
         print(f"❌ Erreur Claude SMS : {e}")
         ai_answer = "⚠️ Problème technique. L'artisan vous rappelle bientôt."
