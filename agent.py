@@ -22,7 +22,7 @@ from database import (
     get_artisan_by_token, reserve_lead_for_checkout, fulfill_lead_purchase,
     get_lead, get_artisan_by_telegram, update_artisan_telegram, create_artisan,
     get_artisan_by_email, get_active_subscribers, update_subscription_status,
-    get_db
+    get_db, get_artisan_zones, set_artisan_zones
 )
 from config import (
     TELEGRAM_BOT_TOKEN, PUBLIC_BASE_URL, STRIPE_SECRET_KEY,
@@ -128,7 +128,18 @@ def artisan_me():
     artisan = get_artisan_from_request()
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
-    return jsonify({'id': artisan['id'], 'name': artisan['name'], 'email': artisan['email']})
+    # Récupérer les zones
+    zones = get_artisan_zones(artisan['id'])
+    return jsonify({
+        'id': artisan['id'],
+        'name': artisan['name'],
+        'email': artisan['email'],
+        'phone': artisan.get('artisan_phone', ''),
+        'whatsapp': artisan.get('artisan_whatsapp', ''),
+        'trade': artisan.get('trade', ''),
+        'zones': zones,
+        'auto_relance': bool(artisan.get('auto_relance', 0))
+    })
 
 @flask_app.route('/api/leads/purchase', methods=['POST'])
 def purchase_lead():
@@ -191,10 +202,14 @@ def get_settings():
     artisan = get_artisan_from_request()
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
+    zones = get_artisan_zones(artisan['id'])
     return jsonify({
         'phone': artisan.get('artisan_phone', ''),
         'whatsapp': artisan.get('artisan_whatsapp', ''),
-        'auto_relance': bool(artisan.get('auto_relance', 0))
+        'auto_relance': bool(artisan.get('auto_relance', 0)),
+        'zones': zones,
+        'name': artisan['name'],
+        'trade': artisan.get('trade', '')
     })
 
 @flask_app.route('/api/artisan/settings', methods=['POST'])
@@ -203,11 +218,20 @@ def update_settings():
     if not artisan:
         return jsonify({'error': 'Non autorisé'}), 401
     data = request.get_json()
+    name = data.get('name')
+    phone = data.get('phone')
+    whatsapp = data.get('whatsapp')
+    auto_relance = 1 if data.get('auto_relance') else 0
+    zones = data.get('zones', [])
     with get_db() as conn:
-        conn.execute(
-            "UPDATE artisans SET artisan_phone = ?, artisan_whatsapp = ?, auto_relance = ? WHERE id = ?",
-            (data.get('phone', ''), data.get('whatsapp', ''), 1 if data.get('auto_relance') else 0, artisan['id'])
-        )
+        if name:
+            conn.execute("UPDATE artisans SET name = ? WHERE id = ?", (name, artisan['id']))
+        if phone is not None:
+            conn.execute("UPDATE artisans SET artisan_phone = ? WHERE id = ?", (phone, artisan['id']))
+        if whatsapp is not None:
+            conn.execute("UPDATE artisans SET artisan_whatsapp = ? WHERE id = ?", (whatsapp, artisan['id']))
+        conn.execute("UPDATE artisans SET auto_relance = ? WHERE id = ?", (auto_relance, artisan['id']))
+    set_artisan_zones(artisan['id'], zones)
     return jsonify({'success': True})
 
 @flask_app.route('/api/artisan/register', methods=['POST'])
@@ -224,10 +248,8 @@ def register_artisan():
     artisan = create_artisan(name=name, phone=phone, email=email)
     return jsonify({'success': True, 'dashboard_url': f"{FRONTEND_URL}/artisan-dashboard.html?token={artisan['auth_token']}", 'token': artisan['auth_token']})
 
-# ====== NOUVELLE ROUTE : CONNEXION ======
 @flask_app.route('/api/artisan/login', methods=['POST'])
 def artisan_login():
-    """Permet à un artisan existant de se connecter avec son email."""
     data = request.get_json()
     email = data.get('email')
     if not email:
@@ -338,51 +360,39 @@ async def send_telegram_message(chat_id: int, text: str):
 
 # ---------- RELANCE AUTOMATIQUE (thread) ----------
 def run_relance():
-    """Fonction de relance tournant en arrière-plan (vérifie toutes les heures)."""
     import asyncio
     from telegram import Bot as TGBot
-    
+
     async def relancer():
         bot = TGBot(token=TELEGRAM_BOT_TOKEN)
         while True:
             try:
                 with get_db() as conn:
-                    # Leads non vendus (available) datant de plus de 3 jours
                     trois_jours = datetime.now() - timedelta(days=3)
                     rows = conn.execute(
                         "SELECT id, client_telegram_id, client_phone, description FROM leads "
                         "WHERE status = 'available' AND created_at < ? AND (relance_envoyee IS NULL OR relance_envoyee = 0)",
                         (trois_jours.isoformat(),)
                     ).fetchall()
-                    
                     for row in rows:
                         lead = dict(row)
                         message = "👷 Bonjour ! Bati ici, de la part de l'artisan. Vous aviez demandé un devis il y a quelques jours. Souhaitez-vous qu'on le relance ou que l'on précise certains points ?"
-                        
-                        # Envoyer via Telegram si client_telegram_id existe
                         if lead.get('client_telegram_id'):
                             try:
                                 await bot.send_message(chat_id=lead['client_telegram_id'], text=message)
                                 print(f"📨 Relance Telegram envoyée pour lead #{lead['id']}")
                             except Exception as e:
                                 print(f"❌ Erreur envoi relance Telegram lead #{lead['id']}: {e}")
-                        
-                        # Marquer comme relancé
-                        conn.execute(
-                            "UPDATE leads SET relance_envoyee = 1 WHERE id = ?",
-                            (lead['id'],)
-                        )
+                        conn.execute("UPDATE leads SET relance_envoyee = 1 WHERE id = ?", (lead['id'],))
                     conn.commit()
             except Exception as e:
                 print(f"❌ Erreur dans le thread de relance : {e}")
-            
-            await asyncio.sleep(3600)  # 1 heure
-    
+            await asyncio.sleep(3600)
+
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     loop.run_until_complete(relancer())
 
-# Démarrer le thread de relance (daemon pour ne pas bloquer l'arrêt)
 relance_thread = threading.Thread(target=run_relance, daemon=True)
 relance_thread.start()
 
