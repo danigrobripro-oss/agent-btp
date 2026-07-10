@@ -343,4 +343,19 @@ def get_public_stats() -> dict:
         artisans = conn.execute("SELECT COUNT(*) FROM artisans").fetchone()[0]
         leads_total = conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
     return {"artisans": artisans, "leads_total": leads_total}
-     
+
+
+# ========== FONCTION MANQUANTE POUR L'IMPORT ==========
+def append_photos_to_latest_lead(client_telegram_id: int, photo_urls: list[str]) -> None:
+    """Ajoute des photos au lead le plus récent du client (non vendu)."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id FROM leads WHERE client_telegram_id = ? AND status != 'sold' ORDER BY created_at DESC LIMIT 1",
+            (client_telegram_id,)
+        ).fetchone()
+        if row:
+            lead_id = row["id"]
+            existing = conn.execute("SELECT photo_urls FROM leads WHERE id = ?", (lead_id,)).fetchone()
+            urls = json.loads(existing["photo_urls"]) if existing and existing["photo_urls"] else []
+            urls.extend(photo_urls)
+            conn.execute("UPDATE leads SET photo_urls = ? WHERE id = ?", (json.dumps(urls), lead_id))
