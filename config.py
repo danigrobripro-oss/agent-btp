@@ -1,4 +1,4 @@
-"""Configuration BatiFlash — variables d'environnement."""
+"""Configuration BatiSwift — variables d'environnement."""
 import os
 from pathlib import Path
 
