@@ -425,165 +425,20 @@ def run_relance():
 relance_thread = threading.Thread(target=run_relance, daemon=True)
 relance_thread.start()
 
-# ---------- Lancement Flask ----------
-def run_flask():
-    flask_app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
-
-threading.Thread(target=run_flask, daemon=True).start()
-
-# ---------- Bot Telegram ----------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
-    if args and args[0] == "artisan":
-        user = update.effective_user
-        existing = get_artisan_by_telegram(user.id)
-        if existing:
-            update_artisan_telegram(existing["id"], user.id, update.effective_chat.id)
-            await update.message.reply_text(
-                f"Bienvenue {existing['name']} ! Votre espace pro : {FRONTEND_URL}/artisan-dashboard.html?token={existing['auth_token']}"
-            )
-            return ConversationHandler.END
-        context.user_data['artisan_reg'] = True
-        await update.message.reply_text("👷 Inscription artisan BatiSwift\nQuel est votre nom / raison sociale ?")
-        return "ARTISAN_NAME"
-    else:
-        await update.message.reply_text(
-            "👋 Bonjour ! Je suis Bati, l'assistant BatiSwift.\nDécrivez votre besoin (type de travaux, localisation, urgence, surface estimée)."
-        )
-        return
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_message = update.message.text
-    user_id = update.effective_user.id
-    user_name = update.effective_user.full_name or "Client"
-    print(f"📨 Message Telegram de {user_name} (ID {user_id}) : {user_message}")
-
-    # Traduction automatique du message (si configuré)
-    translated_message = translate_text(user_message, DEFAULT_LANGUAGE)
-    if translated_message != user_message:
-        print(f"🌍 Traduit en {DEFAULT_LANGUAGE} : {translated_message}")
-
-    try:
-        response = client.messages.create(
-            model=MODEL_NAME,
-            max_tokens=500,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": translated_message}]
-        )
-        ai_answer = response.content[0].text
-        urgency_tag = "urgent" if "[🚨" in ai_answer else "normal"
-    except Exception as e:
-        print(f"❌ Erreur Claude : {e}")
-        ai_answer = "⚠️ Problème technique. L'artisan vous rappelle bientôt."
-        urgency_tag = "normal"
-
-    await update.message.reply_text(ai_answer)
-
-    # Horodatage
-    try:
-        from zoneinfo import ZoneInfo
-        now_paris = update.message.date.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Paris"))
-    except ImportError:
-        now_paris = update.message.date + timedelta(hours=2)
-    horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
-
-    # Génération du brief technique (extraction)
-    surface = "Non précisée"
-    materiau = "Non précisé"
-    temps = "Non estimé"
-    # À améliorer avec un parser plus robuste
-
-    # Résumé pour les artisans abonnés
-    resume = (
-        f"📋 **Nouveau message client Telegram**\n"
-        f"👤 Client : {user_name} (ID: {user_id})\n"
-        f"💬 Message : {user_message}\n"
-        f"🤖 Réponse Bati : {ai_answer}\n"
-        f"🕒 {horodatage}\n"
-        f"📐 Surface estimée : {surface}\n"
-        f"🔧 Matériaux : {materiau}\n"
-        f"⏱️ Temps estimé : {temps}"
-    )
-    for subscriber in get_active_subscribers():
-        artisan = get_artisan_by_id(subscriber)
-        if not artisan:
-            continue
-        if artisan.get('telegram_chat_id'):
-            await context.bot.send_message(chat_id=artisan['telegram_chat_id'], text=resume)
-        if artisan.get('artisan_whatsapp'):
-            send_whatsapp(artisan['artisan_whatsapp'], resume)
-
-    lead_id = create_lead(
-        client_telegram_id=user_id,
-        trade_type="Non précisé",
-        description=user_message,
-        client_name=user_name,
-        urgency=urgency_tag,
-        surface_estimee=surface,
-        materiau_checklist=materiau,
-        temps_estime=temps
-    )
-    print(f"📝 Lead enregistré : #{lead_id}")
-
-async def collect_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.photo:
-        file_id = update.message.photo[-1].file_id
-        user_id = update.effective_user.id
-        append_photos_to_latest_lead(user_id, [file_id])
-        await update.message.reply_text("📸 Photo reçue, merci !")
-
-# ---------- Inscription artisan via Telegram ----------
-async def artisan_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data['artisan_name'] = update.message.text
-    await update.message.reply_text("Votre numéro de téléphone professionnel ?")
-    return "ARTISAN_PHONE"
-
-async def artisan_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data['artisan_phone'] = update.message.text
-    await update.message.reply_text("Votre email professionnel ?")
-    return "ARTISAN_EMAIL"
-
-async def artisan_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    email = update.message.text
-    user = update.effective_user
-    chat = update.effective_chat
-    artisan = create_artisan(
-        name=context.user_data.get('artisan_name', user.first_name),
-        phone=context.user_data.get('artisan_phone'),
-        email=email,
-        telegram_user_id=user.id,
-        telegram_chat_id=chat.id
-    )
-    await update.message.reply_text(
-        f"✅ Inscription réussie !\nVotre espace pro : {FRONTEND_URL}/artisan-dashboard.html?token={artisan['auth_token']}"
-    )
-    context.user_data.clear()
-    return ConversationHandler.END
-
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    await update.message.reply_text("Annulé.")
-    return ConversationHandler.END
-
-async def pro_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.args = ["artisan"]
-    return await start(update, context)
-
-artisan_conv = ConversationHandler(
-    entry_points=[CommandHandler("pro", pro_command)],
-    states={
-        "ARTISAN_NAME": [MessageHandler(filters.TEXT & ~filters.COMMAND, artisan_name)],
-        "ARTISAN_PHONE": [MessageHandler(filters.TEXT & ~filters.COMMAND, artisan_phone)],
-        "ARTISAN_EMAIL": [MessageHandler(filters.TEXT & ~filters.COMMAND, artisan_email)],
-    },
-    fallbacks=[CommandHandler("cancel", cancel)],
-)
-
-if __name__ == "__main__":
+# ========== Fonction de démarrage du bot (modifiée) ==========
+def run_bot():
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(artisan_conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
-    print("🚀 Bot BatiSwift démarré (Claude + SQLite + Stripe + Infobip + WhatsApp + Relance + Traduction)")
+    print("🤖 Bot Telegram démarré en arrière-plan")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+# ========== Lancement (inversé) ==========
+if __name__ == "__main__":
+    # Le bot tourne dans un thread séparé
+    bot_thread = threading.Thread(target=run_bot, daemon=True)
+    bot_thread.start()
+    # Flask sur le thread principal (pour que Render détecte le port)
+    flask_app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
