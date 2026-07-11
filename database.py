@@ -1,4 +1,4 @@
-"""Base SQLite BatiSwift — artisans, leads techniques, notifications."""
+"""Base SQLite BatiSwift — artisans, leads techniques, notifications, zones."""
 from __future__ import annotations
 
 import json
@@ -81,6 +81,7 @@ def init_db() -> None:
                 statut_lead TEXT DEFAULT 'nouveau',
                 dernier_contact TEXT,
                 temps_reel INTEGER,
+                budget_estime INTEGER,
                 FOREIGN KEY (buyer_artisan_id) REFERENCES artisans(id)
             );
 
@@ -111,13 +112,13 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_artisans_token ON artisans(auth_token);
             CREATE INDEX IF NOT EXISTS idx_artisans_email ON artisans(email);
         """)
-        # Ajout colonnes pour bases existantes
-        for col in ['artisan_phone', 'artisan_whatsapp', 'auto_relance', 'push_sms', 'push_whatsapp', 'zones']:
+        # Ajout des colonnes pour les bases existantes (sécurité)
+        for col in ['artisan_phone', 'artisan_whatsapp', 'auto_relance', 'push_sms', 'push_whatsapp', 'zones', 'language']:
             try:
                 conn.execute(f"ALTER TABLE artisans ADD COLUMN {col} DEFAULT ''")
             except sqlite3.OperationalError:
                 pass
-        for col in ['surface_estimee', 'materiau_checklist', 'statut_lead', 'dernier_contact', 'temps_reel']:
+        for col in ['surface_estimee', 'materiau_checklist', 'statut_lead', 'dernier_contact', 'temps_reel', 'budget_estime']:
             try:
                 conn.execute(f"ALTER TABLE leads ADD COLUMN {col} DEFAULT ''")
             except sqlite3.OperationalError:
@@ -190,13 +191,14 @@ def update_subscription_status(artisan_id: int, active: bool, stripe_subscriptio
             conn.execute("UPDATE artisans SET subscription_active = ? WHERE id = ?", (1 if active else 0, artisan_id))
 
 
-# ========== LEADS (TECHNIQUES) ==========
+# ========== LEADS ==========
 def create_lead(
     client_telegram_id=None, client_phone=None, trade_type="Autre",
     location_city=None, location_postal=None, location_address=None,
     urgency="normal", description=None,
     client_name=None, client_email=None, photo_urls=None, source="telegram",
-    urgency_tag="normal", surface_estimee=None, materiau_checklist=None, temps_estime=None
+    urgency_tag="normal", surface_estimee=None, materiau_checklist=None,
+    temps_estime=None, budget_estime=None
 ) -> int:
     with get_db() as conn:
         cur = conn.execute("""
@@ -204,13 +206,13 @@ def create_lead(
                 client_telegram_id, client_phone, trade_type, location_city, location_postal, location_address,
                 urgency, description, client_name, client_email, photo_urls,
                 price_cents, status, created_at, source, urgency_tag,
-                surface_estimee, materiau_checklist, temps_estime
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1000, 'available', ?, ?, ?, ?, ?, ?)
+                surface_estimee, materiau_checklist, temps_estime, budget_estime
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1000, 'available', ?, ?, ?, ?, ?, ?, ?)
         """, (
             client_telegram_id, client_phone, trade_type, location_city, location_postal, location_address,
             urgency, description, client_name, client_email, photo_urls,
             _now(), source, urgency_tag,
-            surface_estimee, materiau_checklist, temps_estime
+            surface_estimee, materiau_checklist, temps_estime, budget_estime
         ))
         return int(cur.lastrowid)
 
@@ -225,7 +227,8 @@ def list_available_leads() -> list[dict]:
     with get_db() as conn:
         rows = conn.execute("""
             SELECT id, trade_type, location_city, urgency, description,
-                   photo_urls, created_at, urgency_tag, surface_estimee, materiau_checklist, temps_estime, statut_lead
+                   photo_urls, created_at, urgency_tag, surface_estimee,
+                   materiau_checklist, temps_estime, statut_lead, budget_estime
             FROM leads WHERE status = 'available'
             ORDER BY CASE urgency WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
         """).fetchall()
@@ -260,6 +263,23 @@ def fulfill_lead_purchase(lead_id: int, artisan_id: int, stripe_payment_intent: 
     return dict(row) if row else None
 
 
+def append_photos_to_latest_lead(client_telegram_id: int, file_ids: list[str]) -> bool:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, photo_urls FROM leads WHERE client_telegram_id = ? AND status = 'available' ORDER BY id DESC LIMIT 1",
+            (client_telegram_id,)
+        ).fetchone()
+        if not row:
+            return False
+        photos = json.loads(row["photo_urls"] or "[]")
+        for fid in file_ids:
+            ref = f"telegram://{fid}"
+            if ref not in photos:
+                photos.append(ref)
+        conn.execute("UPDATE leads SET photo_urls = ? WHERE id = ?", (json.dumps(photos), row["id"]))
+    return True
+
+
 def get_leads_for_relance(days: int = 3, limit: int = 50) -> list[dict]:
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
     with get_db() as conn:
@@ -278,7 +298,7 @@ def mark_relance_sent(lead_id: int, canal: str = "telegram", status: str = "sent
                      (lead_id, canal, status, message, _now()))
 
 
-# ========== GESTION DES STATUTS ET NOTES ==========
+# ========== GESTION DES STATUTS, NOTES, TEMPS ==========
 def update_lead_status(lead_id: int, statut: str) -> None:
     with get_db() as conn:
         conn.execute("UPDATE leads SET statut_lead = ?, dernier_contact = ? WHERE id = ?", (statut, _now(), lead_id))
@@ -343,19 +363,3 @@ def get_public_stats() -> dict:
         artisans = conn.execute("SELECT COUNT(*) FROM artisans").fetchone()[0]
         leads_total = conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
     return {"artisans": artisans, "leads_total": leads_total}
-
-
-# ========== FONCTION MANQUANTE POUR L'IMPORT ==========
-def append_photos_to_latest_lead(client_telegram_id: int, photo_urls: list[str]) -> None:
-    """Ajoute des photos au lead le plus récent du client (non vendu)."""
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT id FROM leads WHERE client_telegram_id = ? AND status != 'sold' ORDER BY created_at DESC LIMIT 1",
-            (client_telegram_id,)
-        ).fetchone()
-        if row:
-            lead_id = row["id"]
-            existing = conn.execute("SELECT photo_urls FROM leads WHERE id = ?", (lead_id,)).fetchone()
-            urls = json.loads(existing["photo_urls"]) if existing and existing["photo_urls"] else []
-            urls.extend(photo_urls)
-            conn.execute("UPDATE leads SET photo_urls = ? WHERE id = ?", (json.dumps(urls), lead_id))
