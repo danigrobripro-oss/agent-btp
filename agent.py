@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# agent.py – BatiSwift : assistant technique universel (sans logique financière)
+# agent.py – BâtiSwift (corrigé)
 import os
 import threading
 import anthropic
@@ -16,7 +16,7 @@ from telegram.ext import (
     ConversationHandler, ContextTypes
 )
 
-# Modules internes
+# Modules internes (vérifier que toutes les fonctions existent)
 from database import (
     init_db, create_lead, append_photos_to_latest_lead, list_available_leads,
     get_artisan_by_token, reserve_lead_for_checkout, fulfill_lead_purchase,
@@ -30,47 +30,39 @@ from config import (
     STRIPE_WEBHOOK_SECRET, FLASK_SECRET_KEY, STRIPE_SUBSCRIPTION_PRICE_ID
 )
 
-# ---------- Infobip ----------
+# ---------- INFOBIP ----------
 INFOBIP_API_KEY = os.getenv("INFOBIP_API_KEY")
 INFOBIP_BASE_URL = os.getenv("INFOBIP_BASE_URL")
 INFOBIP_SENDER_SMS = os.getenv("INFOBIP_SENDER_SMS", "BatiSwift")
 INFOBIP_SENDER_WHATSAPP = os.getenv("INFOBIP_SENDER_WHATSAPP")
 
-# ---------- Traduction ----------
-TRANSLATION_API_KEY = os.getenv("TRANSLATION_API_KEY")  # DeepL ou Google Translate
+# ---------- DEEPL (TRADUCTION) ----------
+TRANSLATION_API_KEY = os.getenv("TRANSLATION_API_KEY")
 DEFAULT_LANGUAGE = os.getenv("DEFAULT_LANGUAGE", "fr")
 
 def translate_text(text, target_lang="fr"):
-    """Traduit un texte vers la langue cible (placeholder)."""
     if not TRANSLATION_API_KEY:
         return text
-    # Intégration avec DeepL ou Google Translate
-    # Exemple avec DeepL (API payante) :
+    # Intégration DeepL (à activer avec une vraie clé)
     # url = "https://api.deepl.com/v2/translate"
     # params = {"auth_key": TRANSLATION_API_KEY, "text": text, "target_lang": target_lang}
     # response = requests.post(url, data=params)
     # return response.json()["translations"][0]["text"]
-    return text  # À remplacer par une vraie implémentation
+    return text
 
-# ---------- Prix fixe des leads ----------
-LEAD_PRICE_CENTS = 1000  # 10 € universel
+# ---------- PRIX FIXE DES LEADS ----------
+LEAD_PRICE_CENTS = 1000  # 10 €
 
+# ---------- FONCTIONS SMS/WHATSAPP ----------
 def send_sms(to_number: str, message: str) -> dict:
     if not INFOBIP_API_KEY or not INFOBIP_BASE_URL:
         return {"error": "Infobip non configuré"}
     url = f"{INFOBIP_BASE_URL}/sms/2/text/advanced"
-    payload = {
-        "messages": [{
-            "from": INFOBIP_SENDER_SMS,
-            "destinations": [{"to": to_number}],
-            "text": message
-        }]
-    }
+    payload = {"messages": [{"from": INFOBIP_SENDER_SMS, "destinations": [{"to": to_number}], "text": message}]}
     headers = {"Authorization": f"App {INFOBIP_API_KEY}", "Content-Type": "application/json"}
     try:
         r = requests.post(url, json=payload, headers=headers, timeout=10)
         r.raise_for_status()
-        print(f"✅ SMS envoyé à {to_number}")
         return r.json()
     except Exception as e:
         print(f"❌ Erreur SMS : {e}")
@@ -85,20 +77,19 @@ def send_whatsapp(to_number: str, text: str) -> dict:
     try:
         r = requests.post(url, json=payload, headers=headers, timeout=10)
         r.raise_for_status()
-        print(f"✅ WhatsApp envoyé à {to_number}")
         return r.json()
     except Exception as e:
         print(f"❌ Erreur WhatsApp : {e}")
         return {"error": str(e)}
 
-# ---------- Stripe & Flask ----------
+# ---------- STRIPE & FLASK ----------
 stripe.api_key = STRIPE_SECRET_KEY
-PORT = int(os.getenv("PORT", 8000))
+PORT = int(os.getenv("PORT", 8000))   # Render injecte PORT
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://batiswift.onrender.com")
 
 init_db()
 
-# ---------- Claude ----------
+# ---------- CLAUDE ----------
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY manquante")
@@ -112,34 +103,20 @@ except Exception as e:
     print(f"❌ Claude API erreur au démarrage : {e}")
 
 SYSTEM_PROMPT = """Tu es Bati, l'assistant virtuel de BatiSwift, une plateforme d’accompagnement technique pour artisans du BTP.
-
 **Règles :**
 1. Sois poli, rassurant, professionnel et technique.
-2. Demande systématiquement :
-   - Localisation (ville, pays)
-   - Type de travaux
-   - Urgence (urgent / normal / pas pressé)
-   - Surface estimée (en m²)
-   - Description technique du problème
-3. Ne demande JAMAIS le budget ou le prix.
+2. Demande systématiquement : localisation, type de travaux, urgence, surface estimée, et description technique.
+3. Ne demande JAMAIS le budget.
 4. Si c’est une urgence, dis que tu préviens l’artisan immédiatement.
 5. Pour un devis, propose un créneau de rappel et demande 1‑2 photos.
 6. Réponds en français, concis, sans balises.
-7. À la fin, ajoute une balise de priorité : [🚨 URGENCE] ou [📅 DEVIS].
+7. À la fin, ajoute une balise [🚨 URGENCE] ou [📅 DEVIS].
+Génère un résumé structuré pour l’artisan : nature du problème, tâches, surface, matériaux, temps estimé."""
 
-**Génération du brief technique :**
-À la fin de la conversation, génère un résumé structuré pour l’artisan :
-- Nature du problème
-- Tâches à accomplir
-- Surface estimée
-- Check-list quantitative (ex: "Prévoir environ 10L de peinture pour 30m²")
-- Temps estimé (ex: 4h)
-
-Ne mentionne jamais de prix ou de coût."""
-
-# ---------- Flask ----------
+# ---------- FLASK ----------
 flask_app = Flask(__name__)
-CORS(flask_app, origins=["https://batiswift.onrender.com", "https://batiflash.onrender.com"])
+# CORS permissif (à restreindre après tests)
+CORS(flask_app, resources={r"/*": {"origins": "*"}})
 flask_app.secret_key = FLASK_SECRET_KEY
 
 def get_artisan_from_request():
@@ -148,7 +125,7 @@ def get_artisan_from_request():
         return None
     return get_artisan_by_token(token)
 
-# ---------- Routes API ----------
+# ---------- ROUTES ----------
 @flask_app.route('/')
 def health():
     return "OK - BatiSwift API"
@@ -196,8 +173,8 @@ def purchase_lead():
                 'quantity': 1
             }],
             mode='payment',
-            success_url=f"{FRONTEND_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url=f"{FRONTEND_URL}/artisan-dashboard.html",
+            success_url=f"{FRONTEND_URL}/artisan.html?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{FRONTEND_URL}/artisan.html",
             metadata={'lead_id': lead_id, 'artisan_id': artisan['id']}
         )
         reserve_lead_for_checkout(lead_id, artisan['id'], checkout.id)
@@ -215,8 +192,8 @@ def subscribe():
             payment_method_types=['card'],
             line_items=[{'price': STRIPE_SUBSCRIPTION_PRICE_ID, 'quantity': 1}],
             mode='subscription',
-            success_url=f"{FRONTEND_URL}/artisan-dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url=f"{FRONTEND_URL}/artisan-dashboard.html",
+            success_url=f"{FRONTEND_URL}/artisan.html?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{FRONTEND_URL}/artisan.html",
             metadata={'artisan_id': artisan['id']}
         )
         return jsonify({'sessionId': checkout.id, 'url': checkout.url})
@@ -270,7 +247,23 @@ def artisan_login():
         return jsonify({'error': 'Email non trouvé'}), 404
     return jsonify({'token': artisan['auth_token'], 'success': True})
 
-# ========== GESTION DES LEADS (STATUT, NOTES, TEMPS) ==========
+@flask_app.route('/api/artisan/register', methods=['POST'])
+def register_artisan():
+    data = request.get_json()
+    name = data.get('name')
+    email = data.get('email')
+    phone = data.get('phone')
+    trade = data.get('trade')
+    zone = data.get('zone')
+    if not name or not email:
+        return jsonify({'error': 'Nom et email requis'}), 400
+    existing = get_artisan_by_email(email)
+    if existing:
+        return jsonify({'error': 'Email déjà inscrit', 'dashboard_url': f"{FRONTEND_URL}/artisan.html?token={existing['auth_token']}"}), 409
+    artisan = create_artisan(name=name, phone=phone, email=email)
+    return jsonify({'success': True, 'dashboard_url': f"{FRONTEND_URL}/artisan.html?token={artisan['auth_token']}", 'token': artisan['auth_token']})
+
+# ---------- GESTION DES LEADS (STATUT, NOTES, TEMPS) ----------
 @flask_app.route('/api/leads/<int:lead_id>/status', methods=['PUT'])
 def update_lead_statut(lead_id):
     artisan = get_artisan_from_request()
@@ -322,7 +315,6 @@ def handle_inbound_sms():
     from_number = data.get('from') or data.get('sender')
     text = data.get('text') or data.get('message')
     print(f"📨 SMS reçu de {from_number} : {text}")
-
     if not from_number or not text:
         return jsonify({"status": "error", "reason": "missing fields"}), 400
 
@@ -342,19 +334,15 @@ def handle_inbound_sms():
 
     send_sms(from_number, ai_answer)
 
-    # Extraction des infos techniques (à améliorer avec un parser)
-    surface = "Non précisée"
-    materiau = "Non précisé"
-    temps = "Non estimé"
-
+    # Créer le lead (avec des valeurs par défaut)
     lead_id = create_lead(
         client_phone=from_number,
         description=text,
         urgency=urgency_tag,
         trade_type="Non précisé",
-        surface_estimee=surface,
-        materiau_checklist=materiau,
-        temps_estime=temps
+        surface_estimee="Non précisée",
+        materiau_checklist="Non précisé",
+        temps_estime="Non estimé"
     )
     print(f"📝 Lead SMS enregistré : #{lead_id}")
 
@@ -425,20 +413,155 @@ def run_relance():
 relance_thread = threading.Thread(target=run_relance, daemon=True)
 relance_thread.start()
 
-# ========== Fonction de démarrage du bot (modifiée) ==========
+# ---------- BOT TELEGRAM ----------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args
+    if args and args[0] == "artisan":
+        user = update.effective_user
+        existing = get_artisan_by_telegram(user.id)
+        if existing:
+            update_artisan_telegram(existing["id"], user.id, update.effective_chat.id)
+            await update.message.reply_text(
+                f"Bienvenue {existing['name']} ! Votre espace pro : {FRONTEND_URL}/artisan.html?token={existing['auth_token']}"
+            )
+            return ConversationHandler.END
+        context.user_data['artisan_reg'] = True
+        await update.message.reply_text("👷 Inscription artisan BatiSwift\nQuel est votre nom / raison sociale ?")
+        return "ARTISAN_NAME"
+    else:
+        await update.message.reply_text(
+            "👋 Bonjour ! Je suis Bati, l'assistant BatiSwift.\nDécrivez votre besoin (type de travaux, localisation, urgence, surface estimée)."
+        )
+        return
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_message = update.message.text
+    user_id = update.effective_user.id
+    user_name = update.effective_user.full_name or "Client"
+    print(f"📨 Message Telegram de {user_name} (ID {user_id}) : {user_message}")
+
+    translated_message = translate_text(user_message, DEFAULT_LANGUAGE)
+    if translated_message != user_message:
+        print(f"🌍 Traduit en {DEFAULT_LANGUAGE} : {translated_message}")
+
+    try:
+        response = client.messages.create(
+            model=MODEL_NAME,
+            max_tokens=500,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": translated_message}]
+        )
+        ai_answer = response.content[0].text
+        urgency_tag = "urgent" if "[🚨" in ai_answer else "normal"
+    except Exception as e:
+        print(f"❌ Erreur Claude : {e}")
+        ai_answer = "⚠️ Problème technique. L'artisan vous rappelle bientôt."
+        urgency_tag = "normal"
+
+    await update.message.reply_text(ai_answer)
+
+    try:
+        from zoneinfo import ZoneInfo
+        now_paris = update.message.date.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Paris"))
+    except ImportError:
+        now_paris = update.message.date + timedelta(hours=2)
+    horodatage = now_paris.strftime('%d/%m/%Y %H:%M')
+
+    resume = (
+        f"📋 **Nouveau message client Telegram**\n"
+        f"👤 Client : {user_name} (ID: {user_id})\n"
+        f"💬 Message : {user_message}\n"
+        f"🤖 Réponse Bati : {ai_answer}\n"
+        f"🕒 {horodatage}"
+    )
+    for subscriber in get_active_subscribers():
+        artisan = get_artisan_by_id(subscriber)
+        if not artisan:
+            continue
+        if artisan.get('telegram_chat_id'):
+            await context.bot.send_message(chat_id=artisan['telegram_chat_id'], text=resume)
+        if artisan.get('artisan_whatsapp'):
+            send_whatsapp(artisan['artisan_whatsapp'], resume)
+
+    lead_id = create_lead(
+        client_telegram_id=user_id,
+        trade_type="Non précisé",
+        description=user_message,
+        client_name=user_name,
+        urgency=urgency_tag,
+        surface_estimee="Non précisée",
+        materiau_checklist="Non précisé",
+        temps_estime="Non estimé"
+    )
+    print(f"📝 Lead enregistré : #{lead_id}")
+
+async def collect_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.photo:
+        file_id = update.message.photo[-1].file_id
+        user_id = update.effective_user.id
+        append_photos_to_latest_lead(user_id, [file_id])
+        await update.message.reply_text("📸 Photo reçue, merci !")
+
+# ---------- INSCRIPTION ARTISAN VIA TELEGRAM ----------
+async def artisan_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['artisan_name'] = update.message.text
+    await update.message.reply_text("Votre numéro de téléphone professionnel ?")
+    return "ARTISAN_PHONE"
+
+async def artisan_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['artisan_phone'] = update.message.text
+    await update.message.reply_text("Votre email professionnel ?")
+    return "ARTISAN_EMAIL"
+
+async def artisan_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    email = update.message.text
+    user = update.effective_user
+    chat = update.effective_chat
+    artisan = create_artisan(
+        name=context.user_data.get('artisan_name', user.first_name),
+        phone=context.user_data.get('artisan_phone'),
+        email=email,
+        telegram_user_id=user.id,
+        telegram_chat_id=chat.id
+    )
+    await update.message.reply_text(
+        f"✅ Inscription réussie !\nVotre espace pro : {FRONTEND_URL}/artisan.html?token={artisan['auth_token']}"
+    )
+    context.user_data.clear()
+    return ConversationHandler.END
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text("Annulé.")
+    return ConversationHandler.END
+
+async def pro_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.args = ["artisan"]
+    return await start(update, context)
+
+artisan_conv = ConversationHandler(
+    entry_points=[CommandHandler("pro", pro_command)],
+    states={
+        "ARTISAN_NAME": [MessageHandler(filters.TEXT & ~filters.COMMAND, artisan_name)],
+        "ARTISAN_PHONE": [MessageHandler(filters.TEXT & ~filters.COMMAND, artisan_phone)],
+        "ARTISAN_EMAIL": [MessageHandler(filters.TEXT & ~filters.COMMAND, artisan_email)],
+    },
+    fallbacks=[CommandHandler("cancel", cancel)],
+)
+
+# ---------- LANCEMENT ----------
 def run_bot():
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(artisan_conv)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, collect_photo))
-    print("🤖 Bot Telegram démarré en arrière-plan")
+    print("🤖 Bot Telegram démarré")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
-# ========== Lancement (inversé) ==========
 if __name__ == "__main__":
-    # Le bot tourne dans un thread séparé
+    # Démarrer le bot dans un thread séparé
     bot_thread = threading.Thread(target=run_bot, daemon=True)
     bot_thread.start()
-    # Flask sur le thread principal (pour que Render détecte le port)
+    # Lancer Flask sur le thread principal (obligatoire pour Render)
     flask_app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
