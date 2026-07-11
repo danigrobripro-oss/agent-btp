@@ -1,9 +1,11 @@
 """
 BâtiSwift — Backend API
 Flask + SQLAlchemy + Claude + Infobip + Stripe
+Version enrichie avec géolocalisation, FAQ, gestion BTP
 """
 import os
 import json
+import math
 import requests
 from datetime import timedelta
 from flask import Flask, request, jsonify, session
@@ -33,7 +35,7 @@ app.config.update(
     SESSION_COOKIE_PATH         = '/',
 )
 
-# CORS — résout les problèmes de cross-origin avec credentials
+# CORS
 FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5500')
 CORS(app,
      supports_credentials=True,
@@ -47,7 +49,6 @@ CORS(app,
      allow_headers=['Content-Type', 'Authorization', 'X-Requested-With'],
      methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'])
 
-# Init DB
 init_db(app)
 
 # ============================================================
@@ -59,6 +60,30 @@ stripe.api_key = os.environ.get('STRIPE_SECRET_KEY', '')
 INFOBIP_API_KEY  = os.environ.get('INFOBIP_API_KEY', '')
 INFOBIP_BASE_URL = os.environ.get('INFOBIP_BASE_URL', 'https://api.infobip.com')
 INFOBIP_SENDER   = os.environ.get('INFOBIP_SENDER', '447860099299')
+
+# ============================================================
+# GÉOCODAGE & DISTANCE
+# ============================================================
+def geocode_ville(ville):
+    """Retourne (lat, lon) pour une ville donnée via Nominatim."""
+    try:
+        url = "https://nominatim.openstreetmap.org/search"
+        resp = requests.get(url, params={"q": ville, "format": "json", "limit": 1},
+                            headers={"User-Agent": "BatiSwift/1.0"}, timeout=5)
+        data = resp.json()
+        if data:
+            return float(data[0]["lat"]), float(data[0]["lon"])
+    except:
+        pass
+    return None, None
+
+def haversine(lat1, lon1, lat2, lon2):
+    """Distance en km entre deux points GPS."""
+    R = 6371
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = math.sin(dlat/2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon/2)**2
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
 
 # ============================================================
 # CLAUDE SYSTEM PROMPT
@@ -79,14 +104,12 @@ DATA:{"type_travaux":"plomberie|electricite|peinture|maconnerie|chauffage|serrur
 
 Le JSON doit être sur UNE SEULE LIGNE sans espace après DATA:"""
 
-
 # ============================================================
 # HELPERS
 # ============================================================
 def send_whatsapp(to: str, message: str) -> bool:
     """Envoie un message WhatsApp via Infobip."""
-    if not INFOBIP_API_KEY:
-        print(f"⚠️  Infobip non configuré. Message pour {to}: {message[:50]}...")
+    if not INFOBIP_API_KEY or not to:
         return False
     url = f"{INFOBIP_BASE_URL}/whatsapp/1/message/text"
     headers = {'Authorization': f'App {INFOBIP_API_KEY}', 'Content-Type': 'application/json'}
@@ -98,21 +121,21 @@ def send_whatsapp(to: str, message: str) -> bool:
         print(f"❌ Infobip error: {e}")
         return False
 
-
 def notify_artisans(lead: Lead):
-    """Notifie les artisans disponibles d'un nouveau lead."""
+    """Notifie les artisans compatibles (même ville/rayon) d'un nouveau lead."""
     artisans = Artisan.query.all()
     for a in artisans:
-        msg = (
-            f"🔔 *BâtiSwift* — Nouveau lead !\n\n"
-            f"📍 Ville : {lead.client_ville}\n"
-            f"🔧 Travaux : {lead.type_travaux}\n"
-            f"⚡ Urgence : {lead.urgence}\n"
-            f"📝 {(lead.description or '')[:120]}...\n\n"
-            f"💶 Achetez ce lead (10€) → {FRONTEND_URL}/dashboard.html"
-        )
-        send_whatsapp(a.telephone, msg)
-
+        # Vérification basique de la proximité
+        if a.ville and lead.client_ville and a.ville.lower() == lead.client_ville.lower():
+            msg = (
+                f"🔔 *BâtiSwift* — Nouveau lead !\n\n"
+                f"📍 Ville : {lead.client_ville}\n"
+                f"🔧 Travaux : {lead.type_travaux}\n"
+                f"⚡ Urgence : {lead.urgence}\n"
+                f"📝 {(lead.description or '')[:120]}...\n\n"
+                f"💶 Achetez ce lead (10€) → {FRONTEND_URL}/dashboard.html"
+            )
+            send_whatsapp(a.telephone, msg)
 
 def require_auth():
     """Retourne l'artisan connecté ou None."""
@@ -120,7 +143,6 @@ def require_auth():
     if not aid:
         return None
     return Artisan.query.get(aid)
-
 
 def parse_claude_response(full_text: str):
     """Sépare la réponse texte du JSON de qualification."""
@@ -133,14 +155,12 @@ def parse_claude_response(full_text: str):
         return text_part.strip(), qualification
     return full_text.strip(), {}
 
-
 # ============================================================
 # ROUTES — SANTÉ
 # ============================================================
 @app.route('/api/health', methods=['GET'])
 def health():
     return jsonify({'status': 'ok', 'service': 'BâtiSwift API', 'version': '1.0.0'})
-
 
 # ============================================================
 # ROUTES — AUTHENTIFICATION ARTISAN
@@ -169,6 +189,11 @@ def artisan_register():
         specialite= data.get('specialite', '').strip(),
     )
     artisan.set_password(data['password'])
+    # Géocode la ville pour faciliter le matching futur
+    lat, lon = geocode_ville(artisan.ville)
+    artisan.latitude = lat
+    artisan.longitude = lon
+
     db.session.add(artisan)
     db.session.commit()
 
@@ -178,7 +203,6 @@ def artisan_register():
 
     return jsonify({'success': True, 'message': f'Bienvenue, {artisan.nom} !',
                     'artisan': artisan.to_dict(private=True)}), 201
-
 
 @app.route('/api/artisan/login', methods=['POST'])
 def artisan_login():
@@ -197,12 +221,10 @@ def artisan_login():
     return jsonify({'success': True, 'message': f'Bienvenue, {artisan.nom} !',
                     'artisan': artisan.to_dict(private=True)})
 
-
 @app.route('/api/artisan/logout', methods=['POST'])
 def artisan_logout():
     session.clear()
     return jsonify({'success': True, 'message': 'Déconnexion réussie.'})
-
 
 @app.route('/api/me', methods=['GET'])
 def get_me():
@@ -210,7 +232,6 @@ def get_me():
     if not artisan:
         return jsonify({'error': 'Non authentifié.', 'authenticated': False}), 401
     return jsonify({'authenticated': True, 'artisan': artisan.to_dict(private=True)})
-
 
 @app.route('/api/artisan/profile', methods=['PUT'])
 def update_profile():
@@ -221,7 +242,11 @@ def update_profile():
     data = request.get_json(silent=True) or {}
     if data.get('nom'):        artisan.nom        = data['nom'].strip()
     if data.get('telephone'):  artisan.telephone  = data['telephone'].strip()
-    if data.get('ville'):      artisan.ville      = data['ville'].strip()
+    if data.get('ville'):
+        artisan.ville = data['ville'].strip()
+        lat, lon = geocode_ville(artisan.ville)
+        artisan.latitude = lat
+        artisan.longitude = lon
     if data.get('rayon'):      artisan.rayon      = int(data['rayon'])
     if data.get('specialite'): artisan.specialite = data['specialite'].strip()
     if data.get('password') and len(data['password']) >= 6:
@@ -229,7 +254,6 @@ def update_profile():
 
     db.session.commit()
     return jsonify({'success': True, 'artisan': artisan.to_dict(private=True)})
-
 
 # ============================================================
 # ROUTES — CLIENT (demande + IA)
@@ -242,11 +266,9 @@ def client_request():
         return jsonify({'error': 'Veuillez décrire votre problème.'}), 400
 
     historique = data.get('historique', [])
-
-    # Build messages list
     messages = historique + [{'role': 'user', 'content': description}]
 
-    # Claude call
+    # Claude
     try:
         resp = claude_client.messages.create(
             model      = 'claude-sonnet-4-20250514',
@@ -264,22 +286,27 @@ def client_request():
         })
 
     response_text, qualification = parse_claude_response(full_text)
-
-    # Update historique
     historique.append({'role': 'user',      'content': description})
     historique.append({'role': 'assistant', 'content': response_text})
 
-    # Create lead if complete
     lead_id = None
     if qualification.get('qualification_complete') and qualification.get('localisation'):
+        ville = qualification['localisation']
+        lat, lon = geocode_ville(ville)
         lead = Lead(
             client_nom       = data.get('nom', 'Anonyme'),
             client_telephone = data.get('telephone', qualification.get('contact', '')),
-            client_ville     = qualification['localisation'],
+            client_ville     = ville,
             description      = description,
             type_travaux     = qualification.get('type_travaux', 'autre'),
             urgence          = qualification.get('urgence', 'normale'),
             statut           = 'disponible',
+            latitude         = lat,
+            longitude        = lon,
+            # Champs BTP fournis par le client (si présents dans la requête)
+            surface_estimee  = data.get('surface_estimee'),
+            materiau_checklist = json.dumps(data.get('materiaux', [])) if data.get('materiaux') else None,
+            budget_estime    = data.get('budget_estime')
         )
         lead.set_historique(historique)
         db.session.add(lead)
@@ -298,7 +325,6 @@ def client_request():
         'lead_id':       lead_id,
     })
 
-
 # ============================================================
 # ROUTES — LEADS
 # ============================================================
@@ -310,17 +336,28 @@ def leads_available():
              .all())
     return jsonify({'leads': [l.to_dict() for l in leads], 'total': len(leads)})
 
-
 @app.route('/api/artisan/leads', methods=['GET'])
 def artisan_leads():
     artisan = require_auth()
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
 
-    available = (Lead.query
-                 .filter_by(statut='disponible')
-                 .order_by(Lead.date_creation.desc())
-                 .all())
+    # Leads disponibles, filtrés par distance si possible
+    available_raw = (Lead.query
+                     .filter_by(statut='disponible')
+                     .order_by(Lead.date_creation.desc())
+                     .all())
+
+    available = []
+    for lead in available_raw:
+        dist = None
+        if artisan.latitude and artisan.longitude and lead.latitude and lead.longitude:
+            dist = haversine(artisan.latitude, artisan.longitude, lead.latitude, lead.longitude)
+            if dist > artisan.rayon:
+                continue
+        lead_dict = lead.to_dict()
+        lead_dict['distance_km'] = round(dist, 1) if dist else None
+        available.append(lead_dict)
 
     purchased = (Lead.query
                  .filter_by(artisan_id=artisan.id)
@@ -328,10 +365,9 @@ def artisan_leads():
                  .all())
 
     return jsonify({
-        'available':  [l.to_dict() for l in available],
+        'available':  available,
         'purchased':  [l.to_dict(include_contact=True) for l in purchased],
     })
-
 
 @app.route('/api/leads/<int:lead_id>/tag', methods=['POST'])
 def add_tag(lead_id):
@@ -354,9 +390,90 @@ def add_tag(lead_id):
 
     return jsonify({'success': True, 'tags': lead.get_tags()})
 
+# ============================================================
+# ROUTES — GESTION AVANCÉE DES LEADS ACHETÉS
+# ============================================================
+@app.route('/api/leads/<int:lead_id>/statut', methods=['PUT'])
+def update_lead_statut(lead_id):
+    artisan = require_auth()
+    if not artisan:
+        return jsonify({'error': 'Non authentifié.'}), 401
+    lead = Lead.query.filter_by(id=lead_id, artisan_id=artisan.id).first()
+    if not lead:
+        return jsonify({'error': 'Lead introuvable.'}), 404
+    data = request.get_json(silent=True) or {}
+    new_statut = data.get('statut_lead')
+    if new_statut:
+        lead.statut_lead = new_statut
+        db.session.commit()
+    return jsonify({'success': True, 'statut_lead': lead.statut_lead})
+
+@app.route('/api/leads/<int:lead_id>/note', methods=['POST'])
+def add_lead_note(lead_id):
+    artisan = require_auth()
+    if not artisan:
+        return jsonify({'error': 'Non authentifié.'}), 401
+    lead = Lead.query.filter_by(id=lead_id, artisan_id=artisan.id).first()
+    if not lead:
+        return jsonify({'error': 'Lead introuvable.'}), 404
+    data = request.get_json(silent=True) or {}
+    note = data.get('note', '').strip()
+    if note:
+        # Ajoute la note dans l'historique
+        historique = lead.get_historique()
+        historique.append({'role': 'artisan', 'content': note})
+        lead.set_historique(historique)
+        db.session.commit()
+    return jsonify({'success': True})
+
+@app.route('/api/leads/<int:lead_id>/temps', methods=['PUT'])
+def update_lead_temps(lead_id):
+    artisan = require_auth()
+    if not artisan:
+        return jsonify({'error': 'Non authentifié.'}), 401
+    lead = Lead.query.filter_by(id=lead_id, artisan_id=artisan.id).first()
+    if not lead:
+        return jsonify({'error': 'Lead introuvable.'}), 404
+    data = request.get_json(silent=True) or {}
+    temps = data.get('temps_reel')
+    if temps is not None:
+        lead.temps_reel = int(temps)
+        db.session.commit()
+    return jsonify({'success': True, 'temps_reel': lead.temps_reel})
 
 # ============================================================
-# ROUTES — STATS
+# FAQ DYNAMIQUE
+# ============================================================
+FAQ_KNOWLEDGE = """
+BâtiSwift est une plateforme qui met en relation des clients ayant des travaux et des artisans qualifiés.
+Les artisans paient 10€ par lead (client intéressé). Les clients déposent leur demande gratuitement.
+Les délais de réponse varient selon les artisans, mais en moyenne quelques heures.
+Pour tout problème technique, contactez support@batiswift.fr.
+"""
+
+@app.route('/api/faq', methods=['POST'])
+def faq():
+    data = request.get_json(silent=True) or {}
+    question = data.get('question', '').strip()
+    if not question:
+        return jsonify({'error': 'Question requise'}), 400
+
+    prompt = f"""Tu es l'assistant de BâtiSwift. Base-toi UNIQUEMENT sur la documentation suivante pour répondre :
+{FAQ_KNOWLEDGE}
+Question : {question}
+Réponse (courte et utile) :"""
+    try:
+        resp = claude_client.messages.create(
+            model      = 'claude-sonnet-4-20250514',
+            max_tokens = 200,
+            messages   = [{'role': 'user', 'content': prompt}]
+        )
+        return jsonify({'reponse': resp.content[0].text.strip()})
+    except Exception as e:
+        return jsonify({'error': 'Service FAQ indisponible'}), 500
+
+# ============================================================
+# STATS
 # ============================================================
 @app.route('/api/stats', methods=['GET'])
 def stats():
@@ -367,9 +484,8 @@ def stats():
         'leads_vendus':       Lead.query.filter_by(statut='acheté').count(),
     })
 
-
 # ============================================================
-# ROUTES — STRIPE
+# STRIPE
 # ============================================================
 @app.route('/api/create-payment-intent', methods=['POST'])
 def create_payment_intent():
@@ -390,7 +506,7 @@ def create_payment_intent():
 
     try:
         intent = stripe.PaymentIntent.create(
-            amount   = 1000,   # 10,00 €
+            amount   = 1000,
             currency = 'eur',
             metadata = {'lead_id': str(lead_id), 'artisan_id': str(artisan.id)},
         )
@@ -400,7 +516,6 @@ def create_payment_intent():
         })
     except Exception as e:
         return jsonify({'error': f'Erreur Stripe : {e}'}), 500
-
 
 @app.route('/api/webhook/stripe', methods=['POST'])
 def stripe_webhook():
@@ -442,9 +557,8 @@ def stripe_webhook():
 
     return jsonify({'received': True})
 
-
 # ============================================================
-# ROUTES — INFOBIP WEBHOOK
+# INFOBIP WEBHOOK
 # ============================================================
 @app.route('/api/webhook/infobip', methods=['POST'])
 def infobip_webhook():
@@ -455,13 +569,6 @@ def infobip_webhook():
             from_num = r.get('from', '')
             text     = r.get('message', {}).get('text', '')
             if from_num and text:
-                # Re-use /api/client/request logic
-                resp = client_request.__wrapped__(
-                    description=text,
-                    telephone=from_num
-                ) if hasattr(client_request, '__wrapped__') else None
-
-                # Simpler: call the function directly
                 with app.test_request_context(
                     '/api/client/request',
                     method='POST',
@@ -473,23 +580,19 @@ def infobip_webhook():
                     send_whatsapp(from_num, ai_response)
     except Exception as e:
         print(f"❌ Infobip webhook error: {e}")
-
     return jsonify({'status': 'ok'})
 
-
 # ============================================================
-# ROUTES — ADMIN (simple, sans auth pour MVP)
+# ADMIN (simple)
 # ============================================================
 @app.route('/api/admin/leads', methods=['GET'])
 def admin_leads():
     leads = Lead.query.order_by(Lead.date_creation.desc()).all()
     return jsonify([l.to_dict(include_contact=True) for l in leads])
 
-
 @app.route('/api/admin/artisans', methods=['GET'])
 def admin_artisans():
     return jsonify([a.to_dict(private=True) for a in Artisan.query.all()])
-
 
 # ============================================================
 # MAIN
