@@ -1,18 +1,22 @@
 """
 BâtiSwift — Backend API
-Flask + SQLAlchemy + Claude + Infobip + Stripe
+Flask + SQLAlchemy + Claude + Infobip + Stripe + JWT
 Version enrichie avec géolocalisation, FAQ, gestion BTP
 """
 import os
 import json
 import math
 import requests
-from datetime import timedelta
-from flask import Flask, request, jsonify, session
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+
+from flask import Flask, request, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
+from werkzeug.security import generate_password_hash, check_password_hash
 import anthropic
 import stripe
+import jwt
 
 from database import db, Artisan, Lead, init_db
 
@@ -27,12 +31,6 @@ app.config.update(
     SECRET_KEY                  = os.environ.get('SECRET_KEY', 'batiswift-dev-secret-change-in-prod'),
     SQLALCHEMY_DATABASE_URI     = os.environ.get('DATABASE_URL', 'sqlite:///batiswift.db'),
     SQLALCHEMY_TRACK_MODIFICATIONS = False,
-    PERMANENT_SESSION_LIFETIME  = timedelta(days=30),
-    SESSION_COOKIE_SAMESITE     = 'Lax',
-    SESSION_COOKIE_SECURE       = os.environ.get('FLASK_ENV') == 'production',
-    SESSION_COOKIE_HTTPONLY     = True,
-    SESSION_COOKIE_NAME         = 'batiswift_session',
-    SESSION_COOKIE_PATH         = '/',
 )
 
 # CORS
@@ -52,6 +50,39 @@ CORS(app,
 init_db(app)
 
 # ============================================================
+# JWT CONFIGURATION
+# ============================================================
+JWT_SECRET = os.environ.get('JWT_SECRET', app.config['SECRET_KEY'])
+JWT_EXPIRATION_HOURS = 720  # 30 jours
+
+def create_token(artisan_id):
+    """Génère un token JWT avec expiration."""
+    payload = {
+        'sub': artisan_id,
+        'iat': datetime.now(timezone.utc),
+        'exp': datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRATION_HOURS)
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm='HS256')
+
+def require_auth(f):
+    """Décorateur pour protéger les routes par JWT."""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        auth_header = request.headers.get('Authorization', '')
+        if not auth_header.startswith('Bearer '):
+            return jsonify({'error': 'Token manquant.'}), 401
+        token = auth_header.split(' ')[1]
+        try:
+            payload = jwt.decode(token, JWT_SECRET, algorithms=['HS256'])
+            request.artisan_id = payload['sub']
+        except jwt.ExpiredSignatureError:
+            return jsonify({'error': 'Token expiré.'}), 401
+        except jwt.InvalidTokenError:
+            return jsonify({'error': 'Token invalide.'}), 401
+        return f(*args, **kwargs)
+    return decorated
+
+# ============================================================
 # EXTERNAL SERVICES
 # ============================================================
 claude_client = anthropic.Anthropic(api_key=os.environ.get('CLAUDE_API_KEY', ''))
@@ -60,6 +91,8 @@ stripe.api_key = os.environ.get('STRIPE_SECRET_KEY', '')
 INFOBIP_API_KEY  = os.environ.get('INFOBIP_API_KEY', '')
 INFOBIP_BASE_URL = os.environ.get('INFOBIP_BASE_URL', 'https://api.infobip.com')
 INFOBIP_SENDER   = os.environ.get('INFOBIP_SENDER', '447860099299')
+
+DEEPL_API_KEY = os.environ.get('DEEPL_API_KEY', '')
 
 # ============================================================
 # GÉOCODAGE & DISTANCE
@@ -105,6 +138,29 @@ DATA:{"type_travaux":"plomberie|electricite|peinture|maconnerie|chauffage|serrur
 Le JSON doit être sur UNE SEULE LIGNE sans espace après DATA:"""
 
 # ============================================================
+# DEEPL TRANSLATION
+# ============================================================
+def translate_text(text, target_lang='FR', source_lang=None):
+    """Traduit un texte via l'API DeepL."""
+    if not DEEPL_API_KEY:
+        return text
+    url = 'https://api-free.deepl.com/v2/translate' if 'free' in DEEPL_API_KEY.lower() else 'https://api.deepl.com/v2/translate'
+    params = {
+        'auth_key': DEEPL_API_KEY,
+        'text': text,
+        'target_lang': target_lang,
+    }
+    if source_lang:
+        params['source_lang'] = source_lang
+    try:
+        resp = requests.post(url, data=params, timeout=10)
+        data = resp.json()
+        return data.get('translations', [{}])[0].get('text', text)
+    except Exception as e:
+        print(f"❌ DeepL error: {e}")
+        return text
+
+# ============================================================
 # HELPERS
 # ============================================================
 def send_whatsapp(to: str, message: str) -> bool:
@@ -125,7 +181,6 @@ def notify_artisans(lead: Lead):
     """Notifie les artisans compatibles (même ville/rayon) d'un nouveau lead."""
     artisans = Artisan.query.all()
     for a in artisans:
-        # Vérification basique de la proximité
         if a.ville and lead.client_ville and a.ville.lower() == lead.client_ville.lower():
             msg = (
                 f"🔔 *BâtiSwift* — Nouveau lead !\n\n"
@@ -136,13 +191,6 @@ def notify_artisans(lead: Lead):
                 f"💶 Achetez ce lead (10€) → {FRONTEND_URL}/dashboard.html"
             )
             send_whatsapp(a.telephone, msg)
-
-def require_auth():
-    """Retourne l'artisan connecté ou None."""
-    aid = session.get('artisan_id')
-    if not aid:
-        return None
-    return Artisan.query.get(aid)
 
 def parse_claude_response(full_text: str):
     """Sépare la réponse texte du JSON de qualification."""
@@ -160,10 +208,10 @@ def parse_claude_response(full_text: str):
 # ============================================================
 @app.route('/api/health', methods=['GET'])
 def health():
-    return jsonify({'status': 'ok', 'service': 'BâtiSwift API', 'version': '1.0.0'})
+    return jsonify({'status': 'ok', 'service': 'BâtiSwift API', 'version': '2.0.0'})
 
 # ============================================================
-# ROUTES — AUTHENTIFICATION ARTISAN
+# ROUTES — AUTHENTIFICATION ARTISAN (JWT)
 # ============================================================
 @app.route('/api/artisan/register', methods=['POST'])
 def artisan_register():
@@ -189,7 +237,6 @@ def artisan_register():
         specialite= data.get('specialite', '').strip(),
     )
     artisan.set_password(data['password'])
-    # Géocode la ville pour faciliter le matching futur
     lat, lon = geocode_ville(artisan.ville)
     artisan.latitude = lat
     artisan.longitude = lon
@@ -197,12 +244,13 @@ def artisan_register():
     db.session.add(artisan)
     db.session.commit()
 
-    session.permanent = True
-    session['artisan_id']  = artisan.id
-    session['artisan_nom'] = artisan.nom
-
-    return jsonify({'success': True, 'message': f'Bienvenue, {artisan.nom} !',
-                    'artisan': artisan.to_dict(private=True)}), 201
+    token = create_token(artisan.id)
+    return jsonify({
+        'success': True,
+        'message': f'Bienvenue, {artisan.nom} !',
+        'token': token,
+        'artisan': artisan.to_dict(private=True)
+    }), 201
 
 @app.route('/api/artisan/login', methods=['POST'])
 def artisan_login():
@@ -214,28 +262,31 @@ def artisan_login():
     if not artisan or not artisan.check_password(data['password']):
         return jsonify({'error': 'E-mail ou mot de passe incorrect.'}), 401
 
-    session.permanent = True
-    session['artisan_id']  = artisan.id
-    session['artisan_nom'] = artisan.nom
-
-    return jsonify({'success': True, 'message': f'Bienvenue, {artisan.nom} !',
-                    'artisan': artisan.to_dict(private=True)})
+    token = create_token(artisan.id)
+    return jsonify({
+        'success': True,
+        'message': f'Bienvenue, {artisan.nom} !',
+        'token': token,
+        'artisan': artisan.to_dict(private=True)
+    })
 
 @app.route('/api/artisan/logout', methods=['POST'])
 def artisan_logout():
-    session.clear()
+    # JWT étant stateless, le frontend supprime simplement le token.
     return jsonify({'success': True, 'message': 'Déconnexion réussie.'})
 
 @app.route('/api/me', methods=['GET'])
+@require_auth
 def get_me():
-    artisan = require_auth()
+    artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
-        return jsonify({'error': 'Non authentifié.', 'authenticated': False}), 401
+        return jsonify({'error': 'Artisan introuvable.', 'authenticated': False}), 404
     return jsonify({'authenticated': True, 'artisan': artisan.to_dict(private=True)})
 
 @app.route('/api/artisan/profile', methods=['PUT'])
+@require_auth
 def update_profile():
-    artisan = require_auth()
+    artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
 
@@ -268,7 +319,6 @@ def client_request():
     historique = data.get('historique', [])
     messages = historique + [{'role': 'user', 'content': description}]
 
-    # Claude
     try:
         resp = claude_client.messages.create(
             model      = 'claude-sonnet-4-20250514',
@@ -303,7 +353,6 @@ def client_request():
             statut           = 'disponible',
             latitude         = lat,
             longitude        = lon,
-            # Champs BTP fournis par le client (si présents dans la requête)
             surface_estimee  = data.get('surface_estimee'),
             materiau_checklist = json.dumps(data.get('materiaux', [])) if data.get('materiaux') else None,
             budget_estime    = data.get('budget_estime')
@@ -337,12 +386,12 @@ def leads_available():
     return jsonify({'leads': [l.to_dict() for l in leads], 'total': len(leads)})
 
 @app.route('/api/artisan/leads', methods=['GET'])
+@require_auth
 def artisan_leads():
-    artisan = require_auth()
+    artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
 
-    # Leads disponibles, filtrés par distance si possible
     available_raw = (Lead.query
                      .filter_by(statut='disponible')
                      .order_by(Lead.date_creation.desc())
@@ -370,8 +419,9 @@ def artisan_leads():
     })
 
 @app.route('/api/leads/<int:lead_id>/tag', methods=['POST'])
+@require_auth
 def add_tag(lead_id):
-    artisan = require_auth()
+    artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
 
@@ -394,8 +444,9 @@ def add_tag(lead_id):
 # ROUTES — GESTION AVANCÉE DES LEADS ACHETÉS
 # ============================================================
 @app.route('/api/leads/<int:lead_id>/statut', methods=['PUT'])
+@require_auth
 def update_lead_statut(lead_id):
-    artisan = require_auth()
+    artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
     lead = Lead.query.filter_by(id=lead_id, artisan_id=artisan.id).first()
@@ -409,8 +460,9 @@ def update_lead_statut(lead_id):
     return jsonify({'success': True, 'statut_lead': lead.statut_lead})
 
 @app.route('/api/leads/<int:lead_id>/note', methods=['POST'])
+@require_auth
 def add_lead_note(lead_id):
-    artisan = require_auth()
+    artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
     lead = Lead.query.filter_by(id=lead_id, artisan_id=artisan.id).first()
@@ -419,7 +471,6 @@ def add_lead_note(lead_id):
     data = request.get_json(silent=True) or {}
     note = data.get('note', '').strip()
     if note:
-        # Ajoute la note dans l'historique
         historique = lead.get_historique()
         historique.append({'role': 'artisan', 'content': note})
         lead.set_historique(historique)
@@ -427,8 +478,9 @@ def add_lead_note(lead_id):
     return jsonify({'success': True})
 
 @app.route('/api/leads/<int:lead_id>/temps', methods=['PUT'])
+@require_auth
 def update_lead_temps(lead_id):
-    artisan = require_auth()
+    artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
     lead = Lead.query.filter_by(id=lead_id, artisan_id=artisan.id).first()
@@ -488,8 +540,9 @@ def stats():
 # STRIPE
 # ============================================================
 @app.route('/api/create-payment-intent', methods=['POST'])
+@require_auth
 def create_payment_intent():
-    artisan = require_auth()
+    artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
 
@@ -583,6 +636,20 @@ def infobip_webhook():
     return jsonify({'status': 'ok'})
 
 # ============================================================
+# DEEPL TRANSLATION ENDPOINT (optionnel)
+# ============================================================
+@app.route('/api/translate', methods=['POST'])
+def translate():
+    data = request.get_json(silent=True) or {}
+    text = data.get('text', '').strip()
+    target_lang = data.get('target_lang', 'FR').upper()
+    source_lang = data.get('source_lang', None)
+    if not text:
+        return jsonify({'error': 'Texte requis'}), 400
+    translated = translate_text(text, target_lang, source_lang)
+    return jsonify({'translated_text': translated})
+
+# ============================================================
 # ADMIN (simple)
 # ============================================================
 @app.route('/api/admin/leads', methods=['GET'])
@@ -598,7 +665,7 @@ def admin_artisans():
 # MAIN
 # ============================================================
 if __name__ == '__main__':
-    port  = int(os.environ.get('PORT', 5000))
+    port  = int(os.environ.get('PORT', 8000))
     debug = os.environ.get('FLASK_ENV', 'development') != 'production'
     print(f"🚀 BâtiSwift API → http://localhost:{port}")
     app.run(host='0.0.0.0', port=port, debug=debug)
