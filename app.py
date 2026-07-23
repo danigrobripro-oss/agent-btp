@@ -34,6 +34,12 @@ CORS(app,
 
 init_db(app)
 
+# ─── ROUTE POUR LA PAGE D'ACCUEIL (STATIC FILES) ──────────
+@app.route('/')
+def serve_index():
+    from flask import send_file
+    return send_file('index.html')
+
 # ─── SERVICES EXTERNES ──────────────────────────────────────
 claude  = anthropic.Anthropic(api_key=os.environ.get('CLAUDE_API_KEY',''))
 stripe.api_key = os.environ.get('STRIPE_SECRET_KEY','')
