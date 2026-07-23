@@ -16,7 +16,7 @@ from database import db, Artisan, Lead, init_db
 load_dotenv()
 
 # ─── APP ────────────────────────────────────────────────────
-app = Flask(__name__)
+app = app = Flask(__name__, static_folder='.', static_url_path='')
 SECRET_KEY = os.environ.get('SECRET_KEY', 'batiswift-jwt-secret-changez-en-prod')
 app.config.update(
     SECRET_KEY               = SECRET_KEY,
