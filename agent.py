@@ -537,7 +537,7 @@ def stats():
     })
 
 # ============================================================
-# STRIPE
+# STRIPE (ACHAT DE LEAD + ABONNEMENT)
 # ============================================================
 @app.route('/api/create-payment-intent', methods=['POST'])
 @require_auth
@@ -570,6 +570,54 @@ def create_payment_intent():
     except Exception as e:
         return jsonify({'error': f'Erreur Stripe : {e}'}), 500
 
+# ═══════════════════════════════════════════════════════════════
+# NOUVEAU : CRÉATION D'UNE SESSION D'ABONNEMENT STRIPE
+# ═══════════════════════════════════════════════════════════════
+@app.route('/api/create-subscription', methods=['POST'])
+@require_auth
+def create_subscription():
+    """Crée une session Stripe Checkout pour l'abonnement Pro (19€/mois)."""
+    artisan = Artisan.query.get(request.artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Non authentifié.'}), 401
+
+    # Récupérer l'URL de base du frontend
+    frontend_url = FRONTEND_URL.rstrip('/')
+
+    try:
+        # Créer une session Checkout avec un produit récurrent
+        session = stripe.checkout.Session.create(
+            payment_method_types=['card'],
+            line_items=[{
+                'price_data': {
+                    'currency': 'eur',
+                    'product_data': {
+                        'name': 'BâtiSwift Pro - Agent IA 24h/24',
+                        'description': 'Abonnement mensuel sans engagement.',
+                    },
+                    'recurring': {
+                        'interval': 'month',
+                        'interval_count': 1,
+                    },
+                    'unit_amount': 1900,  # 19.00 EUR
+                },
+                'quantity': 1,
+            }],
+            mode='subscription',
+            success_url=f'{frontend_url}/dashboard.html?session_id={{CHECKOUT_SESSION_ID}}',
+            cancel_url=f'{frontend_url}/tarifs.html',
+            client_reference_id=str(artisan.id),
+            metadata={
+                'artisan_id': str(artisan.id),
+            },
+        )
+        return jsonify({'checkout_url': session.url, 'session_id': session.id})
+    except Exception as e:
+        return jsonify({'error': f'Erreur création session abonnement : {e}'}), 500
+
+# ═══════════════════════════════════════════════════════════════
+# WEBHOOK STRIPE ÉTENDU (achat lead + abonnement)
+# ═══════════════════════════════════════════════════════════════
 @app.route('/api/webhook/stripe', methods=['POST'])
 def stripe_webhook():
     payload    = request.data
@@ -583,6 +631,7 @@ def stripe_webhook():
     except Exception as e:
         return jsonify({'error': str(e)}), 400
 
+    # ----- Achat d'un lead (PaymentIntent) -----
     if event['type'] == 'payment_intent.succeeded':
         intent    = event['data']['object']
         lead_id   = intent['metadata'].get('lead_id')
@@ -607,6 +656,30 @@ def stripe_webhook():
                         f"📝 {(lead.description or '')[:200]}"
                     )
                     send_whatsapp(artisan.telephone, msg)
+
+    # ----- Abonnement Pro (Checkout Session) -----
+    elif event['type'] == 'checkout.session.completed':
+        session = event['data']['object']
+        artisan_id = session.get('metadata', {}).get('artisan_id') or session.get('client_reference_id')
+        if artisan_id:
+            artisan = Artisan.query.get(int(artisan_id))
+            if artisan:
+                artisan.plan = 'pro'
+                artisan.subscription_active = True
+                artisan.stripe_subscription_id = session.get('subscription')  # ID de l'abonnement Stripe
+                db.session.commit()
+
+                # Notification de bienvenue WhatsApp
+                welcome_msg = (
+                    f"🎉 *Bienvenue chez BâtiSwift Pro !*\n\n"
+                    f"Votre Agent IA est maintenant activé.\n"
+                    f"✅ Réactivité 24h/24, alertes WhatsApp, traduction DeepL, filtres avancés.\n\n"
+                    f"Bonne chance pour vos nouveaux chantiers !"
+                )
+                send_whatsapp(artisan.telephone, welcome_msg)
+
+    # L'événement invoice.payment_succeeded est optionnel pour renouveler l'activation
+    # Pour info, on pourrait aussi écouter 'customer.subscription.deleted' pour repasser en 'standard'
 
     return jsonify({'received': True})
 
