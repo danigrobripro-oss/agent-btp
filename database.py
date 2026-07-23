@@ -19,10 +19,16 @@ class Artisan(db.Model):
     password_hash    = db.Column(db.String(256), nullable=False)
     telephone        = db.Column(db.String(20), nullable=False)
     ville            = db.Column(db.String(100), nullable=False)
-    latitude         = db.Column(db.Float, nullable=True)   # ← ajouté
-    longitude        = db.Column(db.Float, nullable=True)   # ← ajouté
+    latitude         = db.Column(db.Float, nullable=True)
+    longitude        = db.Column(db.Float, nullable=True)
     rayon            = db.Column(db.Integer, default=30)
     specialite       = db.Column(db.String(100), default='')
+
+    # ─── NOUVEAUX CHAMPS ABONNEMENT ───────────────────────────
+    plan                    = db.Column(db.String(20), default='standard')   # standard / pro
+    stripe_subscription_id  = db.Column(db.String(200), nullable=True)
+    subscription_active     = db.Column(db.Boolean, default=False)
+
     date_inscription = db.Column(db.DateTime, default=datetime.utcnow)
     leads_achetes    = db.relationship('Lead', backref='artisan', lazy=True,
                                        foreign_keys='Lead.artisan_id')
@@ -41,10 +47,13 @@ class Artisan(db.Model):
             'ville':            self.ville,
             'rayon':            self.rayon,
             'specialite':       self.specialite,
+            'plan':             self.plan,
+            'subscription_active': self.subscription_active,
             'date_inscription': self.date_inscription.isoformat(),
         }
         if private:
             data['email'] = self.email
+            data['stripe_subscription_id'] = self.stripe_subscription_id
         return data
 
 
@@ -55,8 +64,8 @@ class Lead(db.Model):
     client_nom        = db.Column(db.String(100), default='Anonyme')
     client_telephone  = db.Column(db.String(20), default='')
     client_ville      = db.Column(db.String(100), default='')
-    latitude          = db.Column(db.Float, nullable=True)   # ← ajouté
-    longitude         = db.Column(db.Float, nullable=True)   # ← ajouté
+    latitude          = db.Column(db.Float, nullable=True)
+    longitude         = db.Column(db.Float, nullable=True)
     description       = db.Column(db.Text, default='')
     type_travaux      = db.Column(db.String(50), default='autre')
     urgence           = db.Column(db.String(20), default='normale')
@@ -68,7 +77,7 @@ class Lead(db.Model):
     historique        = db.Column(db.Text, default='[]')
     stripe_payment_id = db.Column(db.String(200), nullable=True)
 
-    # Champs BTP supplémentaires (ajoutés)
+    # Champs BTP supplémentaires
     surface_estimee   = db.Column(db.String(50), nullable=True)
     materiau_checklist = db.Column(db.Text, nullable=True)
     temps_estime      = db.Column(db.Integer, nullable=True)
@@ -103,8 +112,8 @@ class Lead(db.Model):
             'date_creation':  self.date_creation.isoformat(),
             'photos':         self.get_photos(),
             'tags':           self.get_tags(),
-            'surface_estimee': self.surface_estimee,  # ← ajouté
-            'budget_estime':  self.budget_estime,     # ← ajouté
+            'surface_estimee': self.surface_estimee,
+            'budget_estime':  self.budget_estime,
         }
         if include_contact:
             base['client_nom']       = self.client_nom
