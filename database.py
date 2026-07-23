@@ -19,7 +19,9 @@ class Artisan(db.Model):
     password_hash    = db.Column(db.String(256), nullable=False)
     telephone        = db.Column(db.String(20), nullable=False)
     ville            = db.Column(db.String(100), nullable=False)
-    rayon            = db.Column(db.Integer, default=30)          # km
+    latitude         = db.Column(db.Float, nullable=True)   # ← ajouté
+    longitude        = db.Column(db.Float, nullable=True)   # ← ajouté
+    rayon            = db.Column(db.Integer, default=30)
     specialite       = db.Column(db.String(100), default='')
     date_inscription = db.Column(db.DateTime, default=datetime.utcnow)
     leads_achetes    = db.relationship('Lead', backref='artisan', lazy=True,
@@ -53,16 +55,26 @@ class Lead(db.Model):
     client_nom        = db.Column(db.String(100), default='Anonyme')
     client_telephone  = db.Column(db.String(20), default='')
     client_ville      = db.Column(db.String(100), default='')
+    latitude          = db.Column(db.Float, nullable=True)   # ← ajouté
+    longitude         = db.Column(db.Float, nullable=True)   # ← ajouté
     description       = db.Column(db.Text, default='')
     type_travaux      = db.Column(db.String(50), default='autre')
-    urgence           = db.Column(db.String(20), default='normale')  # immediate|normale|faible
-    statut            = db.Column(db.String(20), default='disponible')  # disponible|acheté|archivé
+    urgence           = db.Column(db.String(20), default='normale')
+    statut            = db.Column(db.String(20), default='disponible')
     artisan_id        = db.Column(db.Integer, db.ForeignKey('artisans.id'), nullable=True)
     date_creation     = db.Column(db.DateTime, default=datetime.utcnow)
-    photos            = db.Column(db.Text, default='[]')   # JSON array
-    tags              = db.Column(db.Text, default='[]')   # JSON array
-    historique        = db.Column(db.Text, default='[]')   # JSON array [{role, content}]
+    photos            = db.Column(db.Text, default='[]')
+    tags              = db.Column(db.Text, default='[]')
+    historique        = db.Column(db.Text, default='[]')
     stripe_payment_id = db.Column(db.String(200), nullable=True)
+
+    # Champs BTP supplémentaires (ajoutés)
+    surface_estimee   = db.Column(db.String(50), nullable=True)
+    materiau_checklist = db.Column(db.Text, nullable=True)
+    temps_estime      = db.Column(db.Integer, nullable=True)
+    temps_reel        = db.Column(db.Integer, nullable=True)
+    budget_estime     = db.Column(db.Integer, nullable=True)
+    statut_lead       = db.Column(db.String(50), default='nouveau')
 
     # --- Helpers ---
     def get_photos(self)     -> list: return self._parse(self.photos)
@@ -82,15 +94,17 @@ class Lead(db.Model):
 
     def to_dict(self, include_contact=False) -> dict:
         base = {
-            'id':            self.id,
-            'client_ville':  self.client_ville,
-            'description':   self.description,
-            'type_travaux':  self.type_travaux,
-            'urgence':       self.urgence,
-            'statut':        self.statut,
-            'date_creation': self.date_creation.isoformat(),
-            'photos':        self.get_photos(),
-            'tags':          self.get_tags(),
+            'id':             self.id,
+            'client_ville':   self.client_ville,
+            'description':    self.description,
+            'type_travaux':   self.type_travaux,
+            'urgence':        self.urgence,
+            'statut':         self.statut,
+            'date_creation':  self.date_creation.isoformat(),
+            'photos':         self.get_photos(),
+            'tags':           self.get_tags(),
+            'surface_estimee': self.surface_estimee,  # ← ajouté
+            'budget_estime':  self.budget_estime,     # ← ajouté
         }
         if include_contact:
             base['client_nom']       = self.client_nom
