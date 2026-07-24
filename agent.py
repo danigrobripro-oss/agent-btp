@@ -37,19 +37,24 @@ app.config.update(
     SQLALCHEMY_TRACK_MODIFICATIONS = False,
 )
 
-# CORS
-FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5500')
+# ─── CORS ───────────────────────────────────────────────────
+FRONTEND_URL = os.environ.get('FRONTEND_URL', 'https://batiswift.onrender.com')
+
 CORS(app,
      supports_credentials=True,
      origins=[
          FRONTEND_URL,
-         'http://127.0.0.1:5500',
+         'https://batiswift.onrender.com',
          'http://localhost:5500',
+         'http://127.0.0.1:5500',
          'http://localhost:3000',
          'http://127.0.0.1:3000',
+         'https://*.onrender.com',  # ← OPTIONNEL : autorise tous les sous-domaines Render
      ],
-     allow_headers=['Content-Type', 'Authorization', 'X-Requested-With'],
-     methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'])
+     allow_headers=['Content-Type', 'Authorization', 'X-Requested-With', 'Accept'],
+     expose_headers=['Content-Type', 'Authorization'],
+     methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+     max_age=3600)  # Cache la réponse preflight pendant 1h
 
 init_db(app)
 
