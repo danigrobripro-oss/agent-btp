@@ -165,7 +165,7 @@ def translate_text(text, target_lang='FR', source_lang=None):
         return text
 
 # ============================================================
-# HELPERS (WhatsApp + Claude parse)
+# HELPERS (WhatsApp + SMS + Claude parse)
 # ============================================================
 def send_whatsapp(to: str, message: str) -> bool:
     if not INFOBIP_API_KEY or not to:
@@ -178,6 +178,27 @@ def send_whatsapp(to: str, message: str) -> bool:
         return r.status_code == 200
     except Exception as e:
         print(f"❌ Infobip error: {e}")
+        return False
+
+# --- NOUVEAU : ENVOI DE SMS ---
+def send_sms(to: str, message: str) -> bool:
+    """Envoie un SMS via Infobip."""
+    if not INFOBIP_API_KEY or not to:
+        return False
+    url = f"{INFOBIP_BASE_URL}/sms/2/text/advanced"
+    headers = {'Authorization': f'App {INFOBIP_API_KEY}', 'Content-Type': 'application/json'}
+    payload = {
+        'messages': [{
+            'from': INFOBIP_SENDER,
+            'destinations': [{'to': to}],
+            'text': message
+        }]
+    }
+    try:
+        r = requests.post(url, json=payload, headers=headers, timeout=10)
+        return r.status_code == 200
+    except Exception as e:
+        print(f"❌ SMS error: {e}")
         return False
 
 def parse_claude_response(full_text: str):
@@ -305,7 +326,7 @@ def send_avis_email(artisan: Artisan, lead: Lead):
     send_brevo_email(artisan.email, content['subject'], content['html'])
 
 # ============================================================
-# NOTIFICATION ARTISANS (WhatsApp + Email)
+# NOTIFICATION ARTISANS (WhatsApp + Email + SMS)
 # ============================================================
 def notify_artisans(lead: Lead):
     artisans = Artisan.query.all()
@@ -323,6 +344,8 @@ def notify_artisans(lead: Lead):
             send_whatsapp(a.telephone, msg_wa)
             # Email
             send_new_lead_email(a, lead)
+            # SMS (optionnel, pour double sécurité)
+            send_sms(a.telephone, f"🔔 BâtiSwift: Nouveau lead {lead.client_ville} - {lead.type_travaux}. Connectez-vous sur {FRONTEND_URL}/dashboard.html")
 
 # ============================================================
 # ROUTES — SANTÉ
@@ -369,6 +392,8 @@ def artisan_register():
 
     # --- Envoi email de bienvenue ---
     send_welcome_email(artisan)
+    # --- Envoi SMS de bienvenue ---
+    send_sms(artisan.telephone, f"Bienvenue {artisan.nom} sur BâtiSwift ! Votre compte est actif. Connectez-vous sur {FRONTEND_URL}")
 
     return jsonify({
         'success': True,
@@ -378,8 +403,6 @@ def artisan_register():
     }), 201
 
 # Les autres routes AUTH (login, logout, me, profile) restent inchangées
-# Je vais les inclure ci-dessous pour être complet
-
 @app.route('/api/artisan/login', methods=['POST'])
 def artisan_login():
     data = request.get_json(silent=True) or {}
@@ -430,7 +453,7 @@ def update_profile():
     return jsonify({'success': True, 'artisan': artisan.to_dict(private=True)})
 
 # ============================================================
-# ROUTES — CLIENT (avec notification + email)
+# ROUTES — CLIENT (avec notification + email + SMS)
 # ============================================================
 @app.route('/api/client/request', methods=['POST'])
 def client_request():
@@ -485,7 +508,7 @@ def client_request():
         db.session.commit()
         lead_id = lead.id
         try:
-            notify_artisans(lead)   # WhatsApp + email
+            notify_artisans(lead)   # WhatsApp + email + SMS
         except Exception as e:
             print(f"⚠️  Notify error: {e}")
 
@@ -577,6 +600,12 @@ def update_lead_statut(lead_id):
     if new_statut:
         lead.statut_lead = new_statut
         db.session.commit()
+        # Si le statut passe à "terminé", envoyer un email de demande d'avis
+        if new_statut == 'terminé':
+            artisan = Artisan.query.get(lead.artisan_id)
+            if artisan:
+                send_avis_email(artisan, lead)
+                send_sms(artisan.telephone, f"📝 BâtiSwift: Pensez à demander un avis à {lead.client_nom} pour le chantier terminé.")
     return jsonify({'success': True, 'statut_lead': lead.statut_lead})
 
 @app.route('/api/leads/<int:lead_id>/note', methods=['POST'])
@@ -612,6 +641,24 @@ def update_lead_temps(lead_id):
         lead.temps_reel = int(temps)
         db.session.commit()
     return jsonify({'success': True, 'temps_reel': lead.temps_reel})
+
+# ============================================================
+# NOUVELLE ROUTE : DEMANDE D'AVIS MANUELLE
+# ============================================================
+@app.route('/api/leads/<int:lead_id>/avis', methods=['POST'])
+@require_auth
+def request_avis(lead_id):
+    """Route pour demander manuellement un avis pour un lead."""
+    artisan = Artisan.query.get(request.artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Non authentifié.'}), 401
+    lead = Lead.query.filter_by(id=lead_id, artisan_id=artisan.id).first()
+    if not lead:
+        return jsonify({'error': 'Lead introuvable.'}), 404
+    
+    send_avis_email(artisan, lead)
+    send_sms(artisan.telephone, f"📝 BâtiSwift: Demande d'avis envoyée pour {lead.client_nom}.")
+    return jsonify({'success': True, 'message': 'Demande d\'avis envoyée.'})
 
 # ============================================================
 # FAQ DYNAMIQUE
@@ -848,6 +895,8 @@ def stripe_webhook():
                     send_whatsapp(artisan.telephone, msg_wa)
                     # Email de confirmation
                     send_lead_purchased_email(artisan, lead)
+                    # SMS de confirmation
+                    send_sms(artisan.telephone, f"✅ BâtiSwift: Lead acheté ! Client: {lead.client_nom} - {lead.client_telephone}")
 
     # Abonnement Pro
     elif event['type'] == 'checkout.session.completed':
@@ -871,6 +920,7 @@ def stripe_webhook():
                     f"Bonne chance pour vos nouveaux chantiers !"
                 )
                 send_whatsapp(artisan.telephone, welcome_msg)
+                send_sms(artisan.telephone, f"🎉 BâtiSwift Pro activé ! Bienvenue parmi nous.")
 
     return jsonify({'received': True})
 
@@ -900,10 +950,20 @@ def infobip_webhook():
     return jsonify({'status': 'ok'})
 
 # ============================================================
-# DEEPL TRANSLATION
+# DEEPL TRANSLATION (PROTÉGÉE pour les abonnés Pro)
 # ============================================================
 @app.route('/api/translate', methods=['POST'])
+@require_auth
 def translate():
+    """Traduit un texte via DeepL. UNIQUEMENT pour les abonnés Pro."""
+    artisan = Artisan.query.get(request.artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Non authentifié.'}), 401
+    
+    # 🔥 Vérification de l'abonnement Pro
+    if artisan.plan != 'pro':
+        return jsonify({'error': 'Cette fonctionnalité est réservée aux abonnés Pro.'}), 403
+
     data = request.get_json(silent=True) or {}
     text = data.get('text', '').strip()
     target_lang = data.get('target_lang', 'FR').upper()
@@ -926,7 +986,7 @@ def admin_artisans():
     return jsonify([a.to_dict(private=True) for a in Artisan.query.all()])
 
 # ============================================================
-# PLANIFICATEUR DES RELANCES
+# PLANIFICATEUR DES RELANCES (avec SMS en plus)
 # ============================================================
 def check_relances():
     print("🔍 Vérification des relances...")
@@ -945,7 +1005,10 @@ def check_relances():
             if days_since >= 4 and "relance_4j" not in tags and relance_count == 0:
                 artisan = Artisan.query.get(lead.artisan_id)
                 if artisan:
+                    # Email
                     send_relance_email(artisan, lead, "devis envoyé", 4)
+                    # SMS
+                    send_sms(artisan.telephone, f"📧 BâtiSwift: Pensez à relancer votre client {lead.client_nom} pour le devis envoyé il y a 4 jours.")
                     tags.append("relance_4j")
                     lead.set_tags(tags)
                     db.session.commit()
@@ -953,7 +1016,10 @@ def check_relances():
             elif days_since >= 7 and "relance_7j" not in tags and "relance_4j" in tags:
                 artisan = Artisan.query.get(lead.artisan_id)
                 if artisan:
+                    # Email
                     send_relance_email(artisan, lead, "devis envoyé", 7)
+                    # SMS
+                    send_sms(artisan.telephone, f"📧 BâtiSwift: Dernière relance pour {lead.client_nom} - devis envoyé il y a 7 jours. Ne perdez pas ce client !")
                     tags.append("relance_7j")
                     lead.set_tags(tags)
                     db.session.commit()
@@ -976,7 +1042,9 @@ if __name__ == '__main__':
     debug = os.environ.get('FLASK_ENV', 'development') != 'production'
     print(f"🚀 BâtiSwift API → http://localhost:{port}")
     print(f"📧 Emails activés via Brevo")
+    print(f"📱 WhatsApp & SMS activés via Infobip")
     print(f"🔄 Planificateur de relances démarré (toutes les heures)")
+    print(f"🌐 DeepL réservé aux abonnés Pro")
     try:
         app.run(host='0.0.0.0', port=port, debug=debug)
     except (KeyboardInterrupt, SystemExit):
