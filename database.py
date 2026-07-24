@@ -1,3 +1,4 @@
+
 """
 BâtiSwift — Modèles de base de données
 Auto-initialisation au premier lancement.
@@ -29,6 +30,9 @@ class Artisan(db.Model):
     stripe_subscription_id  = db.Column(db.String(200), nullable=True)
     subscription_active     = db.Column(db.Boolean, default=False)
 
+    # ─── POUR LE PORTAIL CLIENT STRIPE ────────────────────────
+    stripe_customer_id      = db.Column(db.String(200), nullable=True)
+
     date_inscription = db.Column(db.DateTime, default=datetime.utcnow)
     leads_achetes    = db.relationship('Lead', backref='artisan', lazy=True,
                                        foreign_keys='Lead.artisan_id')
@@ -54,6 +58,7 @@ class Artisan(db.Model):
         if private:
             data['email'] = self.email
             data['stripe_subscription_id'] = self.stripe_subscription_id
+            data['stripe_customer_id'] = self.stripe_customer_id
         return data
 
 
