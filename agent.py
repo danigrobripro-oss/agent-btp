@@ -1,7 +1,7 @@
 """
 BâtiSwift — Backend API
-Flask + SQLAlchemy + Claude + Infobip + Stripe + JWT
-Version enrichie avec géolocalisation, FAQ, gestion BTP
+Flask + SQLAlchemy + Claude + Infobip + Stripe + JWT + Brevo (emails)
+Version enrichie avec géolocalisation, FAQ, gestion BTP, emails automatiques
 """
 import os
 import json
@@ -17,6 +17,10 @@ from werkzeug.security import generate_password_hash, check_password_hash
 import anthropic
 import stripe
 import jwt
+
+# Nouveau pour la planification
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 
 from database import db, Artisan, Lead, init_db
 
@@ -53,10 +57,9 @@ init_db(app)
 # JWT CONFIGURATION
 # ============================================================
 JWT_SECRET = os.environ.get('JWT_SECRET', app.config['SECRET_KEY'])
-JWT_EXPIRATION_HOURS = 720  # 30 jours
+JWT_EXPIRATION_HOURS = 720
 
 def create_token(artisan_id):
-    """Génère un token JWT avec expiration."""
     payload = {
         'sub': artisan_id,
         'iat': datetime.now(timezone.utc),
@@ -65,7 +68,6 @@ def create_token(artisan_id):
     return jwt.encode(payload, JWT_SECRET, algorithm='HS256')
 
 def require_auth(f):
-    """Décorateur pour protéger les routes par JWT."""
     @wraps(f)
     def decorated(*args, **kwargs):
         auth_header = request.headers.get('Authorization', '')
@@ -83,7 +85,7 @@ def require_auth(f):
     return decorated
 
 # ============================================================
-# EXTERNAL SERVICES
+# EXTERNAL SERVICES (ajout de Brevo)
 # ============================================================
 claude_client = anthropic.Anthropic(api_key=os.environ.get('CLAUDE_API_KEY', ''))
 stripe.api_key = os.environ.get('STRIPE_SECRET_KEY', '')
@@ -94,11 +96,15 @@ INFOBIP_SENDER   = os.environ.get('INFOBIP_SENDER', '447860099299')
 
 DEEPL_API_KEY = os.environ.get('DEEPL_API_KEY', '')
 
+# --- Brevo (pour les emails) ---
+BREVO_API_KEY   = os.environ.get('BREVO_API_KEY', '')
+BREVO_SENDER_EMAIL = os.environ.get('BREVO_SENDER_EMAIL', 'noreply@batiswift.fr')
+BREVO_SENDER_NAME  = os.environ.get('BREVO_SENDER_NAME', 'BâtiSwift')
+
 # ============================================================
 # GÉOCODAGE & DISTANCE
 # ============================================================
 def geocode_ville(ville):
-    """Retourne (lat, lon) pour une ville donnée via Nominatim."""
     try:
         url = "https://nominatim.openstreetmap.org/search"
         resp = requests.get(url, params={"q": ville, "format": "json", "limit": 1},
@@ -111,7 +117,6 @@ def geocode_ville(ville):
     return None, None
 
 def haversine(lat1, lon1, lat2, lon2):
-    """Distance en km entre deux points GPS."""
     R = 6371
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
@@ -141,7 +146,6 @@ Le JSON doit être sur UNE SEULE LIGNE sans espace après DATA:"""
 # DEEPL TRANSLATION
 # ============================================================
 def translate_text(text, target_lang='FR', source_lang=None):
-    """Traduit un texte via l'API DeepL."""
     if not DEEPL_API_KEY:
         return text
     url = 'https://api-free.deepl.com/v2/translate' if 'free' in DEEPL_API_KEY.lower() else 'https://api.deepl.com/v2/translate'
@@ -161,10 +165,9 @@ def translate_text(text, target_lang='FR', source_lang=None):
         return text
 
 # ============================================================
-# HELPERS
+# HELPERS (WhatsApp + Claude parse)
 # ============================================================
 def send_whatsapp(to: str, message: str) -> bool:
-    """Envoie un message WhatsApp via Infobip."""
     if not INFOBIP_API_KEY or not to:
         return False
     url = f"{INFOBIP_BASE_URL}/whatsapp/1/message/text"
@@ -177,23 +180,7 @@ def send_whatsapp(to: str, message: str) -> bool:
         print(f"❌ Infobip error: {e}")
         return False
 
-def notify_artisans(lead: Lead):
-    """Notifie les artisans compatibles (même ville/rayon) d'un nouveau lead."""
-    artisans = Artisan.query.all()
-    for a in artisans:
-        if a.ville and lead.client_ville and a.ville.lower() == lead.client_ville.lower():
-            msg = (
-                f"🔔 *BâtiSwift* — Nouveau lead !\n\n"
-                f"📍 Ville : {lead.client_ville}\n"
-                f"🔧 Travaux : {lead.type_travaux}\n"
-                f"⚡ Urgence : {lead.urgence}\n"
-                f"📝 {(lead.description or '')[:120]}...\n\n"
-                f"💶 Achetez ce lead (10€) → {FRONTEND_URL}/dashboard.html"
-            )
-            send_whatsapp(a.telephone, msg)
-
 def parse_claude_response(full_text: str):
-    """Sépare la réponse texte du JSON de qualification."""
     if 'DATA:' in full_text:
         text_part, json_part = full_text.split('DATA:', 1)
         try:
@@ -204,14 +191,148 @@ def parse_claude_response(full_text: str):
     return full_text.strip(), {}
 
 # ============================================================
+# NOUVEAU : SERVICE EMAIL (BREVO)
+# ============================================================
+def send_brevo_email(to_email: str, subject: str, html_content: str) -> bool:
+    if not BREVO_API_KEY:
+        print("❌ BREVO_API_KEY manquant, email non envoyé.")
+        return False
+    url = "https://api.brevo.com/v3/smtp/email"
+    headers = {
+        "api-key": BREVO_API_KEY,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "sender": {"name": BREVO_SENDER_NAME, "email": BREVO_SENDER_EMAIL},
+        "to": [{"email": to_email}],
+        "subject": subject,
+        "htmlContent": html_content,
+    }
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=10)
+        if resp.status_code in (200, 201):
+            print(f"✅ Email envoyé à {to_email} - Sujet: {subject}")
+            return True
+        else:
+            print(f"❌ Erreur Brevo: {resp.status_code} - {resp.text}")
+            return False
+    except Exception as e:
+        print(f"❌ Exception Brevo: {e}")
+        return False
+
+def generate_email_content(type_email: str, artisan: Artisan, lead: Lead = None, extra: dict = None) -> dict:
+    """Utilise Claude pour générer le contenu d'un email (sujet + corps HTML)."""
+    prompt = ""
+    if type_email == "welcome":
+        prompt = f"""Rédige un email de bienvenue pour un artisan qui vient de s'inscrire sur BâtiSwift.
+Artisan: {artisan.nom} - {artisan.email} - spécialité: {artisan.specialite}
+L'email doit être chaleureux, présenter brièvement les avantages (leads, agent IA, WhatsApp, etc.) et donner des conseils pour bien démarrer.
+Réponds avec un JSON: {{"subject": "...", "html": "..."}}"""
+    elif type_email == "new_lead":
+        prompt = f"""Rédige un email de notification pour l'artisan {artisan.nom} concernant un nouveau lead disponible.
+Lead: {lead.client_ville} - {lead.type_travaux} - urgence: {lead.urgence} - description: {lead.description[:100]}...
+L'email doit être court, inciter à consulter le dashboard pour acheter le lead, et donner un lien.
+Réponds avec JSON: {{"subject": "...", "html": "..."}}"""
+    elif type_email == "lead_purchased":
+        prompt = f"""Rédige un email de confirmation pour l'artisan {artisan.nom} qui vient d'acheter un lead.
+Lead: {lead.client_nom} - {lead.client_telephone} - {lead.client_ville} - travaux: {lead.type_travaux} - description: {lead.description}
+L'email doit contenir toutes les coordonnées du client, un rappel des prochaines étapes (prise de contact), et un lien vers le dashboard.
+Réponds avec JSON: {{"subject": "...", "html": "..."}}"""
+    elif type_email == "relance_devis":
+        client_nom = extra.get('client_nom', 'le client') if extra else 'le client'
+        days = extra.get('days', 4) if extra else 4
+        prompt = f"""Rédige un email de relance pour l'artisan {artisan.nom} concernant un devis envoyé à {client_nom}.
+Le lead a été acheté il y a {days} jours et le devis a été envoyé.
+L'email doit encourager à relancer le client, proposer un modèle de message de relance, et rappeler l'importance de la réactivité.
+Réponds avec JSON: {{"subject": "...", "html": "..."}}"""
+    elif type_email == "demande_avis":
+        prompt = f"""Rédige un email de demande d'avis pour l'artisan {artisan.nom} après la fin d'un chantier.
+Client: {lead.client_nom} - travaux: {lead.type_travaux}
+L'email doit remercier l'artisan, l'encourager à demander un avis à son client, et fournir un lien direct pour laisser un avis sur la plateforme.
+Réponds avec JSON: {{"subject": "...", "html": "..."}}"""
+    else:
+        return {"subject": "Message de BâtiSwift", "html": "<p>Bonjour, voici un message de BâtiSwift.</p>"}
+
+    try:
+        resp = claude_client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=500,
+            messages=[{"role": "user", "content": prompt}]
+        )
+        content = resp.content[0].text
+        if "{" in content and "}" in content:
+            start = content.index("{")
+            end = content.rindex("}") + 1
+            json_str = content[start:end]
+            return json.loads(json_str)
+        else:
+            return {"subject": "Message de BâtiSwift", "html": content}
+    except Exception as e:
+        print(f"❌ Erreur génération email Claude: {e}")
+        return {"subject": "Message de BâtiSwift", "html": "<p>Bonjour, voici un message automatique de BâtiSwift.</p>"}
+
+# ============================================================
+# FONCTIONS D'ENVOI SPÉCIFIQUES
+# ============================================================
+def send_welcome_email(artisan: Artisan):
+    if not artisan.email:
+        return
+    content = generate_email_content("welcome", artisan)
+    send_brevo_email(artisan.email, content['subject'], content['html'])
+
+def send_new_lead_email(artisan: Artisan, lead: Lead):
+    if not artisan.email:
+        return
+    content = generate_email_content("new_lead", artisan, lead)
+    send_brevo_email(artisan.email, content['subject'], content['html'])
+
+def send_lead_purchased_email(artisan: Artisan, lead: Lead):
+    if not artisan.email:
+        return
+    content = generate_email_content("lead_purchased", artisan, lead)
+    send_brevo_email(artisan.email, content['subject'], content['html'])
+
+def send_relance_email(artisan: Artisan, lead: Lead, statut_lead: str, days: int):
+    if not artisan.email:
+        return
+    content = generate_email_content("relance_devis", artisan, lead, {"client_nom": lead.client_nom, "days": days, "statut_lead": statut_lead})
+    send_brevo_email(artisan.email, content['subject'], content['html'])
+
+def send_avis_email(artisan: Artisan, lead: Lead):
+    if not artisan.email:
+        return
+    content = generate_email_content("demande_avis", artisan, lead)
+    send_brevo_email(artisan.email, content['subject'], content['html'])
+
+# ============================================================
+# NOTIFICATION ARTISANS (WhatsApp + Email)
+# ============================================================
+def notify_artisans(lead: Lead):
+    artisans = Artisan.query.all()
+    for a in artisans:
+        if a.ville and lead.client_ville and a.ville.lower() == lead.client_ville.lower():
+            # WhatsApp
+            msg_wa = (
+                f"🔔 *BâtiSwift* — Nouveau lead !\n\n"
+                f"📍 Ville : {lead.client_ville}\n"
+                f"🔧 Travaux : {lead.type_travaux}\n"
+                f"⚡ Urgence : {lead.urgence}\n"
+                f"📝 {(lead.description or '')[:120]}...\n\n"
+                f"💶 Achetez ce lead (10€) → {FRONTEND_URL}/dashboard.html"
+            )
+            send_whatsapp(a.telephone, msg_wa)
+            # Email
+            send_new_lead_email(a, lead)
+
+# ============================================================
 # ROUTES — SANTÉ
 # ============================================================
 @app.route('/api/health', methods=['GET'])
 def health():
-    return jsonify({'status': 'ok', 'service': 'BâtiSwift API', 'version': '2.0.0'})
+    return jsonify({'status': 'ok', 'service': 'BâtiSwift API', 'version': '2.1.0'})
 
 # ============================================================
-# ROUTES — AUTHENTIFICATION ARTISAN (JWT)
+# ROUTES — AUTHENTIFICATION (avec email de bienvenue)
 # ============================================================
 @app.route('/api/artisan/register', methods=['POST'])
 def artisan_register():
@@ -245,6 +366,10 @@ def artisan_register():
     db.session.commit()
 
     token = create_token(artisan.id)
+
+    # --- Envoi email de bienvenue ---
+    send_welcome_email(artisan)
+
     return jsonify({
         'success': True,
         'message': f'Bienvenue, {artisan.nom} !',
@@ -252,16 +377,17 @@ def artisan_register():
         'artisan': artisan.to_dict(private=True)
     }), 201
 
+# Les autres routes AUTH (login, logout, me, profile) restent inchangées
+# Je vais les inclure ci-dessous pour être complet
+
 @app.route('/api/artisan/login', methods=['POST'])
 def artisan_login():
     data = request.get_json(silent=True) or {}
     if not data.get('email') or not data.get('password'):
         return jsonify({'error': 'E-mail et mot de passe requis.'}), 400
-
     artisan = Artisan.query.filter_by(email=data['email'].lower().strip()).first()
     if not artisan or not artisan.check_password(data['password']):
         return jsonify({'error': 'E-mail ou mot de passe incorrect.'}), 401
-
     token = create_token(artisan.id)
     return jsonify({
         'success': True,
@@ -272,7 +398,6 @@ def artisan_login():
 
 @app.route('/api/artisan/logout', methods=['POST'])
 def artisan_logout():
-    # JWT étant stateless, le frontend supprime simplement le token.
     return jsonify({'success': True, 'message': 'Déconnexion réussie.'})
 
 @app.route('/api/me', methods=['GET'])
@@ -289,7 +414,6 @@ def update_profile():
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
-
     data = request.get_json(silent=True) or {}
     if data.get('nom'):        artisan.nom        = data['nom'].strip()
     if data.get('telephone'):  artisan.telephone  = data['telephone'].strip()
@@ -302,12 +426,11 @@ def update_profile():
     if data.get('specialite'): artisan.specialite = data['specialite'].strip()
     if data.get('password') and len(data['password']) >= 6:
         artisan.set_password(data['password'])
-
     db.session.commit()
     return jsonify({'success': True, 'artisan': artisan.to_dict(private=True)})
 
 # ============================================================
-# ROUTES — CLIENT (demande + IA)
+# ROUTES — CLIENT (avec notification + email)
 # ============================================================
 @app.route('/api/client/request', methods=['POST'])
 def client_request():
@@ -362,7 +485,7 @@ def client_request():
         db.session.commit()
         lead_id = lead.id
         try:
-            notify_artisans(lead)
+            notify_artisans(lead)   # WhatsApp + email
         except Exception as e:
             print(f"⚠️  Notify error: {e}")
 
@@ -375,7 +498,7 @@ def client_request():
     })
 
 # ============================================================
-# ROUTES — LEADS
+# ROUTES — LEADS (inchangé)
 # ============================================================
 @app.route('/api/leads/available', methods=['GET'])
 def leads_available():
@@ -440,9 +563,6 @@ def add_tag(lead_id):
 
     return jsonify({'success': True, 'tags': lead.get_tags()})
 
-# ============================================================
-# ROUTES — GESTION AVANCÉE DES LEADS ACHETÉS
-# ============================================================
 @app.route('/api/leads/<int:lead_id>/statut', methods=['PUT'])
 @require_auth
 def update_lead_statut(lead_id):
@@ -570,13 +690,9 @@ def create_payment_intent():
     except Exception as e:
         return jsonify({'error': f'Erreur Stripe : {e}'}), 500
 
-# ═══════════════════════════════════════════════════════════════
-# NOUVEAU : CRÉATION D'UNE SESSION D'ABONNEMENT STRIPE
-# ═══════════════════════════════════════════════════════════════
 @app.route('/api/create-subscription', methods=['POST'])
 @require_auth
 def create_subscription():
-    """Crée une session Stripe Checkout pour l'abonnement Pro (19€/mois)."""
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
@@ -597,7 +713,7 @@ def create_subscription():
                         'interval': 'month',
                         'interval_count': 1,
                     },
-                    'unit_amount': 1900,  # 19.00 EUR
+                    'unit_amount': 1900,
                 },
                 'quantity': 1,
             }],
@@ -614,12 +730,11 @@ def create_subscription():
         return jsonify({'error': f'Erreur création session abonnement : {e}'}), 500
 
 # ============================================================
-# ROUTE : INFOS DE FACTURATION (carte + factures)
+# ROUTE : INFOS DE FACTURATION
 # ============================================================
 @app.route('/api/artisan/billing', methods=['GET'])
 @require_auth
 def get_billing_info():
-    """Retourne les informations de carte enregistrée et l'historique des factures."""
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Artisan introuvable'}), 404
@@ -629,7 +744,6 @@ def get_billing_info():
         return jsonify({'card': None, 'invoices': []})
 
     try:
-        # Récupérer les moyens de paiement
         payment_methods = stripe.PaymentMethod.list(
             customer=customer_id,
             type='card',
@@ -645,7 +759,6 @@ def get_billing_info():
                 'exp_year': pm.card.exp_year
             }
 
-        # Récupérer les 12 dernières factures
         invoices = stripe.Invoice.list(
             customer=customer_id,
             limit=12,
@@ -667,12 +780,11 @@ def get_billing_info():
         return jsonify({'error': str(e)}), 500
 
 # ============================================================
-# ROUTE : PORTAIL CLIENT STRIPE (mise à jour carte, résiliation)
+# ROUTE : PORTAIL CLIENT STRIPE
 # ============================================================
 @app.route('/api/artisan/portal', methods=['POST'])
 @require_auth
 def stripe_portal():
-    """Crée une session Stripe Customer Portal pour gérer son abonnement et sa carte."""
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Artisan introuvable'}), 404
@@ -692,9 +804,9 @@ def stripe_portal():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-# ═══════════════════════════════════════════════════════════════
-# WEBHOOK STRIPE ÉTENDU (achat lead + abonnement)
-# ═══════════════════════════════════════════════════════════════
+# ============================================================
+# WEBHOOK STRIPE (avec email de confirmation d'achat)
+# ============================================================
 @app.route('/api/webhook/stripe', methods=['POST'])
 def stripe_webhook():
     payload    = request.data
@@ -708,7 +820,7 @@ def stripe_webhook():
     except Exception as e:
         return jsonify({'error': str(e)}), 400
 
-    # ----- Achat d'un lead (PaymentIntent) -----
+    # Achat d'un lead (PaymentIntent)
     if event['type'] == 'payment_intent.succeeded':
         intent    = event['data']['object']
         lead_id   = intent['metadata'].get('lead_id')
@@ -724,7 +836,8 @@ def stripe_webhook():
 
                 artisan = Artisan.query.get(int(artisan_id))
                 if artisan:
-                    msg = (
+                    # WhatsApp
+                    msg_wa = (
                         f"✅ *BâtiSwift* — Lead acheté !\n\n"
                         f"👤 Client : {lead.client_nom}\n"
                         f"📞 Tél : {lead.client_telephone}\n"
@@ -732,13 +845,15 @@ def stripe_webhook():
                         f"🔧 Travaux : {lead.type_travaux}\n"
                         f"📝 {(lead.description or '')[:200]}"
                     )
-                    send_whatsapp(artisan.telephone, msg)
+                    send_whatsapp(artisan.telephone, msg_wa)
+                    # Email de confirmation
+                    send_lead_purchased_email(artisan, lead)
 
-    # ----- Abonnement Pro (Checkout Session) -----
+    # Abonnement Pro
     elif event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         artisan_id = session.get('metadata', {}).get('artisan_id') or session.get('client_reference_id')
-        customer_id = session.get('customer')  # ID client Stripe
+        customer_id = session.get('customer')
         subscription_id = session.get('subscription')
         if artisan_id:
             artisan = Artisan.query.get(int(artisan_id))
@@ -746,7 +861,7 @@ def stripe_webhook():
                 artisan.plan = 'pro'
                 artisan.subscription_active = True
                 artisan.stripe_subscription_id = subscription_id
-                artisan.stripe_customer_id = customer_id  # ← conservation du client Stripe
+                artisan.stripe_customer_id = customer_id
                 db.session.commit()
 
                 welcome_msg = (
@@ -785,7 +900,7 @@ def infobip_webhook():
     return jsonify({'status': 'ok'})
 
 # ============================================================
-# DEEPL TRANSLATION ENDPOINT (optionnel)
+# DEEPL TRANSLATION
 # ============================================================
 @app.route('/api/translate', methods=['POST'])
 def translate():
@@ -799,7 +914,7 @@ def translate():
     return jsonify({'translated_text': translated})
 
 # ============================================================
-# ADMIN (simple)
+# ADMIN
 # ============================================================
 @app.route('/api/admin/leads', methods=['GET'])
 def admin_leads():
@@ -811,10 +926,58 @@ def admin_artisans():
     return jsonify([a.to_dict(private=True) for a in Artisan.query.all()])
 
 # ============================================================
+# PLANIFICATEUR DES RELANCES
+# ============================================================
+def check_relances():
+    print("🔍 Vérification des relances...")
+    leads = Lead.query.filter_by(statut='acheté').all()
+    now = datetime.now(timezone.utc)
+    for lead in leads:
+        if lead.date_creation:
+            days_since = (now - lead.date_creation).days
+            tags = lead.get_tags()
+            relance_count = 0
+            if "relance_4j" in tags:
+                relance_count += 1
+            if "relance_7j" in tags:
+                relance_count += 1
+
+            if days_since >= 4 and "relance_4j" not in tags and relance_count == 0:
+                artisan = Artisan.query.get(lead.artisan_id)
+                if artisan:
+                    send_relance_email(artisan, lead, "devis envoyé", 4)
+                    tags.append("relance_4j")
+                    lead.set_tags(tags)
+                    db.session.commit()
+                    print(f"📧 Relance J+4 envoyée pour lead {lead.id}")
+            elif days_since >= 7 and "relance_7j" not in tags and "relance_4j" in tags:
+                artisan = Artisan.query.get(lead.artisan_id)
+                if artisan:
+                    send_relance_email(artisan, lead, "devis envoyé", 7)
+                    tags.append("relance_7j")
+                    lead.set_tags(tags)
+                    db.session.commit()
+                    print(f"📧 Relance J+7 envoyée pour lead {lead.id}")
+
+scheduler = BackgroundScheduler()
+scheduler.add_job(
+    func=check_relances,
+    trigger=IntervalTrigger(hours=1),
+    id='relance_job',
+    replace_existing=True
+)
+scheduler.start()
+
+# ============================================================
 # MAIN
 # ============================================================
 if __name__ == '__main__':
     port  = int(os.environ.get('PORT', 8000))
     debug = os.environ.get('FLASK_ENV', 'development') != 'production'
     print(f"🚀 BâtiSwift API → http://localhost:{port}")
-    app.run(host='0.0.0.0', port=port, debug=debug)
+    print(f"📧 Emails activés via Brevo")
+    print(f"🔄 Planificateur de relances démarré (toutes les heures)")
+    try:
+        app.run(host='0.0.0.0', port=port, debug=debug)
+    except (KeyboardInterrupt, SystemExit):
+        scheduler.shutdown()
