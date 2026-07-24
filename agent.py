@@ -581,11 +581,9 @@ def create_subscription():
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
 
-    # Récupérer l'URL de base du frontend
     frontend_url = FRONTEND_URL.rstrip('/')
 
     try:
-        # Créer une session Checkout avec un produit récurrent
         session = stripe.checkout.Session.create(
             payment_method_types=['card'],
             line_items=[{
@@ -614,6 +612,85 @@ def create_subscription():
         return jsonify({'checkout_url': session.url, 'session_id': session.id})
     except Exception as e:
         return jsonify({'error': f'Erreur création session abonnement : {e}'}), 500
+
+# ============================================================
+# ROUTE : INFOS DE FACTURATION (carte + factures)
+# ============================================================
+@app.route('/api/artisan/billing', methods=['GET'])
+@require_auth
+def get_billing_info():
+    """Retourne les informations de carte enregistrée et l'historique des factures."""
+    artisan = Artisan.query.get(request.artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Artisan introuvable'}), 404
+
+    customer_id = artisan.stripe_customer_id
+    if not customer_id:
+        return jsonify({'card': None, 'invoices': []})
+
+    try:
+        # Récupérer les moyens de paiement
+        payment_methods = stripe.PaymentMethod.list(
+            customer=customer_id,
+            type='card',
+            limit=1
+        )
+        card = None
+        if payment_methods.data:
+            pm = payment_methods.data[0]
+            card = {
+                'brand': pm.card.brand,
+                'last4': pm.card.last4,
+                'exp_month': pm.card.exp_month,
+                'exp_year': pm.card.exp_year
+            }
+
+        # Récupérer les 12 dernières factures
+        invoices = stripe.Invoice.list(
+            customer=customer_id,
+            limit=12,
+            status='paid'
+        )
+        invoice_list = []
+        for inv in invoices.auto_paging_iter():
+            invoice_list.append({
+                'id': inv.id,
+                'date': datetime.fromtimestamp(inv.created).strftime('%d/%m/%Y'),
+                'description': inv.lines.data[0].description if inv.lines.data else 'Facture BatiSwift',
+                'amount_paid': inv.amount_paid / 100,
+                'currency': inv.currency,
+                'invoice_pdf': inv.invoice_pdf
+            })
+        return jsonify({'card': card, 'invoices': invoice_list})
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+# ============================================================
+# ROUTE : PORTAIL CLIENT STRIPE (mise à jour carte, résiliation)
+# ============================================================
+@app.route('/api/artisan/portal', methods=['POST'])
+@require_auth
+def stripe_portal():
+    """Crée une session Stripe Customer Portal pour gérer son abonnement et sa carte."""
+    artisan = Artisan.query.get(request.artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Artisan introuvable'}), 404
+
+    customer_id = artisan.stripe_customer_id
+    if not customer_id:
+        return jsonify({'error': 'Aucun abonnement Stripe associé à ce compte.'}), 400
+
+    try:
+        return_url = FRONTEND_URL.rstrip('/') + '/parametres.html'
+
+        session = stripe.billing_portal.Session.create(
+            customer=customer_id,
+            return_url=return_url,
+        )
+        return jsonify({'portal_url': session.url})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 # ═══════════════════════════════════════════════════════════════
 # WEBHOOK STRIPE ÉTENDU (achat lead + abonnement)
@@ -661,15 +738,17 @@ def stripe_webhook():
     elif event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         artisan_id = session.get('metadata', {}).get('artisan_id') or session.get('client_reference_id')
+        customer_id = session.get('customer')  # ID client Stripe
+        subscription_id = session.get('subscription')
         if artisan_id:
             artisan = Artisan.query.get(int(artisan_id))
             if artisan:
                 artisan.plan = 'pro'
                 artisan.subscription_active = True
-                artisan.stripe_subscription_id = session.get('subscription')  # ID de l'abonnement Stripe
+                artisan.stripe_subscription_id = subscription_id
+                artisan.stripe_customer_id = customer_id  # ← conservation du client Stripe
                 db.session.commit()
 
-                # Notification de bienvenue WhatsApp
                 welcome_msg = (
                     f"🎉 *Bienvenue chez BâtiSwift Pro !*\n\n"
                     f"Votre Agent IA est maintenant activé.\n"
@@ -677,9 +756,6 @@ def stripe_webhook():
                     f"Bonne chance pour vos nouveaux chantiers !"
                 )
                 send_whatsapp(artisan.telephone, welcome_msg)
-
-    # L'événement invoice.payment_succeeded est optionnel pour renouveler l'activation
-    # Pour info, on pourrait aussi écouter 'customer.subscription.deleted' pour repasser en 'standard'
 
     return jsonify({'received': True})
 
