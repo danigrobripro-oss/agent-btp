@@ -49,12 +49,12 @@ CORS(app,
          'http://127.0.0.1:5500',
          'http://localhost:3000',
          'http://127.0.0.1:3000',
-         'https://*.onrender.com',  # ← OPTIONNEL : autorise tous les sous-domaines Render
+         'https://*.onrender.com',
      ],
      allow_headers=['Content-Type', 'Authorization', 'X-Requested-With', 'Accept'],
      expose_headers=['Content-Type', 'Authorization'],
      methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-     max_age=3600)  # Cache la réponse preflight pendant 1h
+     max_age=3600)
 
 init_db(app)
 
@@ -472,14 +472,15 @@ def client_request():
 
     try:
         resp = claude_client.messages.create(
-            model      = 'claude-sonnet-4-20250514',
-            max_tokens = 1024,
-            system     = QUALIFICATION_PROMPT,
-            messages   = messages,
+            model='claude-sonnet-4-20250514',
+            max_tokens=1024,
+            system=QUALIFICATION_PROMPT,
+            messages=messages,
         )
         full_text = resp.content[0].text
+        print(f"🔍 Claude réponse brute : {full_text}")  # ← LOG AJOUTÉ
     except Exception as e:
-        print(f"❌ Claude error: {e}")
+        print(f"❌ Claude erreur détaillée : {e}")       # ← LOG AJOUTÉ
         return jsonify({
             'response': 'Bonjour ! Je suis l\'assistant BâtiSwift. Décrivez-moi votre problème et j\'organise la mise en relation avec un artisan.',
             'qualification': {},
