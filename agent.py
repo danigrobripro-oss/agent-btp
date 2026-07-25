@@ -6,6 +6,7 @@ Version enrichie avec géolocalisation, FAQ, gestion BTP, emails automatiques
 import os
 import json
 import math
+import secrets
 import requests
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -14,7 +15,7 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
-import google.generativeai as genai  # ← CHANGÉ : au lieu de anthropic
+import google.generativeai as genai
 import stripe
 import jwt
 
@@ -92,7 +93,6 @@ def require_auth(f):
 # ============================================================
 # EXTERNAL SERVICES
 # ============================================================
-# ─── CHANGÉ : Gemini au lieu de Claude ────────────────────
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '')
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
@@ -137,7 +137,7 @@ def haversine(lat1, lon1, lat2, lon2):
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
 
 # ============================================================
-# GEMINI SYSTEM PROMPT (identique à celui de Claude)
+# GEMINI SYSTEM PROMPT
 # ============================================================
 QUALIFICATION_PROMPT = """Tu es l'assistant IA de BâtiSwift, plateforme de mise en relation entre clients et artisans BTP qualifiés (plombiers, électriciens, peintres, maçons, chauffagistes, serruriers).
 
@@ -193,7 +193,6 @@ def send_whatsapp(to: str, message: str) -> bool:
         print(f"❌ Infobip error: {e}")
         return False
 
-# --- NOUVEAU : ENVOI DE SMS ---
 def send_sms(to: str, message: str) -> bool:
     """Envoie un SMS via Infobip."""
     if not INFOBIP_API_KEY or not to:
@@ -225,8 +224,12 @@ def parse_claude_response(full_text: str):
         return text_part.strip(), qualification
     return full_text.strip(), {}
 
+# ─── GÉNÉRATION DE TOKEN DE CONFIRMATION ────────────────────
+def generate_confirmation_token():
+    return secrets.token_urlsafe(32)
+
 # ============================================================
-# NOUVEAU : SERVICE EMAIL (BREVO)
+# SERVICE EMAIL (BREVO)
 # ============================================================
 def send_brevo_email(to_email: str, subject: str, html_content: str) -> bool:
     if not BREVO_API_KEY:
@@ -255,16 +258,94 @@ def send_brevo_email(to_email: str, subject: str, html_content: str) -> bool:
         print(f"❌ Exception Brevo: {e}")
         return False
 
-# ─── CHANGÉ : Gemini pour générer les emails ──────────────
+# ─── EMAIL DE CONFIRMATION ──────────────────────────────────
+def send_confirmation_email(artisan: Artisan):
+    if not artisan.email or not artisan.confirmation_token:
+        return
+
+    confirmation_link = f"{FRONTEND_URL}/api/confirm/{artisan.confirmation_token}"
+
+    subject = "✅ Confirmez votre inscription – BâtiSwift"
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>Confirmation BâtiSwift</title>
+      <style>
+        body {{ font-family: 'DM Sans', sans-serif; background: #F5F0EB; padding: 40px 20px; }}
+        .container {{ max-width: 520px; margin: 0 auto; background: #FFFFFF; border-radius: 22px; padding: 48px 36px; box-shadow: 0 8px 32px rgba(43,43,43,0.10); }}
+        h1 {{ font-family: 'Cormorant Garamond', serif; font-size: 2rem; font-weight: 700; color: #2B2B2B; margin-bottom: 8px; }}
+        p {{ font-size: 0.95rem; line-height: 1.7; color: #8B8B8B; }}
+        .btn {{ display: inline-block; background: #2B2B2B; color: #FFFFFF; padding: 14px 32px; border-radius: 50px; text-decoration: none; font-weight: 500; margin-top: 16px; }}
+        .btn:hover {{ background: #1A1A1A; }}
+        .footer {{ font-size: 0.75rem; color: #8B8B8B; text-align: center; margin-top: 32px; }}
+      </style>
+    </head>
+    <body>
+      <div class="container">
+        <h1>✅ Bienvenue, {artisan.nom} !</h1>
+        <p>Merci de vous être inscrit sur <strong>BâtiSwift</strong>.</p>
+        <p>Pour activer votre compte et recevoir des leads qualifiés, veuillez confirmer votre adresse email :</p>
+        <div style="text-align:center;">
+          <a href="{confirmation_link}" class="btn">Confirmer mon email</a>
+        </div>
+        <p style="margin-top:16px;font-size:0.85rem;">Si vous n'avez pas créé de compte, ignorez cet email.</p>
+        <div class="footer">
+          © 2026 BâtiSwift · Plateforme de mise en relation BTP
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+    send_brevo_email(artisan.email, subject, html_content)
+
+# ─── EMAIL DE BIENVENUE ─────────────────────────────────────
+def generate_welcome_content(artisan: Artisan) -> dict:
+    """Génère le contenu de l'email de bienvenue via Gemini."""
+    prompt = f"""Rédige un email de bienvenue pour un artisan qui vient de confirmer son compte sur BâtiSwift.
+Artisan: {artisan.nom} - {artisan.email} - spécialité: {artisan.specialite}
+L'email doit être chaleureux, le féliciter pour la confirmation, présenter brièvement les avantages (leads géolocalisés, agent IA 24h/24, alertes WhatsApp, dashboard simple) et l'encourager à se connecter.
+Réponds avec un JSON: {{"subject": "...", "html": "..."}}"""
+
+    try:
+        if not gemini_model:
+            raise Exception("Gemini non configuré")
+        resp = gemini_model.generate_content(prompt)
+        content = resp.text
+        if "{" in content and "}" in content:
+            start = content.index("{")
+            end = content.rindex("}") + 1
+            json_str = content[start:end]
+            return json.loads(json_str)
+        else:
+            return {"subject": "🎉 Bienvenue sur BâtiSwift !", "html": content}
+    except Exception as e:
+        print(f"❌ Erreur génération email bienvenue: {e}")
+        return {
+            "subject": "🎉 Bienvenue sur BâtiSwift !",
+            "html": f"""
+            <p>Bonjour {artisan.nom},</p>
+            <p>Votre compte BâtiSwift est désormais actif.</p>
+            <p>Connectez-vous dès maintenant pour recevoir vos premiers leads qualifiés.</p>
+            <p><a href="{FRONTEND_URL}/dashboard.html" style="background:#2B2B2B;color:#fff;padding:12px 28px;border-radius:50px;text-decoration:none;">Accéder au dashboard</a></p>
+            <p>À bientôt sur BâtiSwift !</p>
+            """
+        }
+
+def send_welcome_email(artisan: Artisan):
+    if not artisan.email:
+        return
+    content = generate_welcome_content(artisan)
+    send_brevo_email(artisan.email, content['subject'], content['html'])
+
+# ─── AUTRES EMAILS (générés par Gemini) ─────────────────────
 def generate_email_content(type_email: str, artisan: Artisan, lead: Lead = None, extra: dict = None) -> dict:
     """Utilise Gemini pour générer le contenu d'un email (sujet + corps HTML)."""
     prompt = ""
-    if type_email == "welcome":
-        prompt = f"""Rédige un email de bienvenue pour un artisan qui vient de s'inscrire sur BâtiSwift.
-Artisan: {artisan.nom} - {artisan.email} - spécialité: {artisan.specialite}
-L'email doit être chaleureux, présenter brièvement les avantages (leads, agent IA, WhatsApp, etc.) et donner des conseils pour bien démarrer.
-Réponds avec un JSON: {{"subject": "...", "html": "..."}}"""
-    elif type_email == "new_lead":
+    if type_email == "new_lead":
         prompt = f"""Rédige un email de notification pour l'artisan {artisan.nom} concernant un nouveau lead disponible.
 Lead: {lead.client_ville} - {lead.type_travaux} - urgence: {lead.urgence} - description: {lead.description[:100]}...
 L'email doit être court, inciter à consulter le dashboard pour acheter le lead, et donner un lien.
@@ -308,12 +389,6 @@ Réponds avec JSON: {{"subject": "...", "html": "..."}}"""
 # ============================================================
 # FONCTIONS D'ENVOI SPÉCIFIQUES
 # ============================================================
-def send_welcome_email(artisan: Artisan):
-    if not artisan.email:
-        return
-    content = generate_email_content("welcome", artisan)
-    send_brevo_email(artisan.email, content['subject'], content['html'])
-
 def send_new_lead_email(artisan: Artisan, lead: Lead):
     if not artisan.email:
         return
@@ -357,7 +432,7 @@ def notify_artisans(lead: Lead):
             send_whatsapp(a.telephone, msg_wa)
             # Email
             send_new_lead_email(a, lead)
-            # SMS (optionnel, pour double sécurité)
+            # SMS
             send_sms(a.telephone, f"🔔 BâtiSwift: Nouveau lead {lead.client_ville} - {lead.type_travaux}. Connectez-vous sur {FRONTEND_URL}/dashboard.html")
 
 # ============================================================
@@ -365,10 +440,10 @@ def notify_artisans(lead: Lead):
 # ============================================================
 @app.route('/api/health', methods=['GET'])
 def health():
-    return jsonify({'status': 'ok', 'service': 'BâtiSwift API', 'version': '2.1.0'})
+    return jsonify({'status': 'ok', 'service': 'BâtiSwift API', 'version': '2.2.0'})
 
 # ============================================================
-# ROUTES — AUTHENTIFICATION (avec email de bienvenue)
+# ROUTES — AUTHENTIFICATION (avec confirmation email)
 # ============================================================
 @app.route('/api/artisan/register', methods=['POST'])
 def artisan_register():
@@ -385,6 +460,7 @@ def artisan_register():
     if len(data['password']) < 6:
         return jsonify({'error': 'Le mot de passe doit contenir au moins 6 caractères.'}), 400
 
+    # ─── CRÉATION DE L'ARTISAN AVEC CONFIRMATION ──────────────
     artisan = Artisan(
         nom       = data['nom'].strip(),
         email     = email,
@@ -392,6 +468,8 @@ def artisan_register():
         ville     = data['ville'].strip(),
         rayon     = int(data.get('rayon', 30)),
         specialite= data.get('specialite', '').strip(),
+        confirmed = False,                      # ← NOUVEAU
+        confirmation_token = generate_confirmation_token()  # ← NOUVEAU
     )
     artisan.set_password(data['password'])
     lat, lon = geocode_ville(artisan.ville)
@@ -401,29 +479,125 @@ def artisan_register():
     db.session.add(artisan)
     db.session.commit()
 
+    # ─── ENVOI DE L'EMAIL DE CONFIRMATION ──────────────────────
+    send_confirmation_email(artisan)
+
+    # ─── PLUS D'EMAIL DE BIENVENUE ICI (envoyé après confirmation) ──
+    # ─── PLUS DE SMS DE BIENVENUE (envoyé après confirmation) ──
+
     token = create_token(artisan.id)
-
-    # --- Envoi email de bienvenue ---
-    send_welcome_email(artisan)
-    # --- Envoi SMS de bienvenue ---
-    send_sms(artisan.telephone, f"Bienvenue {artisan.nom} sur BâtiSwift ! Votre compte est actif. Connectez-vous sur {FRONTEND_URL}")
-
     return jsonify({
         'success': True,
-        'message': f'Bienvenue, {artisan.nom} !',
+        'message': f'Bienvenue, {artisan.nom} ! Un email de confirmation vous a été envoyé.',
         'token': token,
         'artisan': artisan.to_dict(private=True)
     }), 201
 
-# Les autres routes AUTH (login, logout, me, profile) restent inchangées
+# ─── CONFIRMATION DE COMPTE ──────────────────────────────────
+@app.route('/api/confirm/<token>', methods=['GET'])
+def confirm_account(token):
+    artisan = Artisan.query.filter_by(confirmation_token=token).first()
+    if not artisan:
+        return jsonify({'error': 'Lien de confirmation invalide ou expiré.'}), 404
+
+    if artisan.confirmed:
+        return jsonify({'message': 'Votre compte est déjà confirmé.'}), 200
+
+    artisan.confirmed = True
+    artisan.confirmation_token = None
+    db.session.commit()
+
+    # ─── ENVOI DE L'EMAIL DE BIENVENUE ─────────────────────────
+    send_welcome_email(artisan)
+
+    # ─── ENVOI DU SMS DE BIENVENUE ─────────────────────────────
+    send_sms(artisan.telephone, f"🎉 Bienvenue {artisan.nom} sur BâtiSwift ! Votre compte est activé. Connectez-vous sur {FRONTEND_URL}/dashboard.html")
+
+    # ─── REDIRECTION VERS LE DASHBOARD ─────────────────────────
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="UTF-8">
+      <meta http-equiv="refresh" content="3;url={FRONTEND_URL}/dashboard.html">
+      <title>Confirmation réussie</title>
+      <style>
+        body {{ font-family: 'DM Sans', sans-serif; background: #F5F0EB; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+        .box {{ max-width: 480px; background: #FFFFFF; border-radius: 22px; padding: 48px 36px; text-align: center; box-shadow: 0 8px 32px rgba(43,43,43,0.10); }}
+        h1 {{ font-family: 'Cormorant Garamond', serif; font-size: 2rem; color: #2B2B2B; }}
+        p {{ color: #8B8B8B; font-size: 0.95rem; }}
+        .spinner {{ display: inline-block; width: 18px; height: 18px; border: 2.5px solid rgba(43,43,43,0.15); border-top-color: #2B2B2B; border-radius: 50%; animation: spin 0.7s linear infinite; margin-top: 16px; }}
+        @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+      </style>
+    </head>
+    <body>
+      <div class="box">
+        <h1>✅ Compte confirmé !</h1>
+        <p>Votre adresse email a bien été vérifiée.<br>Vous allez être redirigé vers votre tableau de bord.</p>
+        <div class="spinner"></div>
+        <p style="font-size:0.75rem;color:#D4D0CB;margin-top:16px;">Redirection dans 3 secondes…</p>
+      </div>
+    </body>
+    </html>
+    """
+
+# ─── ROUTE POUR RENVOYER LE LIEN DE CONFIRMATION ────────────
+@app.route('/api/resend-confirmation', methods=['POST'])
+def resend_confirmation():
+    data = request.get_json(silent=True) or {}
+    email = data.get('email', '').strip().lower()
+    if not email:
+        return jsonify({'error': 'Email requis.'}), 400
+
+    artisan = Artisan.query.filter_by(email=email).first()
+    if not artisan:
+        return jsonify({'error': 'Aucun compte trouvé avec cet email.'}), 404
+
+    if artisan.confirmed:
+        return jsonify({'message': 'Ce compte est déjà confirmé. Connectez-vous.'}), 200
+
+    if not artisan.confirmation_token:
+        artisan.confirmation_token = generate_confirmation_token()
+        db.session.commit()
+
+    send_confirmation_email(artisan)
+    return jsonify({'success': True, 'message': 'Un nouveau lien de confirmation vous a été envoyé.'})
+
+# ─── ROUTE POUR RENVOYER L'EMAIL DE BIENVENUE (si besoin) ──
+@app.route('/api/resend-welcome', methods=['POST'])
+@require_auth
+def resend_welcome():
+    artisan = Artisan.query.get(request.artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Artisan introuvable.'}), 404
+
+    if not artisan.confirmed:
+        return jsonify({'error': 'Veuillez d\'abord confirmer votre compte.'}), 403
+
+    send_welcome_email(artisan)
+    return jsonify({'success': True, 'message': 'Email de bienvenue renvoyé.'})
+
+# ============================================================
+# ROUTES — LOGIN (avec vérification de confirmation)
+# ============================================================
 @app.route('/api/artisan/login', methods=['POST'])
 def artisan_login():
     data = request.get_json(silent=True) or {}
     if not data.get('email') or not data.get('password'):
         return jsonify({'error': 'E-mail et mot de passe requis.'}), 400
+
     artisan = Artisan.query.filter_by(email=data['email'].lower().strip()).first()
     if not artisan or not artisan.check_password(data['password']):
         return jsonify({'error': 'E-mail ou mot de passe incorrect.'}), 401
+
+    # ─── VÉRIFICATION QUE LE COMPTE EST CONFIRMÉ ──────────────
+    if not artisan.confirmed:
+        return jsonify({
+            'error': 'Veuillez confirmer votre email avant de vous connecter.',
+            'need_confirmation': True,
+            'email': artisan.email
+        }), 403
+
     token = create_token(artisan.id)
     return jsonify({
         'success': True,
@@ -432,6 +606,9 @@ def artisan_login():
         'artisan': artisan.to_dict(private=True)
     })
 
+# ============================================================
+# ROUTES — AUTH (me, logout, profile)
+# ============================================================
 @app.route('/api/artisan/logout', methods=['POST'])
 def artisan_logout():
     return jsonify({'success': True, 'message': 'Déconnexion réussie.'})
@@ -450,6 +627,7 @@ def update_profile():
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
+
     data = request.get_json(silent=True) or {}
     if data.get('nom'):        artisan.nom        = data['nom'].strip()
     if data.get('telephone'):  artisan.telephone  = data['telephone'].strip()
@@ -462,6 +640,40 @@ def update_profile():
     if data.get('specialite'): artisan.specialite = data['specialite'].strip()
     if data.get('password') and len(data['password']) >= 6:
         artisan.set_password(data['password'])
+
+    # Nouveaux champs (pour les paramètres)
+    if data.get('nom_entreprise'): artisan.nom_entreprise = data['nom_entreprise'].strip()
+    if data.get('adresse'):        artisan.adresse        = data['adresse'].strip()
+    if data.get('siret'):          artisan.siret          = data['siret'].strip()
+    if data.get('tva_number'):     artisan.tva_number     = data['tva_number'].strip()
+    if data.get('budget_minimum'): artisan.budget_minimum = int(data['budget_minimum'])
+    if data.get('departements'):   artisan.departements   = json.dumps(data['departements'])
+    if data.get('agent_tone'):     artisan.agent_tone     = data['agent_tone']
+    if data.get('deepl_enabled'):  artisan.deepl_enabled  = bool(data['deepl_enabled'])
+    if data.get('langues'):        artisan.langues        = json.dumps(data['langues'])
+
+    db.session.commit()
+    return jsonify({'success': True, 'artisan': artisan.to_dict(private=True)})
+
+# ============================================================
+# ROUTES — NOTIFICATIONS
+# ============================================================
+@app.route('/api/artisan/notifications', methods=['PUT'])
+@require_auth
+def update_notifications():
+    artisan = Artisan.query.get(request.artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Non authentifié.'}), 401
+
+    data = request.get_json(silent=True) or {}
+    if 'notif_sms' in data:       artisan.notif_sms = bool(data['notif_sms'])
+    if 'notif_whatsapp' in data:  artisan.notif_whatsapp = bool(data['notif_whatsapp'])
+    if 'notif_email' in data:     artisan.notif_email = bool(data['notif_email'])
+    if 'deepl_enabled' in data:   artisan.deepl_enabled = bool(data['deepl_enabled'])
+    if 'horaires_debut' in data:  artisan.horaires_debut = data['horaires_debut']
+    if 'horaires_fin' in data:    artisan.horaires_fin = data['horaires_fin']
+    if 'langues' in data:         artisan.langues = json.dumps(data['langues'])
+
     db.session.commit()
     return jsonify({'success': True, 'artisan': artisan.to_dict(private=True)})
 
@@ -478,18 +690,16 @@ def client_request():
     historique = data.get('historique', [])
     messages = historique + [{'role': 'user', 'content': description}]
 
-    # ─── CHANGÉ : Gemini au lieu de Claude ─────────────────────
     try:
         if not gemini_model:
             raise Exception("Gemini non configuré")
-        
-        # Construire le prompt complet
+
         full_prompt = f"{QUALIFICATION_PROMPT}\n\nDemande client : {description}"
         resp = gemini_model.generate_content(full_prompt)
         full_text = resp.text
-        print(f"🔍 Gemini réponse brute : {full_text}")  # ← LOG AJOUTÉ
+        print(f"🔍 Gemini réponse brute : {full_text}")
     except Exception as e:
-        print(f"❌ Gemini erreur détaillée : {e}")       # ← LOG AJOUTÉ
+        print(f"❌ Gemini erreur détaillée : {e}")
         return jsonify({
             'response': 'Bonjour ! Je suis l\'assistant BâtiSwift. Décrivez-moi votre problème et j\'organise la mise en relation avec un artisan.',
             'qualification': {},
@@ -523,7 +733,7 @@ def client_request():
         db.session.commit()
         lead_id = lead.id
         try:
-            notify_artisans(lead)   # WhatsApp + email + SMS
+            notify_artisans(lead)
         except Exception as e:
             print(f"⚠️  Notify error: {e}")
 
@@ -615,7 +825,6 @@ def update_lead_statut(lead_id):
     if new_statut:
         lead.statut_lead = new_statut
         db.session.commit()
-        # Si le statut passe à "terminé", envoyer un email de demande d'avis
         if new_statut == 'terminé':
             artisan = Artisan.query.get(lead.artisan_id)
             if artisan:
@@ -658,19 +867,18 @@ def update_lead_temps(lead_id):
     return jsonify({'success': True, 'temps_reel': lead.temps_reel})
 
 # ============================================================
-# NOUVELLE ROUTE : DEMANDE D'AVIS MANUELLE
+# ROUTE : DEMANDE D'AVIS MANUELLE
 # ============================================================
 @app.route('/api/leads/<int:lead_id>/avis', methods=['POST'])
 @require_auth
 def request_avis(lead_id):
-    """Route pour demander manuellement un avis pour un lead."""
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
     lead = Lead.query.filter_by(id=lead_id, artisan_id=artisan.id).first()
     if not lead:
         return jsonify({'error': 'Lead introuvable.'}), 404
-    
+
     send_avis_email(artisan, lead)
     send_sms(artisan.telephone, f"📝 BâtiSwift: Demande d'avis envoyée pour {lead.client_nom}.")
     return jsonify({'success': True, 'message': 'Demande d\'avis envoyée.'})
@@ -866,7 +1074,7 @@ def stripe_portal():
         return jsonify({'error': str(e)}), 500
 
 # ============================================================
-# WEBHOOK STRIPE (avec email de confirmation d'achat)
+# WEBHOOK STRIPE
 # ============================================================
 @app.route('/api/webhook/stripe', methods=['POST'])
 def stripe_webhook():
@@ -881,7 +1089,6 @@ def stripe_webhook():
     except Exception as e:
         return jsonify({'error': str(e)}), 400
 
-    # Achat d'un lead (PaymentIntent)
     if event['type'] == 'payment_intent.succeeded':
         intent    = event['data']['object']
         lead_id   = intent['metadata'].get('lead_id')
@@ -897,7 +1104,6 @@ def stripe_webhook():
 
                 artisan = Artisan.query.get(int(artisan_id))
                 if artisan:
-                    # WhatsApp
                     msg_wa = (
                         f"✅ *BâtiSwift* — Lead acheté !\n\n"
                         f"👤 Client : {lead.client_nom}\n"
@@ -907,12 +1113,9 @@ def stripe_webhook():
                         f"📝 {(lead.description or '')[:200]}"
                     )
                     send_whatsapp(artisan.telephone, msg_wa)
-                    # Email de confirmation
                     send_lead_purchased_email(artisan, lead)
-                    # SMS de confirmation
                     send_sms(artisan.telephone, f"✅ BâtiSwift: Lead acheté ! Client: {lead.client_nom} - {lead.client_telephone}")
 
-    # Abonnement Pro
     elif event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         artisan_id = session.get('metadata', {}).get('artisan_id') or session.get('client_reference_id')
@@ -969,12 +1172,10 @@ def infobip_webhook():
 @app.route('/api/translate', methods=['POST'])
 @require_auth
 def translate():
-    """Traduit un texte via DeepL. UNIQUEMENT pour les abonnés Pro."""
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
         return jsonify({'error': 'Non authentifié.'}), 401
-    
-    # 🔥 Vérification de l'abonnement Pro
+
     if artisan.plan != 'pro':
         return jsonify({'error': 'Cette fonctionnalité est réservée aux abonnés Pro.'}), 403
 
@@ -1000,7 +1201,7 @@ def admin_artisans():
     return jsonify([a.to_dict(private=True) for a in Artisan.query.all()])
 
 # ============================================================
-# PLANIFICATEUR DES RELANCES (avec SMS en plus)
+# PLANIFICATEUR DES RELANCES
 # ============================================================
 def check_relances():
     print("🔍 Vérification des relances...")
@@ -1019,9 +1220,7 @@ def check_relances():
             if days_since >= 4 and "relance_4j" not in tags and relance_count == 0:
                 artisan = Artisan.query.get(lead.artisan_id)
                 if artisan:
-                    # Email
                     send_relance_email(artisan, lead, "devis envoyé", 4)
-                    # SMS
                     send_sms(artisan.telephone, f"📧 BâtiSwift: Pensez à relancer votre client {lead.client_nom} pour le devis envoyé il y a 4 jours.")
                     tags.append("relance_4j")
                     lead.set_tags(tags)
@@ -1030,9 +1229,7 @@ def check_relances():
             elif days_since >= 7 and "relance_7j" not in tags and "relance_4j" in tags:
                 artisan = Artisan.query.get(lead.artisan_id)
                 if artisan:
-                    # Email
                     send_relance_email(artisan, lead, "devis envoyé", 7)
-                    # SMS
                     send_sms(artisan.telephone, f"📧 BâtiSwift: Dernière relance pour {lead.client_nom} - devis envoyé il y a 7 jours. Ne perdez pas ce client !")
                     tags.append("relance_7j")
                     lead.set_tags(tags)
@@ -1055,7 +1252,7 @@ if __name__ == '__main__':
     port  = int(os.environ.get('PORT', 8000))
     debug = os.environ.get('FLASK_ENV', 'development') != 'production'
     print(f"🚀 BâtiSwift API → http://localhost:{port}")
-    print(f"📧 Emails activés via Brevo")
+    print(f"📧 Emails activés via Brevo (confirmation + bienvenue)")
     print(f"📱 WhatsApp & SMS activés via Infobip")
     print(f"🔄 Planificateur de relances démarré (toutes les heures)")
     print(f"🌐 DeepL réservé aux abonnés Pro")
