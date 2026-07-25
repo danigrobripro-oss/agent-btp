@@ -1,4 +1,3 @@
-
 """
 BâtiSwift — Modèles de base de données
 Auto-initialisation au premier lancement.
@@ -25,13 +24,31 @@ class Artisan(db.Model):
     rayon            = db.Column(db.Integer, default=30)
     specialite       = db.Column(db.String(100), default='')
 
-    # ─── NOUVEAUX CHAMPS ABONNEMENT ───────────────────────────
-    plan                    = db.Column(db.String(20), default='standard')   # standard / pro
+    # ─── CONFIRMATION EMAIL ──────────────────────────────────
+    confirmed         = db.Column(db.Boolean, default=False)
+    confirmation_token = db.Column(db.String(100), unique=True, nullable=True)
+
+    # ─── ABONNEMENT ──────────────────────────────────────────
+    plan                    = db.Column(db.String(20), default='standard')
     stripe_subscription_id  = db.Column(db.String(200), nullable=True)
     subscription_active     = db.Column(db.Boolean, default=False)
-
-    # ─── POUR LE PORTAIL CLIENT STRIPE ────────────────────────
     stripe_customer_id      = db.Column(db.String(200), nullable=True)
+
+    # ─── NOUVEAUX CHAMPS POUR LES PARAMÈTRES ──────────────────
+    nom_entreprise   = db.Column(db.String(100), nullable=True)
+    adresse          = db.Column(db.String(200), nullable=True)
+    siret            = db.Column(db.String(20), nullable=True)
+    tva_number       = db.Column(db.String(20), nullable=True)
+    budget_minimum   = db.Column(db.Integer, nullable=True)
+    departements     = db.Column(db.Text, default='[]')  # JSON array
+    agent_tone       = db.Column(db.String(20), default='chaleureux')
+    deepl_enabled    = db.Column(db.Boolean, default=False)
+    langues          = db.Column(db.Text, default='["fr"]')  # JSON array
+    notif_sms        = db.Column(db.Boolean, default=True)
+    notif_whatsapp   = db.Column(db.Boolean, default=True)
+    notif_email      = db.Column(db.Boolean, default=False)
+    horaires_debut   = db.Column(db.String(5), default='08:00')
+    horaires_fin     = db.Column(db.String(5), default='19:00')
 
     date_inscription = db.Column(db.DateTime, default=datetime.utcnow)
     leads_achetes    = db.relationship('Lead', backref='artisan', lazy=True,
@@ -54,7 +71,31 @@ class Artisan(db.Model):
             'plan':             self.plan,
             'subscription_active': self.subscription_active,
             'date_inscription': self.date_inscription.isoformat(),
+            'confirmed':        self.confirmed,
+            'nom_entreprise':   self.nom_entreprise,
+            'adresse':          self.adresse,
+            'siret':            self.siret,
+            'tva_number':       self.tva_number,
+            'budget_minimum':   self.budget_minimum,
+            'agent_tone':       self.agent_tone,
+            'deepl_enabled':    self.deepl_enabled,
+            'notif_sms':        self.notif_sms,
+            'notif_whatsapp':   self.notif_whatsapp,
+            'notif_email':      self.notif_email,
+            'horaires_debut':   self.horaires_debut,
+            'horaires_fin':     self.horaires_fin,
+            'is_pro':           self.plan == 'pro' and self.subscription_active,
         }
+        # Champs JSON
+        try:
+            data['departements'] = json.loads(self.departements) if self.departements else []
+        except:
+            data['departements'] = []
+        try:
+            data['langues'] = json.loads(self.langues) if self.langues else ['fr']
+        except:
+            data['langues'] = ['fr']
+
         if private:
             data['email'] = self.email
             data['stripe_subscription_id'] = self.stripe_subscription_id
@@ -132,3 +173,4 @@ def init_db(app):
     with app.app_context():
         db.create_all()
         print("✅ Base de données initialisée.")
+
