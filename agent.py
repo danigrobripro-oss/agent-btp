@@ -1,6 +1,6 @@
 """
 BâtiSwift — Backend API
-Flask + SQLAlchemy + Claude + Infobip + Stripe + JWT + Brevo (emails)
+Flask + SQLAlchemy + Gemini + Infobip + Stripe + JWT + Brevo (emails)
 Version enrichie avec géolocalisation, FAQ, gestion BTP, emails automatiques
 """
 import os
@@ -14,7 +14,7 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
-import anthropic
+import google.generativeai as genai  # ← CHANGÉ : au lieu de anthropic
 import stripe
 import jwt
 
@@ -90,9 +90,17 @@ def require_auth(f):
     return decorated
 
 # ============================================================
-# EXTERNAL SERVICES (ajout de Brevo)
+# EXTERNAL SERVICES
 # ============================================================
-claude_client = anthropic.Anthropic(api_key=os.environ.get('CLAUDE_API_KEY', ''))
+# ─── CHANGÉ : Gemini au lieu de Claude ────────────────────
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '')
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+    gemini_model = genai.GenerativeModel('gemini-2.5-flash')
+else:
+    gemini_model = None
+    print("⚠️ GEMINI_API_KEY non définie. L'agent IA ne fonctionnera pas.")
+
 stripe.api_key = os.environ.get('STRIPE_SECRET_KEY', '')
 
 INFOBIP_API_KEY  = os.environ.get('INFOBIP_API_KEY', '')
@@ -129,7 +137,7 @@ def haversine(lat1, lon1, lat2, lon2):
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
 
 # ============================================================
-# CLAUDE SYSTEM PROMPT
+# GEMINI SYSTEM PROMPT (identique à celui de Claude)
 # ============================================================
 QUALIFICATION_PROMPT = """Tu es l'assistant IA de BâtiSwift, plateforme de mise en relation entre clients et artisans BTP qualifiés (plombiers, électriciens, peintres, maçons, chauffagistes, serruriers).
 
@@ -170,7 +178,7 @@ def translate_text(text, target_lang='FR', source_lang=None):
         return text
 
 # ============================================================
-# HELPERS (WhatsApp + SMS + Claude parse)
+# HELPERS (WhatsApp + SMS + Gemini parse)
 # ============================================================
 def send_whatsapp(to: str, message: str) -> bool:
     if not INFOBIP_API_KEY or not to:
@@ -207,6 +215,7 @@ def send_sms(to: str, message: str) -> bool:
         return False
 
 def parse_claude_response(full_text: str):
+    """Parse la réponse de Gemini (même format que Claude)."""
     if 'DATA:' in full_text:
         text_part, json_part = full_text.split('DATA:', 1)
         try:
@@ -246,8 +255,9 @@ def send_brevo_email(to_email: str, subject: str, html_content: str) -> bool:
         print(f"❌ Exception Brevo: {e}")
         return False
 
+# ─── CHANGÉ : Gemini pour générer les emails ──────────────
 def generate_email_content(type_email: str, artisan: Artisan, lead: Lead = None, extra: dict = None) -> dict:
-    """Utilise Claude pour générer le contenu d'un email (sujet + corps HTML)."""
+    """Utilise Gemini pour générer le contenu d'un email (sujet + corps HTML)."""
     prompt = ""
     if type_email == "welcome":
         prompt = f"""Rédige un email de bienvenue pour un artisan qui vient de s'inscrire sur BâtiSwift.
@@ -280,12 +290,10 @@ Réponds avec JSON: {{"subject": "...", "html": "..."}}"""
         return {"subject": "Message de BâtiSwift", "html": "<p>Bonjour, voici un message de BâtiSwift.</p>"}
 
     try:
-        resp = claude_client.messages.create(
-            model="claude-sonnet-4-20250514",
-            max_tokens=500,
-            messages=[{"role": "user", "content": prompt}]
-        )
-        content = resp.content[0].text
+        if not gemini_model:
+            raise Exception("Gemini non configuré")
+        resp = gemini_model.generate_content(prompt)
+        content = resp.text
         if "{" in content and "}" in content:
             start = content.index("{")
             end = content.rindex("}") + 1
@@ -294,7 +302,7 @@ Réponds avec JSON: {{"subject": "...", "html": "..."}}"""
         else:
             return {"subject": "Message de BâtiSwift", "html": content}
     except Exception as e:
-        print(f"❌ Erreur génération email Claude: {e}")
+        print(f"❌ Erreur génération email Gemini: {e}")
         return {"subject": "Message de BâtiSwift", "html": "<p>Bonjour, voici un message automatique de BâtiSwift.</p>"}
 
 # ============================================================
@@ -470,17 +478,18 @@ def client_request():
     historique = data.get('historique', [])
     messages = historique + [{'role': 'user', 'content': description}]
 
+    # ─── CHANGÉ : Gemini au lieu de Claude ─────────────────────
     try:
-        resp = claude_client.messages.create(
-            model='claude-sonnet-4-20250514',
-            max_tokens=1024,
-            system=QUALIFICATION_PROMPT,
-            messages=messages,
-        )
-        full_text = resp.content[0].text
-        print(f"🔍 Claude réponse brute : {full_text}")  # ← LOG AJOUTÉ
+        if not gemini_model:
+            raise Exception("Gemini non configuré")
+        
+        # Construire le prompt complet
+        full_prompt = f"{QUALIFICATION_PROMPT}\n\nDemande client : {description}"
+        resp = gemini_model.generate_content(full_prompt)
+        full_text = resp.text
+        print(f"🔍 Gemini réponse brute : {full_text}")  # ← LOG AJOUTÉ
     except Exception as e:
-        print(f"❌ Claude erreur détaillée : {e}")       # ← LOG AJOUTÉ
+        print(f"❌ Gemini erreur détaillée : {e}")       # ← LOG AJOUTÉ
         return jsonify({
             'response': 'Bonjour ! Je suis l\'assistant BâtiSwift. Décrivez-moi votre problème et j\'organise la mise en relation avec un artisan.',
             'qualification': {},
@@ -688,13 +697,12 @@ def faq():
 Question : {question}
 Réponse (courte et utile) :"""
     try:
-        resp = claude_client.messages.create(
-            model      = 'claude-sonnet-4-20250514',
-            max_tokens = 200,
-            messages   = [{'role': 'user', 'content': prompt}]
-        )
-        return jsonify({'reponse': resp.content[0].text.strip()})
+        if not gemini_model:
+            raise Exception("Gemini non configuré")
+        resp = gemini_model.generate_content(prompt)
+        return jsonify({'reponse': resp.text.strip()})
     except Exception as e:
+        print(f"❌ FAQ Gemini error: {e}")
         return jsonify({'error': 'Service FAQ indisponible'}), 500
 
 # ============================================================
@@ -1051,7 +1059,9 @@ if __name__ == '__main__':
     print(f"📱 WhatsApp & SMS activés via Infobip")
     print(f"🔄 Planificateur de relances démarré (toutes les heures)")
     print(f"🌐 DeepL réservé aux abonnés Pro")
+    print(f"🤖 Gemini Flash actif (remplacement de Claude pour les tests)")
     try:
         app.run(host='0.0.0.0', port=port, debug=debug)
     except (KeyboardInterrupt, SystemExit):
         scheduler.shutdown()
+
