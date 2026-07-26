@@ -228,6 +228,10 @@ def parse_claude_response(full_text: str):
 def generate_confirmation_token():
     return secrets.token_urlsafe(32)
 
+# ─── GÉNÉRATION DE TOKEN DE RÉINITIALISATION ────────────────
+def generate_reset_token():
+    return secrets.token_urlsafe(32)
+
 # ============================================================
 # SERVICE EMAIL (BREVO)
 # ============================================================
@@ -468,8 +472,8 @@ def artisan_register():
         ville     = data['ville'].strip(),
         rayon     = int(data.get('rayon', 30)),
         specialite= data.get('specialite', '').strip(),
-        confirmed = False,                      # ← NOUVEAU
-        confirmation_token = generate_confirmation_token()  # ← NOUVEAU
+        confirmed = False,
+        confirmation_token = generate_confirmation_token()
     )
     artisan.set_password(data['password'])
     lat, lon = geocode_ville(artisan.ville)
@@ -481,9 +485,6 @@ def artisan_register():
 
     # ─── ENVOI DE L'EMAIL DE CONFIRMATION ──────────────────────
     send_confirmation_email(artisan)
-
-    # ─── PLUS D'EMAIL DE BIENVENUE ICI (envoyé après confirmation) ──
-    # ─── PLUS DE SMS DE BIENVENUE (envoyé après confirmation) ──
 
     token = create_token(artisan.id)
     return jsonify({
@@ -1201,6 +1202,96 @@ def admin_artisans():
     return jsonify([a.to_dict(private=True) for a in Artisan.query.all()])
 
 # ============================================================
+# ROUTES — RÉINITIALISATION DU MOT DE PASSE
+# ============================================================
+@app.route('/api/forgot-password', methods=['POST'])
+def forgot_password():
+    data = request.get_json(silent=True) or {}
+    email = data.get('email', '').strip().lower()
+    if not email:
+        return jsonify({'error': 'Email requis.'}), 400
+
+    artisan = Artisan.query.filter_by(email=email).first()
+    if not artisan:
+        # Pour des raisons de sécurité, on ne révèle pas si l'email existe
+        return jsonify({'success': True, 'message': 'Si cet email existe, un lien de réinitialisation a été envoyé.'})
+
+    # Générer un token et définir une expiration (15 minutes)
+    artisan.reset_token = generate_reset_token()
+    artisan.reset_token_expiry = datetime.utcnow() + timedelta(minutes=15)
+    db.session.commit()
+
+    # Envoyer l'email avec le lien
+    reset_link = f"{FRONTEND_URL}/reset-password.html?token={artisan.reset_token}"
+    subject = "🔐 Réinitialisation de votre mot de passe – BâtiSwift"
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="UTF-8">
+      <title>Réinitialisation BâtiSwift</title>
+      <style>
+        body {{ font-family: 'DM Sans', sans-serif; background: #F5F0EB; padding: 40px 20px; }}
+        .container {{ max-width: 520px; margin: 0 auto; background: #FFFFFF; border-radius: 22px; padding: 48px 36px; box-shadow: 0 8px 32px rgba(43,43,43,0.10); }}
+        h1 {{ font-family: 'Cormorant Garamond', serif; font-size: 2rem; color: #2B2B2B; }}
+        p {{ color: #8B8B8B; line-height: 1.7; }}
+        .btn {{ display: inline-block; background: #2B2B2B; color: #FFFFFF; padding: 14px 32px; border-radius: 50px; text-decoration: none; font-weight: 500; margin-top: 16px; }}
+        .footer {{ font-size: 0.75rem; color: #8B8B8B; text-align: center; margin-top: 32px; }}
+      </style>
+    </head>
+    <body>
+      <div class="container">
+        <h1>🔐 Réinitialisation</h1>
+        <p>Vous avez demandé à réinitialiser votre mot de passe BâtiSwift.</p>
+        <p>Cliquez sur le bouton ci-dessous pour définir un nouveau mot de passe (ce lien expire dans 15 minutes) :</p>
+        <div style="text-align:center;">
+          <a href="{reset_link}" class="btn">Réinitialiser mon mot de passe</a>
+        </div>
+        <p style="font-size:0.85rem;">Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>
+        <div class="footer">© 2026 BâtiSwift</div>
+      </div>
+    </body>
+    </html>
+    """
+    send_brevo_email(artisan.email, subject, html_content)
+
+    return jsonify({'success': True, 'message': 'Un lien de réinitialisation vous a été envoyé.'})
+
+@app.route('/api/reset-password', methods=['POST'])
+def reset_password():
+    data = request.get_json(silent=True) or {}
+    token = data.get('token', '').strip()
+    new_password = data.get('password', '').strip()
+
+    if not token or not new_password:
+        return jsonify({'error': 'Token et mot de passe requis.'}), 400
+
+    if len(new_password) < 6:
+        return jsonify({'error': 'Le mot de passe doit contenir au moins 6 caractères.'}), 400
+
+    artisan = Artisan.query.filter_by(reset_token=token).first()
+    if not artisan:
+        return jsonify({'error': 'Token invalide.'}), 400
+
+    if artisan.reset_token_expiry < datetime.utcnow():
+        return jsonify({'error': 'Le lien de réinitialisation a expiré (15 minutes).'}), 400
+
+    artisan.set_password(new_password)
+    artisan.reset_token = None
+    artisan.reset_token_expiry = None
+    db.session.commit()
+
+    # Envoyer un email de confirmation de changement de mot de passe
+    subject = "✅ Mot de passe modifié – BâtiSwift"
+    html_content = """
+    <p>Votre mot de passe BâtiSwift a été modifié avec succès.</p>
+    <p>Si vous n'êtes pas à l'origine de cette modification, contactez-nous immédiatement.</p>
+    """
+    send_brevo_email(artisan.email, subject, html_content)
+
+    return jsonify({'success': True, 'message': 'Votre mot de passe a été réinitialisé.'})
+
+# ============================================================
 # PLANIFICATEUR DES RELANCES
 # ============================================================
 def check_relances():
@@ -1252,7 +1343,7 @@ if __name__ == '__main__':
     port  = int(os.environ.get('PORT', 8000))
     debug = os.environ.get('FLASK_ENV', 'development') != 'production'
     print(f"🚀 BâtiSwift API → http://localhost:{port}")
-    print(f"📧 Emails activés via Brevo (confirmation + bienvenue)")
+    print(f"📧 Emails activés via Brevo (confirmation + bienvenue + réinitialisation)")
     print(f"📱 WhatsApp & SMS activés via Infobip")
     print(f"🔄 Planificateur de relances démarré (toutes les heures)")
     print(f"🌐 DeepL réservé aux abonnés Pro")
