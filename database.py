@@ -28,6 +28,10 @@ class Artisan(db.Model):
     confirmed         = db.Column(db.Boolean, default=False)
     confirmation_token = db.Column(db.String(100), unique=True, nullable=True)
 
+    # ─── RÉINITIALISATION MOT DE PASSE ──────────────────────
+    reset_token       = db.Column(db.String(100), unique=True, nullable=True)   # ← NOUVEAU
+    reset_token_expiry = db.Column(db.DateTime, nullable=True)                  # ← NOUVEAU
+
     # ─── ABONNEMENT ──────────────────────────────────────────
     plan                    = db.Column(db.String(20), default='standard')
     stripe_subscription_id  = db.Column(db.String(200), nullable=True)
@@ -100,6 +104,12 @@ class Artisan(db.Model):
             data['email'] = self.email
             data['stripe_subscription_id'] = self.stripe_subscription_id
             data['stripe_customer_id'] = self.stripe_customer_id
+
+        # ─── AJOUT : les champs de réinitialisation (uniquement en mode privé) ───
+        if private:
+            data['reset_token'] = self.reset_token
+            data['reset_token_expiry'] = self.reset_token_expiry.isoformat() if self.reset_token_expiry else None
+
         return data
 
 
@@ -173,4 +183,5 @@ def init_db(app):
     with app.app_context():
         db.create_all()
         print("✅ Base de données initialisée.")
+
 
