@@ -464,7 +464,6 @@ def artisan_register():
     if len(data['password']) < 6:
         return jsonify({'error': 'Le mot de passe doit contenir au moins 6 caractères.'}), 400
 
-    # ─── CRÉATION DE L'ARTISAN AVEC CONFIRMATION ──────────────
     artisan = Artisan(
         nom       = data['nom'].strip(),
         email     = email,
@@ -483,7 +482,6 @@ def artisan_register():
     db.session.add(artisan)
     db.session.commit()
 
-    # ─── ENVOI DE L'EMAIL DE CONFIRMATION ──────────────────────
     send_confirmation_email(artisan)
 
     token = create_token(artisan.id)
@@ -508,13 +506,9 @@ def confirm_account(token):
     artisan.confirmation_token = None
     db.session.commit()
 
-    # ─── ENVOI DE L'EMAIL DE BIENVENUE ─────────────────────────
     send_welcome_email(artisan)
-
-    # ─── ENVOI DU SMS DE BIENVENUE ─────────────────────────────
     send_sms(artisan.telephone, f"🎉 Bienvenue {artisan.nom} sur BâtiSwift ! Votre compte est activé. Connectez-vous sur {FRONTEND_URL}/dashboard.html")
 
-    # ─── REDIRECTION VERS LE DASHBOARD ─────────────────────────
     return f"""
     <!DOCTYPE html>
     <html>
@@ -564,7 +558,7 @@ def resend_confirmation():
     send_confirmation_email(artisan)
     return jsonify({'success': True, 'message': 'Un nouveau lien de confirmation vous a été envoyé.'})
 
-# ─── ROUTE POUR RENVOYER L'EMAIL DE BIENVENUE (si besoin) ──
+# ─── ROUTE POUR RENVOYER L'EMAIL DE BIENVENUE ──────────────
 @app.route('/api/resend-welcome', methods=['POST'])
 @require_auth
 def resend_welcome():
@@ -591,7 +585,6 @@ def artisan_login():
     if not artisan or not artisan.check_password(data['password']):
         return jsonify({'error': 'E-mail ou mot de passe incorrect.'}), 401
 
-    # ─── VÉRIFICATION QUE LE COMPTE EST CONFIRMÉ ──────────────
     if not artisan.confirmed:
         return jsonify({
             'error': 'Veuillez confirmer votre email avant de vous connecter.',
@@ -642,7 +635,6 @@ def update_profile():
     if data.get('password') and len(data['password']) >= 6:
         artisan.set_password(data['password'])
 
-    # Nouveaux champs (pour les paramètres)
     if data.get('nom_entreprise'): artisan.nom_entreprise = data['nom_entreprise'].strip()
     if data.get('adresse'):        artisan.adresse        = data['adresse'].strip()
     if data.get('siret'):          artisan.siret          = data['siret'].strip()
@@ -679,7 +671,7 @@ def update_notifications():
     return jsonify({'success': True, 'artisan': artisan.to_dict(private=True)})
 
 # ============================================================
-# ROUTES — CLIENT (avec notification + email + SMS)
+# ROUTES — CLIENT
 # ============================================================
 @app.route('/api/client/request', methods=['POST'])
 def client_request():
@@ -747,7 +739,7 @@ def client_request():
     })
 
 # ============================================================
-# ROUTES — LEADS (inchangé)
+# ROUTES — LEADS
 # ============================================================
 @app.route('/api/leads/available', methods=['GET'])
 def leads_available():
@@ -790,6 +782,105 @@ def artisan_leads():
         'purchased':  [l.to_dict(include_contact=True) for l in purchased],
     })
 
+# ─── NOUVEAU : ROUTES POUR LA CARTE ──────────────────────────
+
+@app.route('/api/leads/map', methods=['GET'])
+def leads_map():
+    """
+    Retourne les leads disponibles regroupés par ville.
+    Si un paramètre 'rayon' et 'lat'/'lon' sont fournis, filtre les leads
+    dans ce rayon.
+    """
+    rayon = request.args.get('rayon', type=int)  # en km
+    lat = request.args.get('lat', type=float)
+    lon = request.args.get('lon', type=float)
+
+    leads = Lead.query.filter_by(statut='disponible').all()
+
+    # Si un rayon est défini, filtrer les leads par distance
+    if rayon and lat is not None and lon is not None:
+        filtered = []
+        for lead in leads:
+            if lead.latitude is not None and lead.longitude is not None:
+                dist = haversine(lat, lon, lead.latitude, lead.longitude)
+                if dist <= rayon:
+                    filtered.append(lead)
+        leads = filtered
+
+    # Regrouper par ville
+    zones = {}
+    for lead in leads:
+        ville = lead.client_ville or 'Inconnu'
+        if ville not in zones:
+            # On récupère les coordonnées de la ville si disponible
+            lat_ville = lead.latitude
+            lon_ville = lead.longitude
+            if lat_ville is None or lon_ville is None:
+                # Fallback : géocodage
+                lat_ville, lon_ville = geocode_ville(ville)
+            zones[ville] = {
+                'count': 0,
+                'lat': lat_ville or 46.6,
+                'lon': lon_ville or 2.5,
+                'type_travaux': []
+            }
+        zones[ville]['count'] += 1
+        if lead.type_travaux not in zones[ville]['type_travaux']:
+            zones[ville]['type_travaux'].append(lead.type_travaux)
+
+    return jsonify({
+        'zones': zones,
+        'total': sum(z['count'] for z in zones.values())
+    })
+
+@app.route('/api/artisans/map', methods=['GET'])
+def artisans_map():
+    """Retourne les artisans inscrits regroupés par ville."""
+    artisans = Artisan.query.all()
+
+    zones = {}
+    for a in artisans:
+        ville = a.ville or 'Inconnu'
+        if ville not in zones:
+            lat_ville = a.latitude
+            lon_ville = a.longitude
+            if lat_ville is None or lon_ville is None:
+                lat_ville, lon_ville = geocode_ville(ville)
+            zones[ville] = {
+                'count': 0,
+                'lat': lat_ville or 46.6,
+                'lon': lon_ville or 2.5,
+                'specialites': []
+            }
+        zones[ville]['count'] += 1
+        if a.specialite and a.specialite not in zones[ville]['specialites']:
+            zones[ville]['specialites'].append(a.specialite)
+
+    return jsonify({
+        'zones': zones,
+        'total': sum(z['count'] for z in zones.values())
+    })
+
+# ─── ROUTE POUR LES STATS DE LA CARTE ────────────────────────
+
+@app.route('/api/map/stats', methods=['GET'])
+def map_stats():
+    """
+    Retourne les statistiques globales pour la carte :
+    - Nombre total d'artisans
+    - Nombre total de leads disponibles
+    """
+    total_artisans = Artisan.query.count()
+    total_leads = Lead.query.filter_by(statut='disponible').count()
+
+    return jsonify({
+        'total_artisans': total_artisans,
+        'total_leads': total_leads,
+    })
+
+# ============================================================
+# ROUTES — TAGS, STATUT, NOTES, TEMPS (inchangées)
+# ============================================================
 @app.route('/api/leads/<int:lead_id>/tag', methods=['POST'])
 @require_auth
 def add_tag(lead_id):
@@ -1213,15 +1304,12 @@ def forgot_password():
 
     artisan = Artisan.query.filter_by(email=email).first()
     if not artisan:
-        # Pour des raisons de sécurité, on ne révèle pas si l'email existe
         return jsonify({'success': True, 'message': 'Si cet email existe, un lien de réinitialisation a été envoyé.'})
 
-    # Générer un token et définir une expiration (15 minutes)
     artisan.reset_token = generate_reset_token()
     artisan.reset_token_expiry = datetime.utcnow() + timedelta(minutes=15)
     db.session.commit()
 
-    # Envoyer l'email avec le lien
     reset_link = f"{FRONTEND_URL}/reset-password.html?token={artisan.reset_token}"
     subject = "🔐 Réinitialisation de votre mot de passe – BâtiSwift"
     html_content = f"""
@@ -1281,7 +1369,6 @@ def reset_password():
     artisan.reset_token_expiry = None
     db.session.commit()
 
-    # Envoyer un email de confirmation de changement de mot de passe
     subject = "✅ Mot de passe modifié – BâtiSwift"
     html_content = """
     <p>Votre mot de passe BâtiSwift a été modifié avec succès.</p>
@@ -1348,6 +1435,7 @@ if __name__ == '__main__':
     print(f"🔄 Planificateur de relances démarré (toutes les heures)")
     print(f"🌐 DeepL réservé aux abonnés Pro")
     print(f"🤖 Gemini Flash actif (remplacement de Claude pour les tests)")
+    print(f"🗺️ Routes Carte disponibles : /api/leads/map, /api/artisans/map, /api/map/stats")
     try:
         app.run(host='0.0.0.0', port=port, debug=debug)
     except (KeyboardInterrupt, SystemExit):
