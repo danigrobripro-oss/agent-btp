@@ -13,6 +13,14 @@ db = SQLAlchemy()
 class Artisan(db.Model):
     __tablename__ = 'artisans'
 
+    # ─── INDEX ──────────────────────────────────────────────────
+    __table_args__ = (
+        db.Index('idx_artisan_email', 'email'),
+        db.Index('idx_artisan_ville', 'ville'),
+        db.Index('idx_artisan_plan', 'plan'),
+        db.Index('idx_artisan_date', 'date_inscription'),
+    )
+
     id               = db.Column(db.Integer, primary_key=True)
     nom              = db.Column(db.String(100), nullable=False)
     email            = db.Column(db.String(150), unique=True, nullable=False)
@@ -29,8 +37,8 @@ class Artisan(db.Model):
     confirmation_token = db.Column(db.String(100), unique=True, nullable=True)
 
     # ─── RÉINITIALISATION MOT DE PASSE ──────────────────────
-    reset_token       = db.Column(db.String(100), unique=True, nullable=True)   # ← NOUVEAU
-    reset_token_expiry = db.Column(db.DateTime, nullable=True)                  # ← NOUVEAU
+    reset_token       = db.Column(db.String(100), unique=True, nullable=True)
+    reset_token_expiry = db.Column(db.DateTime, nullable=True)
 
     # ─── ABONNEMENT ──────────────────────────────────────────
     plan                    = db.Column(db.String(20), default='standard')
@@ -38,7 +46,7 @@ class Artisan(db.Model):
     subscription_active     = db.Column(db.Boolean, default=False)
     stripe_customer_id      = db.Column(db.String(200), nullable=True)
 
-    # ─── NOUVEAUX CHAMPS POUR LES PARAMÈTRES ──────────────────
+    # ─── CHAMPS POUR LES PARAMÈTRES ──────────────────────────
     nom_entreprise   = db.Column(db.String(100), nullable=True)
     adresse          = db.Column(db.String(200), nullable=True)
     siret            = db.Column(db.String(20), nullable=True)
@@ -104,9 +112,6 @@ class Artisan(db.Model):
             data['email'] = self.email
             data['stripe_subscription_id'] = self.stripe_subscription_id
             data['stripe_customer_id'] = self.stripe_customer_id
-
-        # ─── AJOUT : les champs de réinitialisation (uniquement en mode privé) ───
-        if private:
             data['reset_token'] = self.reset_token
             data['reset_token_expiry'] = self.reset_token_expiry.isoformat() if self.reset_token_expiry else None
 
@@ -115,6 +120,15 @@ class Artisan(db.Model):
 
 class Lead(db.Model):
     __tablename__ = 'leads'
+
+    # ─── INDEX ──────────────────────────────────────────────────
+    __table_args__ = (
+        db.Index('idx_lead_statut', 'statut'),
+        db.Index('idx_lead_ville', 'client_ville'),
+        db.Index('idx_lead_date', 'date_creation'),
+        db.Index('idx_lead_artisan', 'artisan_id'),
+        db.Index('idx_lead_type', 'type_travaux'),
+    )
 
     id                = db.Column(db.Integer, primary_key=True)
     client_nom        = db.Column(db.String(100), default='Anonyme')
@@ -183,5 +197,3 @@ def init_db(app):
     with app.app_context():
         db.create_all()
         print("✅ Base de données initialisée.")
-
-
