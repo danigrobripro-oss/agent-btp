@@ -23,7 +23,7 @@ import jwt
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from database import db, Artisan, Lead, init_db
+from database import db, Artisan, Lead, Avis, init_db
 
 load_dotenv()
 
@@ -615,7 +615,8 @@ def get_me():
         return jsonify({'error': 'Artisan introuvable.', 'authenticated': False}), 404
     return jsonify({'authenticated': True, 'artisan': artisan.to_dict(private=True)})
 
-@app.route('/api/artisan/profile', methods(['PUT'])
+@app.route('/api/artisan/profile', methods=['PUT'])
+@require_auth
 def update_profile():
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
@@ -740,7 +741,7 @@ def client_request():
 # ============================================================
 # ROUTES — LEADS
 # ============================================================
-@app.route('/api/leads/available', methods=['GET'])
+@app.route('/api/leads/available', methods(['GET'])
 def leads_available():
     leads = (Lead.query
              .filter_by(statut='disponible')
@@ -784,12 +785,7 @@ def artisan_leads():
 # ─── ROUTES POUR LA CARTE ──────────────────────────────────
 @app.route('/api/leads/map', methods=['GET'])
 def leads_map():
-    """
-    Retourne les leads disponibles regroupés par ville.
-    Si un paramètre 'rayon' et 'lat'/'lon' sont fournis, filtre les leads
-    dans ce rayon.
-    """
-    rayon = request.args.get('rayon', type=int)  # en km
+    rayon = request.args.get('rayon', type=int)
     lat = request.args.get('lat', type=float)
     lon = request.args.get('lon', type=float)
 
@@ -829,7 +825,6 @@ def leads_map():
 
 @app.route('/api/artisans/map', methods=['GET'])
 def artisans_map():
-    """Retourne les artisans inscrits regroupés par ville."""
     artisans = Artisan.query.all()
 
     zones = {}
@@ -857,17 +852,83 @@ def artisans_map():
 
 @app.route('/api/map/stats', methods=['GET'])
 def map_stats():
-    """
-    Retourne les statistiques globales pour la carte :
-    - Nombre total d'artisans
-    - Nombre total de leads disponibles
-    """
     total_artisans = Artisan.query.count()
     total_leads = Lead.query.filter_by(statut='disponible').count()
 
     return jsonify({
         'total_artisans': total_artisans,
         'total_leads': total_leads,
+    })
+
+# ============================================================
+# ROUTES — AVIS (NOUVEAU)
+# ============================================================
+
+@app.route('/api/avis', methods=['POST'])
+@require_auth
+def deposer_avis():
+    """Déposer un avis sur un artisan (client connecté)."""
+    data = request.get_json(silent=True) or {}
+    artisan_id = data.get('artisan_id')
+    lead_id = data.get('lead_id')
+    note = data.get('note')
+    commentaire = data.get('commentaire', '').strip()
+    client_nom = data.get('client_nom', 'Anonyme')
+
+    if not artisan_id or not note:
+        return jsonify({'error': 'artisan_id et note sont requis.'}), 400
+
+    if note < 1 or note > 5:
+        return jsonify({'error': 'La note doit être comprise entre 1 et 5.'}), 400
+
+    artisan = Artisan.query.get(artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Artisan introuvable.'}), 404
+
+    avis = Avis(
+        artisan_id=artisan_id,
+        lead_id=lead_id,
+        client_nom=client_nom,
+        note=note,
+        commentaire=commentaire,
+    )
+    db.session.add(avis)
+    db.session.commit()
+
+    return jsonify({'success': True, 'message': 'Avis déposé avec succès.', 'avis': avis.to_dict()}), 201
+
+
+@app.route('/api/artisan/avis', methods=['GET'])
+@require_auth
+def get_avis():
+    """Récupérer les avis de l'artisan connecté."""
+    artisan = Artisan.query.get(request.artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Artisan introuvable.'}), 404
+
+    avis_list = Avis.query.filter_by(artisan_id=artisan.id).order_by(Avis.date_creation.desc()).all()
+    avis_data = [a.to_dict() for a in avis_list]
+    moyenne = round(sum(a.note for a in avis_list) / len(avis_list), 1) if avis_list else None
+
+    return jsonify({
+        'avis': avis_data,
+        'moyenne': moyenne,
+        'total': len(avis_list),
+    })
+
+
+@app.route('/api/artisan/note/<int:artisan_id>', methods=['GET'])
+def get_note_artisan(artisan_id):
+    """Récupérer la note moyenne d'un artisan (public)."""
+    artisan = Artisan.query.get(artisan_id)
+    if not artisan:
+        return jsonify({'error': 'Artisan introuvable.'}), 404
+
+    avis_list = Avis.query.filter_by(artisan_id=artisan_id).all()
+    moyenne = round(sum(a.note for a in avis_list) / len(avis_list), 1) if avis_list else None
+    return jsonify({
+        'moyenne': moyenne,
+        'total': len(avis_list),
     })
 
 # ============================================================
@@ -1273,7 +1334,7 @@ def translate():
     return jsonify({'translated_text': translated})
 
 # ============================================================
-# ADMIN (routes existantes + nouvelle route /stats)
+# ADMIN
 # ============================================================
 @app.route('/api/admin/leads', methods=['GET'])
 def admin_leads():
@@ -1284,10 +1345,8 @@ def admin_leads():
 def admin_artisans():
     return jsonify([a.to_dict(private=True) for a in Artisan.query.all()])
 
-# ─── NOUVELLE ROUTE ADMIN : STATISTIQUES GLOBALES ─────────
 @app.route('/api/admin/stats', methods=['GET'])
 def admin_stats():
-    """Retourne les statistiques globales pour le dashboard admin."""
     return jsonify({
         'total_artisans': Artisan.query.count(),
         'total_leads': Lead.query.count(),
@@ -1440,6 +1499,7 @@ if __name__ == '__main__':
     print(f"🤖 Gemini Flash actif (remplacement de Claude pour les tests)")
     print(f"🗺️ Routes Carte disponibles : /api/leads/map, /api/artisans/map, /api/map/stats")
     print(f"📊 Admin routes : /api/admin/stats, /api/admin/leads, /api/admin/artisans")
+    print(f"⭐ Routes Avis : /api/avis, /api/artisan/avis, /api/artisan/note/<id>")
     try:
         app.run(host='0.0.0.0', port=port, debug=debug)
     except (KeyboardInterrupt, SystemExit):
