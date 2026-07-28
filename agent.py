@@ -615,8 +615,7 @@ def get_me():
         return jsonify({'error': 'Artisan introuvable.', 'authenticated': False}), 404
     return jsonify({'authenticated': True, 'artisan': artisan.to_dict(private=True)})
 
-@app.route('/api/artisan/profile', methods=['PUT'])
-@require_auth
+@app.route('/api/artisan/profile', methods(['PUT'])
 def update_profile():
     artisan = Artisan.query.get(request.artisan_id)
     if not artisan:
@@ -782,8 +781,7 @@ def artisan_leads():
         'purchased':  [l.to_dict(include_contact=True) for l in purchased],
     })
 
-# ─── NOUVEAU : ROUTES POUR LA CARTE ──────────────────────────
-
+# ─── ROUTES POUR LA CARTE ──────────────────────────────────
 @app.route('/api/leads/map', methods=['GET'])
 def leads_map():
     """
@@ -797,7 +795,6 @@ def leads_map():
 
     leads = Lead.query.filter_by(statut='disponible').all()
 
-    # Si un rayon est défini, filtrer les leads par distance
     if rayon and lat is not None and lon is not None:
         filtered = []
         for lead in leads:
@@ -807,16 +804,13 @@ def leads_map():
                     filtered.append(lead)
         leads = filtered
 
-    # Regrouper par ville
     zones = {}
     for lead in leads:
         ville = lead.client_ville or 'Inconnu'
         if ville not in zones:
-            # On récupère les coordonnées de la ville si disponible
             lat_ville = lead.latitude
             lon_ville = lead.longitude
             if lat_ville is None or lon_ville is None:
-                # Fallback : géocodage
                 lat_ville, lon_ville = geocode_ville(ville)
             zones[ville] = {
                 'count': 0,
@@ -861,8 +855,6 @@ def artisans_map():
         'total': sum(z['count'] for z in zones.values())
     })
 
-# ─── ROUTE POUR LES STATS DE LA CARTE ────────────────────────
-
 @app.route('/api/map/stats', methods=['GET'])
 def map_stats():
     """
@@ -879,7 +871,7 @@ def map_stats():
     })
 
 # ============================================================
-# ROUTES — TAGS, STATUT, NOTES, TEMPS (inchangées)
+# ROUTES — TAGS, STATUT, NOTES, TEMPS
 # ============================================================
 @app.route('/api/leads/<int:lead_id>/tag', methods=['POST'])
 @require_auth
@@ -1281,7 +1273,7 @@ def translate():
     return jsonify({'translated_text': translated})
 
 # ============================================================
-# ADMIN
+# ADMIN (routes existantes + nouvelle route /stats)
 # ============================================================
 @app.route('/api/admin/leads', methods=['GET'])
 def admin_leads():
@@ -1291,6 +1283,17 @@ def admin_leads():
 @app.route('/api/admin/artisans', methods=['GET'])
 def admin_artisans():
     return jsonify([a.to_dict(private=True) for a in Artisan.query.all()])
+
+# ─── NOUVELLE ROUTE ADMIN : STATISTIQUES GLOBALES ─────────
+@app.route('/api/admin/stats', methods=['GET'])
+def admin_stats():
+    """Retourne les statistiques globales pour le dashboard admin."""
+    return jsonify({
+        'total_artisans': Artisan.query.count(),
+        'total_leads': Lead.query.count(),
+        'leads_disponibles': Lead.query.filter_by(statut='disponible').count(),
+        'leads_vendus': Lead.query.filter_by(statut='acheté').count(),
+    })
 
 # ============================================================
 # ROUTES — RÉINITIALISATION DU MOT DE PASSE
@@ -1436,6 +1439,7 @@ if __name__ == '__main__':
     print(f"🌐 DeepL réservé aux abonnés Pro")
     print(f"🤖 Gemini Flash actif (remplacement de Claude pour les tests)")
     print(f"🗺️ Routes Carte disponibles : /api/leads/map, /api/artisans/map, /api/map/stats")
+    print(f"📊 Admin routes : /api/admin/stats, /api/admin/leads, /api/admin/artisans")
     try:
         app.run(host='0.0.0.0', port=port, debug=debug)
     except (KeyboardInterrupt, SystemExit):
