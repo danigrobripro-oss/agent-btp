@@ -66,6 +66,9 @@ class Artisan(db.Model):
     leads_achetes    = db.relationship('Lead', backref='artisan', lazy=True,
                                        foreign_keys='Lead.artisan_id')
 
+    # ─── RELATION AVIS ──────────────────────────────────────
+    avis = db.relationship('Avis', backref='artisan', lazy=True, cascade='all, delete-orphan')
+
     def set_password(self, password: str):
         self.password_hash = generate_password_hash(password)
 
@@ -189,6 +192,35 @@ class Lead(db.Model):
             base['client_nom']       = self.client_nom
             base['client_telephone'] = self.client_telephone
         return base
+
+
+# ─── TABLE AVIS (NOUVEAU) ─────────────────────────────────────
+class Avis(db.Model):
+    __tablename__ = 'avis'
+
+    __table_args__ = (
+        db.Index('idx_avis_artisan', 'artisan_id'),
+        db.Index('idx_avis_date', 'date_creation'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(db.Integer, db.ForeignKey('artisans.id'), nullable=False)
+    lead_id = db.Column(db.Integer, db.ForeignKey('leads.id'), nullable=True)
+    client_nom = db.Column(db.String(100), nullable=True)
+    note = db.Column(db.Integer, nullable=False)  # 1 à 5
+    commentaire = db.Column(db.Text, nullable=True)
+    date_creation = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'artisan_id': self.artisan_id,
+            'lead_id': self.lead_id,
+            'client_nom': self.client_nom,
+            'note': self.note,
+            'commentaire': self.commentaire,
+            'date': self.date_creation.isoformat(),
+        }
 
 
 def init_db(app):
