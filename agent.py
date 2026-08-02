@@ -741,7 +741,7 @@ def client_request():
 # ============================================================
 # ROUTES — LEADS
 # ============================================================
-@app.route('/api/leads/available', methods(['GET'])
+@app.route('/api/leads/available', methods=['GET'])
 def leads_available():
     leads = (Lead.query
              .filter_by(statut='disponible')
