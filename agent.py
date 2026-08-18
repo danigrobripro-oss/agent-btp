@@ -39,12 +39,14 @@ app.config.update(
 )
 
 # ─── CORS ───────────────────────────────────────────────────
-FRONTEND_URL = os.environ.get('FRONTEND_URL', 'https://batiswift.onrender.com')
+FRONTEND_URL = os.environ.get('FRONTEND_URL', 'https://batiswift.com')
 
 CORS(app,
      supports_credentials=True,
      origins=[
          FRONTEND_URL,
+         'https://batiswift.com',
+         'https://www.batiswift.com',
          'https://batiswift.onrender.com',
          'http://localhost:5500',
          'http://127.0.0.1:5500',
