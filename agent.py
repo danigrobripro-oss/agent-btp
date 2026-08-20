@@ -60,6 +60,11 @@ CORS(app,
      methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
      max_age=3600)
 
+# ─── MODE TEST ─────────────────────────────────────────────
+# Si IS_TEST_MODE=true (dans les variables d'environnement),
+# l'immatriculation d'entreprise devient optionnelle à l'inscription.
+IS_TEST_MODE = os.environ.get('IS_TEST_MODE', 'false').lower() == 'true'
+
 init_db(app)
 
 # ============================================================
@@ -270,7 +275,6 @@ def send_confirmation_email(artisan: Artisan):
     if not artisan.email or not artisan.confirmation_token:
         return
 
-    # Utiliser BACKEND_URL pour le lien de confirmation (la route est sur le backend)
     confirmation_link = f"{BACKEND_URL}/api/confirm/{artisan.confirmation_token}"
 
     subject = "✅ Confirmez votre inscription – BâtiSwift"
@@ -473,14 +477,25 @@ def artisan_register():
     if len(data['password']) < 6:
         return jsonify({'error': 'Le mot de passe doit contenir au moins 6 caractères.'}), 400
 
-    # Pour les artisans, immatriculation obligatoire
     country = data.get('country', '').strip()
     registration_type = data.get('registration_type', '').strip()
     registration_number = data.get('registration_number', '').strip()
 
+    # ─── GESTION DU MODE TEST ───────────────────────────────
     if role == 'artisan':
-        if not country or not registration_type or not registration_number:
-            return jsonify({'error': 'Pour les artisans, le pays, le type d\'immatriculation et le numéro sont obligatoires.'}), 400
+        if IS_TEST_MODE:
+            # Mode test : les champs sont optionnels, on enregistre des valeurs vides si absents
+            country = country or None
+            registration_type = registration_type or None
+            registration_number = registration_number or None
+        else:
+            # Production : les trois champs sont obligatoires
+            if not country:
+                return jsonify({'error': 'Le pays est obligatoire pour un artisan.'}), 400
+            if not registration_type:
+                return jsonify({'error': 'Le type d\'immatriculation est obligatoire pour un artisan.'}), 400
+            if not registration_number:
+                return jsonify({'error': 'Le numéro d\'immatriculation est obligatoire pour un artisan.'}), 400
 
     artisan = Artisan(
         nom       = data['nom'].strip(),
@@ -490,9 +505,9 @@ def artisan_register():
         rayon     = int(data.get('rayon', 30)) if role == 'artisan' else None,
         specialite= data.get('specialite', '').strip() if role == 'artisan' else '',
         role      = role,
-        country   = country or None,
-        registration_type = registration_type or None,
-        registration_number = registration_number or None,
+        country   = country,
+        registration_type = registration_type,
+        registration_number = registration_number,
         confirmed = False,
         confirmation_token = generate_confirmation_token()
     )
