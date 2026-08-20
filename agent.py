@@ -40,6 +40,7 @@ app.config.update(
 
 # ─── CORS ───────────────────────────────────────────────────
 FRONTEND_URL = os.environ.get('FRONTEND_URL', 'https://batiswift.com')
+BACKEND_URL  = os.environ.get('BACKEND_URL', 'https://agent-btp.onrender.com')
 
 CORS(app,
      supports_credentials=True,
@@ -52,7 +53,7 @@ CORS(app,
          'http://127.0.0.1:5500',
          'http://localhost:3000',
          'http://127.0.0.1:3000',
-         'https://*.onrender.com',
+         r'https://.*\.onrender\.com',
      ],
      allow_headers=['Content-Type', 'Authorization', 'X-Requested-With', 'Accept'],
      expose_headers=['Content-Type', 'Authorization'],
@@ -113,7 +114,7 @@ DEEPL_API_KEY = os.environ.get('DEEPL_API_KEY', '')
 
 # --- Brevo (pour les emails) ---
 BREVO_API_KEY   = os.environ.get('BREVO_API_KEY', '')
-BREVO_SENDER_EMAIL = os.environ.get('BREVO_SENDER_EMAIL', 'noreply@batiswift.fr')
+BREVO_SENDER_EMAIL = os.environ.get('BREVO_SENDER_EMAIL', 'contact@batiswift.com')
 BREVO_SENDER_NAME  = os.environ.get('BREVO_SENDER_NAME', 'BâtiSwift')
 
 # ============================================================
@@ -269,7 +270,8 @@ def send_confirmation_email(artisan: Artisan):
     if not artisan.email or not artisan.confirmation_token:
         return
 
-    confirmation_link = f"{FRONTEND_URL}/api/confirm/{artisan.confirmation_token}"
+    # Utiliser BACKEND_URL pour le lien de confirmation (la route est sur le backend)
+    confirmation_link = f"{BACKEND_URL}/api/confirm/{artisan.confirmation_token}"
 
     subject = "✅ Confirmez votre inscription – BâtiSwift"
     html_content = f"""
@@ -454,10 +456,15 @@ def health():
 @app.route('/api/artisan/register', methods=['POST'])
 def artisan_register():
     data = request.get_json(silent=True) or {}
-    required = ['nom', 'email', 'password', 'telephone', 'ville']
+    required = ['nom', 'email', 'password', 'telephone', 'ville', 'role']
     for field in required:
         if not str(data.get(field, '')).strip():
             return jsonify({'error': f'Le champ « {field} » est obligatoire.'}), 400
+
+    # Valider le rôle
+    role = data['role'].strip().lower()
+    if role not in ['artisan', 'client']:
+        return jsonify({'error': 'Le rôle doit être "artisan" ou "client".'}), 400
 
     email = data['email'].lower().strip()
     if Artisan.query.filter_by(email=email).first():
@@ -466,13 +473,26 @@ def artisan_register():
     if len(data['password']) < 6:
         return jsonify({'error': 'Le mot de passe doit contenir au moins 6 caractères.'}), 400
 
+    # Pour les artisans, immatriculation obligatoire
+    country = data.get('country', '').strip()
+    registration_type = data.get('registration_type', '').strip()
+    registration_number = data.get('registration_number', '').strip()
+
+    if role == 'artisan':
+        if not country or not registration_type or not registration_number:
+            return jsonify({'error': 'Pour les artisans, le pays, le type d\'immatriculation et le numéro sont obligatoires.'}), 400
+
     artisan = Artisan(
         nom       = data['nom'].strip(),
         email     = email,
         telephone = data['telephone'].strip(),
         ville     = data['ville'].strip(),
-        rayon     = int(data.get('rayon', 30)),
-        specialite= data.get('specialite', '').strip(),
+        rayon     = int(data.get('rayon', 30)) if role == 'artisan' else None,
+        specialite= data.get('specialite', '').strip() if role == 'artisan' else '',
+        role      = role,
+        country   = country or None,
+        registration_type = registration_type or None,
+        registration_number = registration_number or None,
         confirmed = False,
         confirmation_token = generate_confirmation_token()
     )
@@ -646,6 +666,12 @@ def update_profile():
     if data.get('agent_tone'):     artisan.agent_tone     = data['agent_tone']
     if data.get('deepl_enabled'):  artisan.deepl_enabled  = bool(data['deepl_enabled'])
     if data.get('langues'):        artisan.langues        = json.dumps(data['langues'])
+
+    # Nouveaux champs pour l'immatriculation et le rôle
+    if data.get('country'):          artisan.country = data['country'].strip()
+    if data.get('registration_type'): artisan.registration_type = data['registration_type'].strip()
+    if data.get('registration_number'): artisan.registration_number = data['registration_number'].strip()
+    if data.get('role'):             artisan.role = data['role'].strip()
 
     db.session.commit()
     return jsonify({'success': True, 'artisan': artisan.to_dict(private=True)})
@@ -1374,7 +1400,7 @@ def forgot_password():
     artisan.reset_token_expiry = datetime.utcnow() + timedelta(minutes=15)
     db.session.commit()
 
-    reset_link = f"{FRONTEND_URL}/reset-password.html?token={artisan.reset_token}"
+    reset_link = f"{BACKEND_URL}/reset-password.html?token={artisan.reset_token}"
     subject = "🔐 Réinitialisation de votre mot de passe – BâtiSwift"
     html_content = f"""
     <!DOCTYPE html>
@@ -1448,7 +1474,7 @@ def reset_password():
 def check_relances():
     print("🔍 Vérification des relances...")
     leads = Lead.query.filter_by(statut='acheté').all()
-    now = datetime.now(timezone.utc)
+    now = datetime.utcnow()
     for lead in leads:
         if lead.date_creation:
             days_since = (now - lead.date_creation).days
