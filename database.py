@@ -19,6 +19,7 @@ class Artisan(db.Model):
         db.Index('idx_artisan_ville', 'ville'),
         db.Index('idx_artisan_plan', 'plan'),
         db.Index('idx_artisan_date', 'date_inscription'),
+        db.Index('idx_artisan_role', 'role'),
     )
 
     id               = db.Column(db.Integer, primary_key=True)
@@ -31,6 +32,15 @@ class Artisan(db.Model):
     longitude        = db.Column(db.Float, nullable=True)
     rayon            = db.Column(db.Integer, default=30)
     specialite       = db.Column(db.String(100), default='')
+
+    # ─── NOUVEAU : RÔLE DE L'UTILISATEUR ─────────────────────
+    # 'client' ou 'artisan' ou 'mixte'
+    role = db.Column(db.String(20), default='artisan')
+
+    # ─── NOUVEAU : IMMATRICULATION INTERNATIONALE ────────────
+    country = db.Column(db.String(2), nullable=True)          # code ISO (ex: FR)
+    registration_type = db.Column(db.String(50), nullable=True)  # ex: SIRET, TVA, FISCAL, AUTRE
+    registration_number = db.Column(db.String(100), nullable=True)
 
     # ─── CONFIRMATION EMAIL ──────────────────────────────────
     confirmed         = db.Column(db.Boolean, default=False)
@@ -100,6 +110,10 @@ class Artisan(db.Model):
             'horaires_debut':   self.horaires_debut,
             'horaires_fin':     self.horaires_fin,
             'is_pro':           self.plan == 'pro' and self.subscription_active,
+            'role':             self.role or 'artisan',
+            'country':          self.country,
+            'registration_type': self.registration_type,
+            'registration_number': self.registration_number,
         }
         # Champs JSON
         try:
