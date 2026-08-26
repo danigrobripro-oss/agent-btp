@@ -1415,7 +1415,7 @@ def forgot_password():
     artisan.reset_token_expiry = datetime.utcnow() + timedelta(minutes=15)
     db.session.commit()
 
-    reset_link = f"{BACKEND_URL}/reset-password.html?token={artisan.reset_token}"
+    reset_link = f"{FRONTEND_URL}/reset-password.html?token={artisan.reset_token}"
     subject = "🔐 Réinitialisation de votre mot de passe – BâtiSwift"
     html_content = f"""
     <!DOCTYPE html>
