@@ -1446,7 +1446,8 @@ def forgot_password():
     </body>
     </html>
     """
-    send_brevo_email(artisan.email, subject, html_content)
+    email_sent = send_brevo_email(artisan.email, subject, html_content)
+print(f"🔎 DEBUG RESET PASSWORD — email_sent={email_sent}, destinataire={artisan.email}")
 
     return jsonify({'success': True, 'message': 'Un lien de réinitialisation vous a été envoyé.'})
 
