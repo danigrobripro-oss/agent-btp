@@ -1136,7 +1136,7 @@ def create_payment_intent():
 
     try:
         intent = stripe.PaymentIntent.create(
-            amount   = 1000,
+            amount   = 1000, 
             currency = 'eur',
             metadata = {'lead_id': str(lead_id), 'artisan_id': str(artisan.id)},
         )
