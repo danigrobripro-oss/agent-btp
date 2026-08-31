@@ -703,54 +703,136 @@ def get_me():
 @require_auth
 def update_profile():
     artisan = db.session.get(Artisan, request.artisan_id)
+
     if not artisan:
         return jsonify({"error": "Non authentifié."}), 401
 
     data = request.get_json(silent=True) or {}
 
-    for field in ("nom", "telephone", "specialite", "nom_entreprise", "adresse", "siret", "tva_number"):
+    # Informations du profil
+    for field in (
+        "nom",
+        "telephone",
+        "specialite",
+        "nom_entreprise",
+        "adresse",
+        "siret",
+        "tva_number",
+    ):
         if field in data and data[field] is not None:
             setattr(artisan, field, str(data[field]).strip())
 
+    # Ville + géolocalisation
     if "ville" in data and data["ville"] is not None:
-        artisan.ville = str(data["ville"]).strip()
-        artisan.latitude, artisan.longitude = geocode_ville(artisan.ville)
+        ville = str(data["ville"]).strip()
 
+        if ville:
+            artisan.ville = ville
+
+            try:
+                artisan.latitude, artisan.longitude = geocode_ville(ville)
+            except Exception as exc:
+                logger.warning(
+                    "Erreur géocodage de la ville '%s': %s",
+                    ville,
+                    exc,
+                )
+
+    # Rayon
     if "rayon" in data and data["rayon"] is not None:
         try:
             artisan.rayon = max(1, min(int(data["rayon"]), 500))
         except (TypeError, ValueError):
-            return jsonify({"error": "Le rayon doit être un nombre entier."}), 400
+            return jsonify({
+                "error": "Le rayon doit être un nombre entier."
+            }), 400
 
+    # Budget minimum
     if "budget_minimum" in data and data["budget_minimum"] is not None:
         try:
-            artisan.budget_minimum = int(data["budget_minimum"])
+            artisan.budget_minimum = max(0, int(data["budget_minimum"]))
         except (TypeError, ValueError):
-            return jsonify({"error": "budget_minimum doit être un entier."}), 400
+            return jsonify({
+                "error": "budget_minimum doit être un entier."
+            }), 400
 
+    # Zones / départements
     if "departements" in data:
-        artisan.departements = json.dumps(data["departements"] or [], ensure_ascii=False)
+        if not isinstance(data["departements"], list):
+            return jsonify({
+                "error": "departements doit être une liste."
+            }), 400
+
+        artisan.departements = json.dumps(
+            data["departements"],
+            ensure_ascii=False
+        )
+
+    # Langues
     if "langues" in data:
-        artisan.langues = json.dumps(data["langues"] or [], ensure_ascii=False)
+        if not isinstance(data["langues"], list):
+            return jsonify({
+                "error": "langues doit être une liste."
+            }), 400
+
+        artisan.langues = json.dumps(
+            data["langues"],
+            ensure_ascii=False
+        )
+
+    # Agent IA
     if "agent_tone" in data and data["agent_tone"] is not None:
         artisan.agent_tone = str(data["agent_tone"]).strip()
+
     if "deepl_enabled" in data:
         artisan.deepl_enabled = bool(data["deepl_enabled"])
 
+    # Mot de passe
     if data.get("password"):
         password = str(data["password"])
+
         if len(password) < 6:
-            return jsonify({"error": "Le mot de passe doit contenir au moins 6 caractères."}), 400
+            return jsonify({
+                "error": "Le mot de passe doit contenir au moins 6 caractères."
+            }), 400
+
         artisan.set_password(password)
 
-    # Le rôle ne doit pas pouvoir être changé arbitrairement depuis le profil.
-    # Les champs d'immatriculation peuvent être mis à jour par le propriétaire.
-    for field in ("country", "registration_type", "registration_number"):
+    # Informations d'immatriculation
+    for field in (
+        "country",
+        "registration_type",
+        "registration_number",
+    ):
         if field in data and data[field] is not None:
-            setattr(artisan, field, str(data[field]).strip())
+            setattr(
+                artisan,
+                field,
+                str(data[field]).strip()
+            )
 
-    db.session.commit()
-    return jsonify({"success": True, "artisan": artisan.to_dict(private=True)})
+    # Sauvegarde
+    try:
+        db.session.commit()
+
+    except Exception as exc:
+        db.session.rollback()
+
+        logger.exception(
+            "Erreur sauvegarde profil artisan %s: %s",
+            request.artisan_id,
+            exc,
+        )
+
+        return jsonify({
+            "error": "Impossible d'enregistrer les paramètres."
+        }), 500
+
+    return jsonify({
+        "success": True,
+        "message": "Paramètres enregistrés.",
+        "artisan": artisan.to_dict(private=True),
+    })
 
 
 @app.route("/api/artisan/notifications", methods=["PUT"])
