@@ -601,24 +601,199 @@ def artisan_register():
 @app.route("/api/confirm/<token>", methods=["GET"])
 def confirm_account(token):
     artisan = Artisan.query.filter_by(confirmation_token=token).first()
+
     if not artisan:
-        return jsonify({"error": "Lien de confirmation invalide ou expiré."}), 404
+        return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <title>Lien invalide</title>
+            <style>
+                body {
+                    font-family: Arial, sans-serif;
+                    background: #F5F0EB;
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    min-height: 100vh;
+                    margin: 0;
+                    padding: 20px;
+                }
 
+                .box {
+                    max-width: 480px;
+                    background: #fff;
+                    border-radius: 22px;
+                    padding: 48px 36px;
+                    text-align: center;
+                    box-shadow: 0 8px 32px rgba(43,43,43,.1);
+                }
+
+                h1 {
+                    color: #2B2B2B;
+                }
+
+                p {
+                    color: #8B8B8B;
+                    line-height: 1.6;
+                }
+            </style>
+        </head>
+
+        <body>
+            <div class="box">
+                <h1>❌ Lien invalide</h1>
+                <p>
+                    Ce lien de confirmation est invalide ou a déjà été utilisé.
+                </p>
+            </div>
+        </body>
+        </html>
+        """, 404
+
+    # Le compte est déjà confirmé
     if artisan.confirmed:
-        return jsonify({"message": "Votre compte est déjà confirmé."}), 200
+        return f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <meta http-equiv="refresh" content="3;url={FRONTEND_URL}/connexion.html">
+            <title>Compte déjà confirmé</title>
+        </head>
 
+        <body style="
+            font-family:Arial,sans-serif;
+            background:#F5F0EB;
+            display:flex;
+            align-items:center;
+            justify-content:center;
+            min-height:100vh;
+            margin:0;
+            padding:20px;
+        ">
+            <div style="
+                max-width:480px;
+                background:#fff;
+                border-radius:22px;
+                padding:48px 36px;
+                text-align:center;
+                box-shadow:0 8px 32px rgba(43,43,43,.1);
+            ">
+                <h1 style="color:#2B2B2B;">✅ Compte déjà confirmé</h1>
+
+                <p style="color:#8B8B8B;line-height:1.6;">
+                    Votre adresse email est déjà vérifiée.
+                    <br>
+                    Redirection vers la connexion…
+                </p>
+            </div>
+        </body>
+        </html>
+        """
+
+    # Confirmation du compte
     artisan.confirmed = True
     artisan.confirmation_token = None
-    db.session.commit()
 
-    send_welcome_email(artisan)
+    try:
+        db.session.commit()
+
+    except Exception as exc:
+        db.session.rollback()
+
+        logger.exception(
+            "Erreur confirmation compte artisan %s: %s",
+            artisan.id,
+            exc,
+        )
+
+        return jsonify({
+            "error": "Impossible de confirmer le compte."
+        }), 500
+
+    # Le compte est maintenant confirmé.
+    # Les notifications sont secondaires : une erreur de mail/SMS
+    # ne doit pas annuler la confirmation du compte.
+
+    try:
+        send_welcome_email(artisan)
+    except Exception as exc:
+        logger.exception(
+            "Erreur email de bienvenue artisan %s: %s",
+            artisan.id,
+            exc,
+        )
+
     if getattr(artisan, "notif_sms", True):
-        send_sms(artisan.telephone, f"🎉 Bienvenue {artisan.nom} sur BâtiSwift ! Votre compte est activé. {FRONTEND_URL}/dashboard.html")
+        try:
+            send_sms(
+                artisan.telephone,
+                f"🎉 Bienvenue {artisan.nom} sur BâtiSwift ! "
+                f"Votre compte est activé. "
+                f"{FRONTEND_URL}/dashboard.html"
+            )
+        except Exception as exc:
+            logger.exception(
+                "Erreur SMS de bienvenue artisan %s: %s",
+                artisan.id,
+                exc,
+            )
 
-    return f"""<!DOCTYPE html>
-<html><head><meta charset="UTF-8"><meta http-equiv="refresh" content="3;url={FRONTEND_URL}/dashboard.html"><title>Confirmation réussie</title>
-<style>body{{font-family:Arial,sans-serif;background:#F5F0EB;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}}.box{{max-width:480px;background:#fff;border-radius:22px;padding:48px 36px;text-align:center;box-shadow:0 8px 32px rgba(43,43,43,.1)}}h1{{color:#2B2B2B}}p{{color:#8B8B8B}}</style></head>
-<body><div class="box"><h1>✅ Compte confirmé !</h1><p>Votre adresse email a bien été vérifiée.<br>Redirection vers votre tableau de bord…</p></div></body></html>"""
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="UTF-8">
+        <meta http-equiv="refresh" content="3;url={FRONTEND_URL}/dashboard.html">
+        <title>Confirmation réussie</title>
+
+        <style>
+            body {{
+                font-family: Arial, sans-serif;
+                background: #F5F0EB;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                min-height: 100vh;
+                margin: 0;
+                padding: 20px;
+            }}
+
+            .box {{
+                max-width: 480px;
+                background: #fff;
+                border-radius: 22px;
+                padding: 48px 36px;
+                text-align: center;
+                box-shadow: 0 8px 32px rgba(43,43,43,.1);
+            }}
+
+            h1 {{
+                color: #2B2B2B;
+            }}
+
+            p {{
+                color: #8B8B8B;
+                line-height: 1.6;
+            }}
+        </style>
+    </head>
+
+    <body>
+        <div class="box">
+            <h1>✅ Compte confirmé !</h1>
+
+            <p>
+                Votre adresse email a bien été vérifiée.
+                <br>
+                Redirection vers votre tableau de bord…
+            </p>
+        </div>
+    </body>
+    </html>
+    """
 
 
 @app.route("/api/resend-confirmation", methods=["POST"])
@@ -703,136 +878,54 @@ def get_me():
 @require_auth
 def update_profile():
     artisan = db.session.get(Artisan, request.artisan_id)
-
     if not artisan:
         return jsonify({"error": "Non authentifié."}), 401
 
     data = request.get_json(silent=True) or {}
 
-    # Informations du profil
-    for field in (
-        "nom",
-        "telephone",
-        "specialite",
-        "nom_entreprise",
-        "adresse",
-        "siret",
-        "tva_number",
-    ):
+    for field in ("nom", "telephone", "specialite", "nom_entreprise", "adresse", "siret", "tva_number"):
         if field in data and data[field] is not None:
             setattr(artisan, field, str(data[field]).strip())
 
-    # Ville + géolocalisation
     if "ville" in data and data["ville"] is not None:
-        ville = str(data["ville"]).strip()
+        artisan.ville = str(data["ville"]).strip()
+        artisan.latitude, artisan.longitude = geocode_ville(artisan.ville)
 
-        if ville:
-            artisan.ville = ville
-
-            try:
-                artisan.latitude, artisan.longitude = geocode_ville(ville)
-            except Exception as exc:
-                logger.warning(
-                    "Erreur géocodage de la ville '%s': %s",
-                    ville,
-                    exc,
-                )
-
-    # Rayon
     if "rayon" in data and data["rayon"] is not None:
         try:
             artisan.rayon = max(1, min(int(data["rayon"]), 500))
         except (TypeError, ValueError):
-            return jsonify({
-                "error": "Le rayon doit être un nombre entier."
-            }), 400
+            return jsonify({"error": "Le rayon doit être un nombre entier."}), 400
 
-    # Budget minimum
     if "budget_minimum" in data and data["budget_minimum"] is not None:
         try:
-            artisan.budget_minimum = max(0, int(data["budget_minimum"]))
+            artisan.budget_minimum = int(data["budget_minimum"])
         except (TypeError, ValueError):
-            return jsonify({
-                "error": "budget_minimum doit être un entier."
-            }), 400
+            return jsonify({"error": "budget_minimum doit être un entier."}), 400
 
-    # Zones / départements
     if "departements" in data:
-        if not isinstance(data["departements"], list):
-            return jsonify({
-                "error": "departements doit être une liste."
-            }), 400
-
-        artisan.departements = json.dumps(
-            data["departements"],
-            ensure_ascii=False
-        )
-
-    # Langues
+        artisan.departements = json.dumps(data["departements"] or [], ensure_ascii=False)
     if "langues" in data:
-        if not isinstance(data["langues"], list):
-            return jsonify({
-                "error": "langues doit être une liste."
-            }), 400
-
-        artisan.langues = json.dumps(
-            data["langues"],
-            ensure_ascii=False
-        )
-
-    # Agent IA
+        artisan.langues = json.dumps(data["langues"] or [], ensure_ascii=False)
     if "agent_tone" in data and data["agent_tone"] is not None:
         artisan.agent_tone = str(data["agent_tone"]).strip()
-
     if "deepl_enabled" in data:
         artisan.deepl_enabled = bool(data["deepl_enabled"])
 
-    # Mot de passe
     if data.get("password"):
         password = str(data["password"])
-
         if len(password) < 6:
-            return jsonify({
-                "error": "Le mot de passe doit contenir au moins 6 caractères."
-            }), 400
-
+            return jsonify({"error": "Le mot de passe doit contenir au moins 6 caractères."}), 400
         artisan.set_password(password)
 
-    # Informations d'immatriculation
-    for field in (
-        "country",
-        "registration_type",
-        "registration_number",
-    ):
+    # Le rôle ne doit pas pouvoir être changé arbitrairement depuis le profil.
+    # Les champs d'immatriculation peuvent être mis à jour par le propriétaire.
+    for field in ("country", "registration_type", "registration_number"):
         if field in data and data[field] is not None:
-            setattr(
-                artisan,
-                field,
-                str(data[field]).strip()
-            )
+            setattr(artisan, field, str(data[field]).strip())
 
-    # Sauvegarde
-    try:
-        db.session.commit()
-
-    except Exception as exc:
-        db.session.rollback()
-
-        logger.exception(
-            "Erreur sauvegarde profil artisan %s: %s",
-            request.artisan_id,
-            exc,
-        )
-
-        return jsonify({
-            "error": "Impossible d'enregistrer les paramètres."
-        }), 500
-
-    return jsonify({
-        "success": True,
-        "message": "Paramètres enregistrés.",
-        "artisan": artisan.to_dict(private=True),
-    })
+    db.session.commit()
+    return jsonify({"success": True, "artisan": artisan.to_dict(private=True)})
 
 
 @app.route("/api/artisan/notifications", methods=["PUT"])
@@ -1750,4 +1843,3 @@ if __name__ == "__main__":
         app.run(host="0.0.0.0", port=port, debug=debug, use_reloader=use_reloader)
     finally:
         stop_scheduler()
-
