@@ -1674,9 +1674,15 @@ def admin_stats():
 # ============================================================
 @app.route("/api/forgot-password", methods=["POST"])
 def forgot_password():
+    print("========== RESET PASSWORD DEBUG ==========")
+
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
+
+    print(f"[RESET PASSWORD] Email reçu : {email}")
+
     if not email:
+        print("[RESET PASSWORD] ERREUR : email vide")
         return jsonify({"error": "Email requis."}), 400
 
     generic_response = {
@@ -1684,24 +1690,86 @@ def forgot_password():
         "message": "Si cet email existe, un lien de réinitialisation a été envoyé.",
     }
 
-    artisan = Artisan.query.filter_by(email=email).first()
-    if not artisan:
+    # Recherche du compte dans PostgreSQL
+    try:
+        artisan = Artisan.query.filter_by(email=email).first()
+        print(f"[RESET PASSWORD] Artisan trouvé : {artisan is not None}")
+
+        if artisan:
+            print(f"[RESET PASSWORD] ID artisan : {artisan.id}")
+            print(f"[RESET PASSWORD] Email en base : {artisan.email}")
+        else:
+            print("[RESET PASSWORD] AUCUN ARTISAN TROUVÉ AVEC CET EMAIL")
+
+    except Exception as exc:
+        print(f"[RESET PASSWORD] ERREUR RECHERCHE BDD : {exc}")
+        logger.exception("RESET PASSWORD — erreur recherche artisan")
         return jsonify(generic_response)
 
-    artisan.reset_token = generate_reset_token()
-    # UTC cohérent avec les comparaisons ci-dessous.
-    artisan.reset_token_expiry = datetime.now(timezone.utc) + timedelta(minutes=15)
-    db.session.commit()
+    # Si aucun compte ne correspond, on garde la réponse générique
+    if not artisan:
+        print("[RESET PASSWORD] FIN : aucun compte correspondant")
+        return jsonify(generic_response)
 
+    # Génération du token
+    try:
+        artisan.reset_token = generate_reset_token()
+        artisan.reset_token_expiry = datetime.now(timezone.utc) + timedelta(minutes=15)
+
+        db.session.commit()
+
+        print("[RESET PASSWORD] Token généré et enregistré en BDD")
+        print(f"[RESET PASSWORD] Expiration : {artisan.reset_token_expiry}")
+
+    except Exception as exc:
+        db.session.rollback()
+        print(f"[RESET PASSWORD] ERREUR ENREGISTREMENT TOKEN : {exc}")
+        logger.exception("RESET PASSWORD — erreur token/BDD")
+        return jsonify(generic_response)
+
+    # Création du lien
     reset_link = f"{FRONTEND_URL}/reset-password.html?token={artisan.reset_token}"
+
+    print(f"[RESET PASSWORD] FRONTEND_URL : {FRONTEND_URL}")
+    print("[RESET PASSWORD] Lien de réinitialisation généré")
+
     html_content = f"""
     <p>Vous avez demandé à réinitialiser votre mot de passe BâtiSwift.</p>
     <p>Ce lien expire dans 15 minutes :</p>
-    <p><a href="{reset_link}" style="background:#2B2B2B;color:#fff;padding:12px 28px;border-radius:50px;text-decoration:none;">Réinitialiser mon mot de passe</a></p>
-    <p style="font-size:13px;color:#8B8B8B;">Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>
+    <p>
+        <a href="{reset_link}"
+           style="background:#2B2B2B;color:#fff;padding:12px 28px;border-radius:50px;text-decoration:none;">
+            Réinitialiser mon mot de passe
+        </a>
+    </p>
+    <p style="font-size:13px;color:#8B8B8B;">
+        Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.
+    </p>
     """
-    email_sent = send_brevo_email(artisan.email, "🔐 Réinitialisation de votre mot de passe – BâtiSwift", html_content)
-    logger.info("RESET PASSWORD — email_sent=%s, destinataire=%s", email_sent, artisan.email)
+
+    # Envoi Brevo
+    print("[RESET PASSWORD] Appel de send_brevo_email()...")
+
+    try:
+        email_sent = send_brevo_email(
+            artisan.email,
+            "🔐 Réinitialisation de votre mot de passe – BâtiSwift",
+            html_content,
+        )
+
+        print(f"[RESET PASSWORD] Résultat Brevo : {email_sent}")
+        logger.info(
+            "RESET PASSWORD — email_sent=%s, destinataire=%s",
+            email_sent,
+            artisan.email,
+        )
+
+    except Exception as exc:
+        print(f"[RESET PASSWORD] EXCEPTION ENVOI BREVO : {exc}")
+        logger.exception("RESET PASSWORD — exception Brevo")
+        email_sent = False
+
+    print("========== FIN RESET PASSWORD DEBUG ==========")
 
     return jsonify(generic_response)
 
