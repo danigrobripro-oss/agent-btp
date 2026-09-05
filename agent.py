@@ -1672,108 +1672,159 @@ def admin_stats():
 # ============================================================
 # MOT DE PASSE
 # ============================================================
+
 @app.route("/api/forgot-password", methods=["POST"])
 def forgot_password():
+    """
+    Demande de réinitialisation du mot de passe.
+
+    Sécurité :
+    - Toujours retourner une réponse générique pour éviter
+      de révéler si un email existe dans la base.
+    - Le token est valable 15 minutes.
+    - Le lien envoyé pointe vers le FRONTEND, pas vers le backend.
+    """
+
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
 
     if not email:
-        return jsonify({
-            "success": False,
-            "error": "Email requis."
-        }), 400
+        return jsonify({"error": "Email requis."}), 400
 
     generic_response = {
         "success": True,
         "message": "Si cet email existe, un lien de réinitialisation a été envoyé.",
     }
 
-    # ========================================================
-    # 1. RECHERCHE DU COMPTE
-    # ========================================================
+    # --------------------------------------------------------
+    # 1. Recherche du compte
+    # --------------------------------------------------------
     try:
         artisan = Artisan.query.filter_by(email=email).first()
-    except Exception as exc:
-        return jsonify({
-            "success": True,
-            "debug": {
-                "route": "OK",
-                "artisan_found": False,
-                "database_error": str(exc),
-            }
-        })
+    except Exception:
+        logger.exception("RESET PASSWORD — erreur recherche BDD")
+        return jsonify(generic_response)
 
+    # Aucun compte : réponse volontairement générique
     if not artisan:
-        return jsonify({
-            "success": True,
-            "debug": {
-                "route": "OK",
-                "artisan_found": False,
-                "token_saved": False,
-                "brevo_called": False,
-            }
-        })
+        logger.info(
+            "RESET PASSWORD — aucun compte trouvé pour %s",
+            email
+        )
+        return jsonify(generic_response)
 
-    # ========================================================
-    # 2. GÉNÉRATION ET SAUVEGARDE DU TOKEN
-    # ========================================================
+    # --------------------------------------------------------
+    # 2. Génération + sauvegarde du token
+    # --------------------------------------------------------
     try:
         artisan.reset_token = generate_reset_token()
+
+        # On stocke une date UTC naïve car la colonne SQLAlchemy
+        # est un DateTime sans timezone.
         artisan.reset_token_expiry = (
-            datetime.now(timezone.utc) + timedelta(minutes=15)
+            datetime.utcnow() + timedelta(minutes=15)
         )
 
         db.session.commit()
 
-    except Exception as exc:
+        logger.info(
+            "RESET PASSWORD — token enregistré pour %s",
+            artisan.email
+        )
+
+    except Exception:
         db.session.rollback()
+        logger.exception(
+            "RESET PASSWORD — erreur sauvegarde token"
+        )
+        return jsonify(generic_response)
 
-        return jsonify({
-            "success": True,
-            "debug": {
-                "route": "OK",
-                "artisan_found": True,
-                "token_saved": False,
-                "brevo_called": False,
-                "database_error": str(exc),
-            }
-        })
-
-    # ========================================================
-    # 3. CRÉATION DU LIEN
-    # ========================================================
+    # --------------------------------------------------------
+    # 3. Création du lien FRONTEND
+    # --------------------------------------------------------
     reset_link = (
         f"{FRONTEND_URL}/reset-password.html"
         f"?token={artisan.reset_token}"
     )
 
+    # --------------------------------------------------------
+    # 4. Email HTML
+    # --------------------------------------------------------
     html_content = f"""
-    <p>Vous avez demandé à réinitialiser votre mot de passe BâtiSwift.</p>
+    <!DOCTYPE html>
+    <html lang="fr">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport"
+              content="width=device-width, initial-scale=1.0">
+    </head>
 
-    <p>Ce lien expire dans 15 minutes :</p>
+    <body style="
+        margin:0;
+        padding:40px 20px;
+        background:#F5F0EB;
+        font-family:Arial,sans-serif;
+        color:#2B2B2B;
+    ">
 
-    <p>
-        <a href="{reset_link}"
-           style="
-               background:#2B2B2B;
-               color:#fff;
-               padding:12px 28px;
-               border-radius:50px;
-               text-decoration:none;
-           ">
-            Réinitialiser mon mot de passe
-        </a>
-    </p>
+        <div style="
+            max-width:520px;
+            margin:0 auto;
+            background:#ffffff;
+            border-radius:22px;
+            padding:40px 30px;
+        ">
 
-    <p style="font-size:13px;color:#8B8B8B;">
-        Si vous n'êtes pas à l'origine de cette demande,
-        ignorez cet email.
-    </p>
+            <h1 style="margin-top:0;">
+                🔐 Réinitialisation de votre mot de passe
+            </h1>
+
+            <p>
+                Vous avez demandé à réinitialiser votre mot de passe
+                BâtiSwift.
+            </p>
+
+            <p>
+                Cliquez sur le bouton ci-dessous pour choisir
+                un nouveau mot de passe.
+            </p>
+
+            <p style="text-align:center;margin:32px 0;">
+                <a href="{reset_link}"
+                   style="
+                       display:inline-block;
+                       background:#2B2B2B;
+                       color:#ffffff;
+                       padding:14px 28px;
+                       border-radius:50px;
+                       text-decoration:none;
+                       font-weight:bold;
+                   ">
+                    Réinitialiser mon mot de passe
+                </a>
+            </p>
+
+            <p>
+                ⏱️ Ce lien est valable pendant <strong>15 minutes</strong>.
+            </p>
+
+            <p style="
+                font-size:13px;
+                color:#8B8B8B;
+            ">
+                Si vous n'êtes pas à l'origine de cette demande,
+                ignorez simplement cet email.
+            </p>
+
+        </div>
+
+    </body>
+    </html>
     """
 
-    # ========================================================
-    # 4. ENVOI BREVO
-    # ========================================================
+    # --------------------------------------------------------
+    # 5. Envoi Brevo
+    # --------------------------------------------------------
     try:
         email_sent = send_brevo_email(
             artisan.email,
@@ -1781,67 +1832,120 @@ def forgot_password():
             html_content,
         )
 
-        return jsonify({
-            "success": True,
-            "debug": {
-                "route": "OK",
-                "artisan_found": True,
-                "token_saved": True,
-                "brevo_called": True,
-                "brevo_result": email_sent,
-            }
-        })
+        logger.info(
+            "RESET PASSWORD — Brevo email_sent=%s destinataire=%s",
+            email_sent,
+            artisan.email
+        )
 
-    except Exception as exc:
-        return jsonify({
-            "success": True,
-            "debug": {
-                "route": "OK",
-                "artisan_found": True,
-                "token_saved": True,
-                "brevo_called": True,
-                "brevo_result": False,
-                "brevo_exception": str(exc),
-            }
-        })
+    except Exception:
+        logger.exception(
+            "RESET PASSWORD — exception pendant l'envoi Brevo"
+        )
+        email_sent = False
+
+    # On conserve volontairement la réponse générique.
+    return jsonify(generic_response)
 
 
 @app.route("/api/reset-password", methods=["POST"])
 def reset_password():
+    """
+    Réinitialise réellement le mot de passe à partir du token.
+    """
+
     data = request.get_json(silent=True) or {}
+
     token = str(data.get("token", "")).strip()
     new_password = str(data.get("password", ""))
 
+    # --------------------------------------------------------
+    # 1. Validation
+    # --------------------------------------------------------
     if not token or not new_password:
-        return jsonify({"error": "Token et mot de passe requis."}), 400
+        return jsonify({
+            "error": "Token et mot de passe requis."
+        }), 400
+
     if len(new_password) < 6:
-        return jsonify({"error": "Le mot de passe doit contenir au moins 6 caractères."}), 400
+        return jsonify({
+            "error": "Le mot de passe doit contenir au moins 6 caractères."
+        }), 400
 
-    artisan = Artisan.query.filter_by(reset_token=token).first()
+    # --------------------------------------------------------
+    # 2. Recherche du token
+    # --------------------------------------------------------
+    artisan = Artisan.query.filter_by(
+        reset_token=token
+    ).first()
+
     if not artisan:
-        return jsonify({"error": "Token invalide ou expiré."}), 400
+        return jsonify({
+            "error": "Token invalide ou expiré."
+        }), 400
 
+    # --------------------------------------------------------
+    # 3. Vérification expiration
+    # --------------------------------------------------------
     expiry = artisan.reset_token_expiry
+
     if not expiry:
-        return jsonify({"error": "Token invalide ou expiré."}), 400
+        return jsonify({
+            "error": "Token invalide ou expiré."
+        }), 400
 
-    # Compatibilité avec une DB stockant encore des datetimes naïfs.
-    if expiry.tzinfo is None:
-        expiry = expiry.replace(tzinfo=timezone.utc)
-    if expiry < datetime.now(timezone.utc):
-        return jsonify({"error": "Le lien de réinitialisation a expiré (15 minutes)."}), 400
+    # La BDD stocke une date UTC sans timezone.
+    # On compare donc avec datetime.utcnow().
+    if expiry < datetime.utcnow():
+        return jsonify({
+            "error": "Le lien de réinitialisation a expiré (15 minutes)."
+        }), 400
 
-    artisan.set_password(new_password)
-    artisan.reset_token = None
-    artisan.reset_token_expiry = None
-    db.session.commit()
+    # --------------------------------------------------------
+    # 4. Nouveau mot de passe
+    # --------------------------------------------------------
+    try:
+        artisan.set_password(new_password)
 
-    send_brevo_email(
-        artisan.email,
-        "✅ Mot de passe modifié – BâtiSwift",
-        "<p>Votre mot de passe BâtiSwift a été modifié avec succès.</p><p>Si vous n'êtes pas à l'origine de cette modification, contactez-nous immédiatement.</p>",
-    )
-    return jsonify({"success": True, "message": "Votre mot de passe a été réinitialisé."})
+        # Le token ne doit être utilisable qu'une seule fois.
+        artisan.reset_token = None
+        artisan.reset_token_expiry = None
+
+        db.session.commit()
+
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "RESET PASSWORD — erreur modification mot de passe"
+        )
+        return jsonify({
+            "error": "Impossible de réinitialiser le mot de passe."
+        }), 500
+
+    # --------------------------------------------------------
+    # 5. Email de confirmation
+    # --------------------------------------------------------
+    try:
+        send_brevo_email(
+            artisan.email,
+            "✅ Mot de passe modifié – BâtiSwift",
+            """
+            <p>Votre mot de passe BâtiSwift a été modifié avec succès.</p>
+            <p>
+                Si vous n'êtes pas à l'origine de cette modification,
+                contactez-nous immédiatement.
+            </p>
+            """,
+        )
+    except Exception:
+        logger.exception(
+            "RESET PASSWORD — erreur email confirmation"
+        )
+
+    return jsonify({
+        "success": True,
+        "message": "Votre mot de passe a été réinitialisé."
+    })
 
 # ============================================================
 # RELANCES
