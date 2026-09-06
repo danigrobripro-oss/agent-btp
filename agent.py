@@ -874,79 +874,362 @@ def get_me():
 # ============================================================
 # PROFIL & NOTIFICATIONS
 # ============================================================
+
+@app.route("/api/artisan/settings", methods=["PUT"])
+@require_artisan
+def update_settings():
+    """
+    Enregistre TOUS les paramètres de l'artisan en une seule opération.
+
+    Important :
+    - une seule requête frontend
+    - une seule transaction BDD
+    - un seul commit
+    - retourne immédiatement les données réellement enregistrées
+    """
+
+    artisan = db.session.get(Artisan, request.artisan_id)
+
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    data = request.get_json(silent=True) or {}
+
+    try:
+        # =====================================================
+        # INFORMATIONS ENTREPRISE
+        # =====================================================
+
+        for field in (
+            "nom",
+            "telephone",
+            "specialite",
+            "nom_entreprise",
+            "adresse",
+            "siret",
+            "tva_number",
+        ):
+            if field in data and data[field] is not None:
+                setattr(artisan, field, str(data[field]).strip())
+
+        # =====================================================
+        # ZONE & LEADS
+        # =====================================================
+
+        if "ville" in data and data["ville"] is not None:
+            artisan.ville = str(data["ville"]).strip()
+
+            # Recalcul des coordonnées uniquement si la ville change.
+            artisan.latitude, artisan.longitude = geocode_ville(artisan.ville)
+
+        if "rayon" in data and data["rayon"] is not None:
+            try:
+                artisan.rayon = max(1, min(int(data["rayon"]), 500))
+            except (TypeError, ValueError):
+                return jsonify({
+                    "error": "Le rayon doit être un nombre entier."
+                }), 400
+
+        if "budget_minimum" in data and data["budget_minimum"] is not None:
+            try:
+                artisan.budget_minimum = int(data["budget_minimum"])
+            except (TypeError, ValueError):
+                return jsonify({
+                    "error": "Le budget minimum doit être un nombre entier."
+                }), 400
+
+        if "departements" in data:
+            artisan.departements = json.dumps(
+                data["departements"] or [],
+                ensure_ascii=False
+            )
+
+        # =====================================================
+        # AGENT IA
+        # =====================================================
+
+        if "agent_tone" in data and data["agent_tone"] is not None:
+            artisan.agent_tone = str(data["agent_tone"]).strip()
+
+        if "deepl_enabled" in data:
+            artisan.deepl_enabled = bool(data["deepl_enabled"])
+
+        if "langues" in data:
+            artisan.langues = json.dumps(
+                data["langues"] or [],
+                ensure_ascii=False
+            )
+
+        # =====================================================
+        # NOTIFICATIONS
+        # =====================================================
+
+        for field in (
+            "notif_sms",
+            "notif_whatsapp",
+            "notif_email",
+        ):
+            if field in data:
+                setattr(artisan, field, bool(data[field]))
+
+        # =====================================================
+        # HORAIRES
+        # =====================================================
+
+        for field in (
+            "horaires_debut",
+            "horaires_fin",
+        ):
+            if field in data and data[field] is not None:
+                setattr(artisan, field, str(data[field]).strip())
+
+        # =====================================================
+        # MOT DE PASSE
+        # =====================================================
+
+        if data.get("password"):
+            password = str(data["password"])
+
+            if len(password) < 6:
+                return jsonify({
+                    "error": "Le mot de passe doit contenir au moins 6 caractères."
+                }), 400
+
+            artisan.set_password(password)
+
+        # =====================================================
+        # IMMATRICULATION
+        # =====================================================
+
+        for field in (
+            "country",
+            "registration_type",
+            "registration_number",
+        ):
+            if field in data and data[field] is not None:
+                setattr(
+                    artisan,
+                    field,
+                    str(data[field]).strip()
+                )
+
+        # =====================================================
+        # UN SEUL COMMIT
+        # =====================================================
+
+        db.session.commit()
+
+        # =====================================================
+        # RETOUR DES DONNÉES RÉELLEMENT ENREGISTRÉES
+        # =====================================================
+
+        return jsonify({
+            "success": True,
+            "message": "Tous les paramètres ont été enregistrés.",
+            "artisan": artisan.to_dict(private=True),
+        })
+
+    except Exception as exc:
+        db.session.rollback()
+
+        logger.exception(
+            "Erreur sauvegarde paramètres artisan %s: %s",
+            request.artisan_id,
+            exc
+        )
+
+        return jsonify({
+            "error": "Impossible d'enregistrer les paramètres."
+        }), 500
+
+
+# ============================================================
+# ANCIENNE ROUTE PROFIL — CONSERVÉE POUR COMPATIBILITÉ
+# ============================================================
+
 @app.route("/api/artisan/profile", methods=["PUT"])
 @require_auth
 def update_profile():
     artisan = db.session.get(Artisan, request.artisan_id)
+
     if not artisan:
         return jsonify({"error": "Non authentifié."}), 401
 
     data = request.get_json(silent=True) or {}
 
-    for field in ("nom", "telephone", "specialite", "nom_entreprise", "adresse", "siret", "tva_number"):
-        if field in data and data[field] is not None:
-            setattr(artisan, field, str(data[field]).strip())
+    try:
+        for field in (
+            "nom",
+            "telephone",
+            "specialite",
+            "nom_entreprise",
+            "adresse",
+            "siret",
+            "tva_number",
+        ):
+            if field in data and data[field] is not None:
+                setattr(
+                    artisan,
+                    field,
+                    str(data[field]).strip()
+                )
 
-    if "ville" in data and data["ville"] is not None:
-        artisan.ville = str(data["ville"]).strip()
-        artisan.latitude, artisan.longitude = geocode_ville(artisan.ville)
+        if "ville" in data and data["ville"] is not None:
+            artisan.ville = str(data["ville"]).strip()
+            artisan.latitude, artisan.longitude = geocode_ville(
+                artisan.ville
+            )
 
-    if "rayon" in data and data["rayon"] is not None:
-        try:
-            artisan.rayon = max(1, min(int(data["rayon"]), 500))
-        except (TypeError, ValueError):
-            return jsonify({"error": "Le rayon doit être un nombre entier."}), 400
+        if "rayon" in data and data["rayon"] is not None:
+            try:
+                artisan.rayon = max(
+                    1,
+                    min(int(data["rayon"]), 500)
+                )
+            except (TypeError, ValueError):
+                return jsonify({
+                    "error": "Le rayon doit être un nombre entier."
+                }), 400
 
-    if "budget_minimum" in data and data["budget_minimum"] is not None:
-        try:
-            artisan.budget_minimum = int(data["budget_minimum"])
-        except (TypeError, ValueError):
-            return jsonify({"error": "budget_minimum doit être un entier."}), 400
+        if "budget_minimum" in data and data["budget_minimum"] is not None:
+            try:
+                artisan.budget_minimum = int(
+                    data["budget_minimum"]
+                )
+            except (TypeError, ValueError):
+                return jsonify({
+                    "error": "budget_minimum doit être un entier."
+                }), 400
 
-    if "departements" in data:
-        artisan.departements = json.dumps(data["departements"] or [], ensure_ascii=False)
-    if "langues" in data:
-        artisan.langues = json.dumps(data["langues"] or [], ensure_ascii=False)
-    if "agent_tone" in data and data["agent_tone"] is not None:
-        artisan.agent_tone = str(data["agent_tone"]).strip()
-    if "deepl_enabled" in data:
-        artisan.deepl_enabled = bool(data["deepl_enabled"])
+        if "departements" in data:
+            artisan.departements = json.dumps(
+                data["departements"] or [],
+                ensure_ascii=False
+            )
 
-    if data.get("password"):
-        password = str(data["password"])
-        if len(password) < 6:
-            return jsonify({"error": "Le mot de passe doit contenir au moins 6 caractères."}), 400
-        artisan.set_password(password)
+        if "langues" in data:
+            artisan.langues = json.dumps(
+                data["langues"] or [],
+                ensure_ascii=False
+            )
 
-    # Le rôle ne doit pas pouvoir être changé arbitrairement depuis le profil.
-    # Les champs d'immatriculation peuvent être mis à jour par le propriétaire.
-    for field in ("country", "registration_type", "registration_number"):
-        if field in data and data[field] is not None:
-            setattr(artisan, field, str(data[field]).strip())
+        if "agent_tone" in data and data["agent_tone"] is not None:
+            artisan.agent_tone = str(
+                data["agent_tone"]
+            ).strip()
 
-    db.session.commit()
-    return jsonify({"success": True, "artisan": artisan.to_dict(private=True)})
+        if "deepl_enabled" in data:
+            artisan.deepl_enabled = bool(
+                data["deepl_enabled"]
+            )
 
+        if data.get("password"):
+            password = str(data["password"])
+
+            if len(password) < 6:
+                return jsonify({
+                    "error": "Le mot de passe doit contenir au moins 6 caractères."
+                }), 400
+
+            artisan.set_password(password)
+
+        for field in (
+            "country",
+            "registration_type",
+            "registration_number",
+        ):
+            if field in data and data[field] is not None:
+                setattr(
+                    artisan,
+                    field,
+                    str(data[field]).strip()
+                )
+
+        db.session.commit()
+
+        return jsonify({
+            "success": True,
+            "artisan": artisan.to_dict(private=True)
+        })
+
+    except Exception as exc:
+        db.session.rollback()
+
+        logger.exception(
+            "Erreur mise à jour profil artisan %s: %s",
+            request.artisan_id,
+            exc
+        )
+
+        return jsonify({
+            "error": "Impossible de mettre à jour le profil."
+        }), 500
+
+
+# ============================================================
+# ANCIENNE ROUTE NOTIFICATIONS — CONSERVÉE POUR COMPATIBILITÉ
+# ============================================================
 
 @app.route("/api/artisan/notifications", methods=["PUT"])
 @require_artisan
 def update_notifications():
     artisan = db.session.get(Artisan, request.artisan_id)
+
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
     data = request.get_json(silent=True) or {}
 
-    for field in ("notif_sms", "notif_whatsapp", "notif_email", "deepl_enabled"):
-        if field in data:
-            setattr(artisan, field, bool(data[field]))
+    try:
+        for field in (
+            "notif_sms",
+            "notif_whatsapp",
+            "notif_email",
+            "deepl_enabled",
+        ):
+            if field in data:
+                setattr(
+                    artisan,
+                    field,
+                    bool(data[field])
+                )
 
-    for field in ("horaires_debut", "horaires_fin"):
-        if field in data and data[field] is not None:
-            setattr(artisan, field, str(data[field]))
+        for field in (
+            "horaires_debut",
+            "horaires_fin",
+        ):
+            if field in data and data[field] is not None:
+                setattr(
+                    artisan,
+                    field,
+                    str(data[field]).strip()
+                )
 
-    if "langues" in data:
-        artisan.langues = json.dumps(data["langues"] or [], ensure_ascii=False)
+        if "langues" in data:
+            artisan.langues = json.dumps(
+                data["langues"] or [],
+                ensure_ascii=False
+            )
 
-    db.session.commit()
-    return jsonify({"success": True, "artisan": artisan.to_dict(private=True)})
+        db.session.commit()
+
+        return jsonify({
+            "success": True,
+            "artisan": artisan.to_dict(private=True)
+        })
+
+    except Exception as exc:
+        db.session.rollback()
+
+        logger.exception(
+            "Erreur mise à jour notifications artisan %s: %s",
+            request.artisan_id,
+            exc
+        )
+
+        return jsonify({
+            "error": "Impossible de mettre à jour les notifications."
+        }), 500
 
 # ============================================================
 # CLIENT — QUALIFICATION IA
