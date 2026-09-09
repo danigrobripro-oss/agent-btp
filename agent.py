@@ -1353,8 +1353,13 @@ def artisan_leads():
 
     purchased = Lead.query.filter_by(artisan_id=artisan.id).order_by(Lead.date_creation.desc()).all()
     return jsonify({
+        "success": True,
         "available": available,
         "purchased": [lead.to_dict(include_contact=True) for lead in purchased],
+        "total_available": len(available),
+        "total_purchased": len(purchased),
+        "radius_km": artisan.rayon or 30,
+        "price_eur": 10,
     })
 
 # ============================================================
@@ -1649,6 +1654,18 @@ def create_payment_intent():
         return jsonify({"error": "Lead introuvable."}), 404
     if lead.statut != "disponible":
         return jsonify({"error": "Ce lead n'est plus disponible."}), 409
+
+    # Le Marketplace ne doit permettre l'achat que d'un lead situé
+    # dans le rayon configuré par l'artisan.
+    if (
+        artisan.latitude is not None
+        and artisan.longitude is not None
+        and lead.latitude is not None
+        and lead.longitude is not None
+    ):
+        distance = haversine(artisan.latitude, artisan.longitude, lead.latitude, lead.longitude)
+        if distance > (artisan.rayon or 30):
+            return jsonify({"error": "Ce lead est hors de votre rayon."}), 403
 
     try:
         intent = stripe.PaymentIntent.create(
