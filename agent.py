@@ -1365,6 +1365,58 @@ def artisan_leads():
 # ============================================================
 # CARTES
 # ============================================================
+
+@app.route("/api/artisan/purchases", methods=["GET"])
+@require_artisan
+def artisan_purchases():
+    """Retourne l'historique d'achats de l'artisan : leads + abonnement Pro."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    purchased = (
+        Lead.query
+        .filter_by(artisan_id=artisan.id, statut="acheté")
+        .order_by(Lead.date_creation.desc())
+        .all()
+    )
+
+    subscription = {
+        "active": bool(getattr(artisan, "subscription_active", False)),
+        "plan": getattr(artisan, "plan", "standard"),
+        "subscription_id": getattr(artisan, "stripe_subscription_id", None),
+        "customer_id": getattr(artisan, "stripe_customer_id", None),
+        "price_eur": 19,
+        "interval": "month",
+        "current_period_end": None,
+        "cancel_at_period_end": False,
+        "status": "inactive",
+    }
+
+    subscription_id = getattr(artisan, "stripe_subscription_id", None)
+    if stripe.api_key and subscription_id:
+        try:
+            stripe_sub = stripe.Subscription.retrieve(subscription_id)
+            period_end = stripe_sub.get("current_period_end")
+            subscription.update({
+                "active": stripe_sub.get("status") in ("active", "trialing"),
+                "status": stripe_sub.get("status", "unknown"),
+                "current_period_end": (
+                    datetime.fromtimestamp(period_end, tz=timezone.utc).isoformat()
+                    if period_end else None
+                ),
+                "cancel_at_period_end": bool(stripe_sub.get("cancel_at_period_end", False)),
+            })
+        except Exception as exc:
+            logger.warning("Impossible de récupérer l'abonnement Stripe %s: %s", subscription_id, exc)
+
+    return jsonify({
+        "success": True,
+        "subscription": subscription,
+        "leads": [lead.to_dict(include_contact=True) for lead in purchased],
+        "total_leads": len(purchased),
+    })
+
 @app.route("/api/leads/map", methods=["GET"])
 def leads_map():
     rayon = request.args.get("rayon", type=int)
