@@ -58,6 +58,7 @@ CORS_ORIGINS = [
     "https://batiswift.com",
     "https://www.batiswift.com",
     "https://batiswift.onrender.com",
+    "https://batiswift-admin.onrender.com",
     "http://localhost:5500",
     "http://127.0.0.1:5500",
     "http://localhost:3000",
