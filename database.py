@@ -172,6 +172,10 @@ class Lead(db.Model):
     budget_estime     = db.Column(db.Integer, nullable=True)
     statut_lead       = db.Column(db.String(50), default='nouveau')
 
+    # ─── SUIVI DEVIS IA (module Pro) ──────────────────────────
+    devis_envoye_at         = db.Column(db.DateTime, nullable=True)
+    relance_client_envoyee  = db.Column(db.Boolean, default=False)
+
     # --- Helpers ---
     def get_photos(self)     -> list: return self._parse(self.photos)
     def get_tags(self)       -> list: return self._parse(self.tags)
