@@ -147,6 +147,24 @@ def require_artisan(f):
 
     return decorated
 
+
+def require_pro(f):
+    """Auth + rôle artisan + abonnement Pro actif (19€/mois).
+    À utiliser sur toute route réservée aux fonctionnalités Pro :
+    devis IA, agent d'appels manqués, relances auto, traduction DeepL, ROI."""
+    @wraps(f)
+    @require_artisan
+    def decorated(*args, **kwargs):
+        artisan = db.session.get(Artisan, request.artisan_id)
+        if not artisan:
+            return jsonify({"error": "Compte introuvable."}), 404
+        is_pro = getattr(artisan, "plan", "free") == "pro" and getattr(artisan, "subscription_active", False)
+        if not is_pro:
+            return jsonify({"error": "Cette fonctionnalité est réservée aux abonnés BâtiSwift Pro (19€/mois)."}), 403
+        return f(*args, **kwargs)
+
+    return decorated
+
 # ============================================================
 # SERVICES EXTERNES
 # ============================================================
@@ -1648,6 +1666,197 @@ def request_avis(lead_id):
     return jsonify({"success": True, "message": "Demande d'avis envoyée."})
 
 # ============================================================
+# DEVIS PAR IA (GEMINI) — RÉSERVÉ PRO
+# ============================================================
+QUOTE_PROMPT = """Tu es l'assistant de rédaction de devis de BâtiSwift, pour un artisan du BTP.
+À partir des informations qualifiées ci-dessous, rédige une ÉBAUCHE de devis clair et professionnel
+en français, à destination du client final. Ne facture jamais un montant précis si le budget n'est
+pas connu : indique alors une fourchette réaliste ou "à confirmer sur place".
+
+Structure attendue (texte brut, pas de markdown) :
+1. Objet des travaux
+2. Description succincte de l'intervention prévue
+3. Estimation de durée
+4. Estimation budgétaire (fourchette si besoin)
+5. Une phrase de politesse invitant le client à valider ou poser des questions
+
+Informations sur la demande :
+- Type de travaux : {type_travaux}
+- Ville : {ville}
+- Urgence : {urgence}
+- Description : {description}
+- Surface estimée : {surface}
+- Budget estimé indiqué par le client : {budget}
+- Durée estimée (minutes) : {duree}
+
+Rédige uniquement le texte du devis, sans préambule ni signature d'IA."""
+
+
+@app.route("/api/leads/<int:lead_id>/generate-quote", methods=["POST"])
+@require_pro
+def generate_quote(lead_id):
+    """Génère une ébauche de devis via Gemini pour un lead déjà acheté par l'artisan Pro connecté.
+    Ne modifie rien en base et n'envoie rien au client : c'est une étape de brouillon."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    lead = db.session.get(Lead, lead_id)
+
+    if not lead:
+        return jsonify({"error": "Lead introuvable."}), 404
+    if lead.artisan_id != artisan.id:
+        return jsonify({"error": "Ce lead ne vous appartient pas."}), 403
+    if not gemini_model:
+        return jsonify({"error": "Le générateur de devis IA n'est pas configuré (GEMINI_API_KEY manquante)."}), 503
+
+    prompt = QUOTE_PROMPT.format(
+        type_travaux=lead.type_travaux or "non précisé",
+        ville=lead.client_ville or "non précisée",
+        urgence=lead.urgence or "normale",
+        description=lead.description or "aucune description fournie",
+        surface=lead.surface_estimee or "non précisée",
+        budget=f"{lead.budget_estime} €" if lead.budget_estime else "non précisé",
+        duree=lead.temps_estime or "non précisée",
+    )
+
+    try:
+        response = gemini_model.generate_content(prompt)
+        quote_draft = response.text.strip()
+    except Exception as exc:
+        logger.exception("Erreur génération devis Gemini pour lead %s: %s", lead_id, exc)
+        return jsonify({"error": "Impossible de générer le devis pour le moment."}), 502
+
+    return jsonify({"success": True, "lead_id": lead.id, "quote_draft": quote_draft})
+
+
+@app.route("/api/leads/<int:lead_id>/send-quote", methods=["POST"])
+@require_pro
+def send_quote(lead_id):
+    """Envoie le texte du devis (validé/édité par l'artisan) au client par SMS/WhatsApp,
+    et démarre le suivi automatique de relance à 48h si le client ne répond pas."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    lead = db.session.get(Lead, lead_id)
+
+    if not lead:
+        return jsonify({"error": "Lead introuvable."}), 404
+    if lead.artisan_id != artisan.id:
+        return jsonify({"error": "Ce lead ne vous appartient pas."}), 403
+
+    data = request.get_json(silent=True) or {}
+    quote_text = str(data.get("quote_text", "")).strip()
+    if not quote_text:
+        return jsonify({"error": "Le texte du devis est requis."}), 400
+    if not lead.client_telephone:
+        return jsonify({"error": "Aucun numéro de téléphone client enregistré pour ce lead."}), 400
+
+    message = f"📄 Devis de {artisan.nom_entreprise or artisan.nom} — BâtiSwift\n\n{quote_text}"
+    sent = send_whatsapp(lead.client_telephone, message)
+    if not sent:
+        sent = send_sms(lead.client_telephone, message)
+
+    if not sent:
+        return jsonify({"error": "Envoi du devis impossible (SMS/WhatsApp indisponible)."}), 502
+
+    lead.devis_envoye_at = datetime.now(timezone.utc)
+    lead.relance_client_envoyee = False
+    historique = lead.get_historique()
+    historique.append({
+        "role": "system",
+        "content": "devis_envoye",
+        "date": lead.devis_envoye_at.isoformat(),
+    })
+    lead.set_historique(historique)
+
+    try:
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception("Erreur enregistrement envoi devis lead %s: %s", lead_id, exc)
+        return jsonify({"error": "Le devis a été envoyé mais n'a pas pu être enregistré."}), 500
+
+    return jsonify({"success": True, "message": "Devis envoyé au client.", "devis_envoye_at": lead.devis_envoye_at.isoformat()})
+
+# ============================================================
+# RAPPORT ROI MENSUEL — RÉSERVÉ PRO
+# ============================================================
+def build_roi_report(artisan, period_start, period_end):
+    """Calcule les indicateurs ROI d'un artisan Pro sur une période donnée.
+
+    Hypothèses de calcul (à ajuster si ta définition métier diffère) :
+    - « Appels récupérés » = leads créés via l'agent d'appels manqués pour cet artisan sur la période.
+      Comme ces leads sont directement rattachés à l'artisan, on les identifie par artisan_id
+      + date de création dans la période, sans passer par le marketplace.
+    - « Devis générés » = leads de l'artisan dont devis_envoye_at tombe dans la période.
+    - « CA estimé » = somme des budget_estime des leads dont le devis a été envoyé dans la période
+      (estimation déclarative, pas un chiffre d'affaires facturé réellement encaissé).
+    """
+    leads_periode = Lead.query.filter(
+        Lead.artisan_id == artisan.id,
+        Lead.date_creation >= period_start,
+        Lead.date_creation < period_end,
+    ).all()
+
+    devis_envoyes = [
+        lead for lead in leads_periode
+        if lead.devis_envoye_at and period_start <= lead.devis_envoye_at.replace(
+            tzinfo=lead.devis_envoye_at.tzinfo or timezone.utc
+        ) < period_end
+    ]
+
+    ca_estime = sum((lead.budget_estime or 0) for lead in devis_envoyes)
+
+    return {
+        "periode_debut": period_start.isoformat(),
+        "periode_fin": period_end.isoformat(),
+        "appels_recuperes": len(leads_periode),
+        "devis_generes": len(devis_envoyes),
+        "chiffre_affaires_estime": ca_estime,
+    }
+
+
+@app.route("/api/artisan/roi", methods=["GET"])
+@require_pro
+def artisan_roi():
+    """Rapport ROI à la demande pour le mois en cours (ou le mois précédent complet)."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    now = datetime.now(timezone.utc)
+    period_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    report = build_roi_report(artisan, period_start, now)
+    return jsonify({"success": True, "roi": report})
+
+
+def send_monthly_roi_reports():
+    """Envoie par email le rapport ROI du mois écoulé à chaque artisan Pro actif.
+    Prévu pour être déclenché le 1er de chaque mois par le planificateur."""
+    with app.app_context():
+        now = datetime.now(timezone.utc)
+        this_month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        last_month_end = this_month_start
+        last_month_start = (this_month_start - timedelta(days=1)).replace(day=1)
+
+        pro_artisans = Artisan.query.filter_by(plan="pro", subscription_active=True).all()
+        for artisan in pro_artisans:
+            try:
+                report = build_roi_report(artisan, last_month_start, last_month_end)
+                html_content = f"""
+                <h2>Votre rapport BâtiSwift — {last_month_start.strftime('%B %Y')}</h2>
+                <ul>
+                    <li>📞 Appels/leads récupérés : <strong>{report['appels_recuperes']}</strong></li>
+                    <li>📄 Devis générés : <strong>{report['devis_generes']}</strong></li>
+                    <li>💶 Chiffre d'affaires estimé : <strong>{report['chiffre_affaires_estime']} €</strong></li>
+                </ul>
+                <p><em>Chiffre d'affaires estimé à partir des budgets déclarés lors de la qualification, pas un montant facturé encaissé.</em></p>
+                """
+                send_brevo_email(artisan.email, "📊 Votre rapport ROI mensuel BâtiSwift", html_content)
+                logger.info("Rapport ROI mensuel envoyé à %s", artisan.email)
+            except Exception as exc:
+                logger.exception("Erreur envoi rapport ROI pour artisan %s: %s", artisan.id, exc)
+
+
+def check_monthly_roi_job():
+    """Job planifié : n'envoie réellement les rapports que le 1er jour du mois."""
+    if datetime.now(timezone.utc).day == 1:
+        send_monthly_roi_reports()
+
+# ============================================================
 # FAQ
 # ============================================================
 FAQ_KNOWLEDGE = """
@@ -1967,15 +2176,67 @@ def infobip_webhook():
     return jsonify({"status": "ok"})
 
 # ============================================================
+# APPELS MANQUÉS — AGENT DE RÉPONSE AUTOMATIQUE (RÉSERVÉ PRO)
+# ============================================================
+# IMPORTANT : le format exact du webhook dépend de la configuration Infobip
+# (produit Voice / Missed Call Alert) choisie dans ton compte Infobip.
+# Les clés lues ci-dessous ("from"/"to"/"state" et leurs variantes) couvrent
+# les formats les plus courants, mais vérifie dans Infobip > Webhooks le
+# payload réel envoyé et ajuste si besoin les noms de champs.
+MISSED_CALL_KEYWORDS = ("MISS", "NO_ANSWER", "NOANSWER", "UNANSWERED", "CANCEL")
+
+
+@app.route("/api/webhook/infobip/missed-call", methods=["POST"])
+def infobip_missed_call_webhook():
+    data = request.get_json(silent=True) or {}
+    events = data.get("results") or data.get("calls") or [data]
+
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+
+        caller = event.get("from") or event.get("callerNumber") or event.get("caller")
+        callee = event.get("to") or event.get("calledNumber") or event.get("callee")
+        status = str(
+            event.get("state") or event.get("status") or event.get("callStatus") or ""
+        ).upper()
+
+        if not caller or not callee:
+            continue
+        if status and not any(keyword in status for keyword in MISSED_CALL_KEYWORDS):
+            continue  # cet évènement n'est pas un appel manqué
+
+        callee_digits = "".join(ch for ch in str(callee) if ch.isdigit())
+        artisan = Artisan.query.filter_by(telephone=callee).first()
+        if not artisan and callee_digits:
+            artisan = Artisan.query.filter(Artisan.telephone.like(f"%{callee_digits[-9:]}")).first()
+
+        if not artisan:
+            logger.info("Appel manqué reçu pour un numéro non reconnu: %s", callee)
+            continue
+        if getattr(artisan, "plan", "free") != "pro" or not getattr(artisan, "subscription_active", False):
+            logger.info("Appel manqué pour %s ignoré (pas abonné Pro).", artisan.email)
+            continue
+
+        try:
+            message = (
+                f"Bonjour, vous avez essayé de joindre {artisan.nom_entreprise or artisan.nom} via BâtiSwift. "
+                "Pouvez-vous nous décrire vos travaux et votre ville ? Nous revenons vers vous immédiatement."
+            )
+            if not send_whatsapp(caller, message):
+                send_sms(caller, message)
+            logger.info("Agent appel manqué déclenché pour artisan %s, appelant %s", artisan.id, caller)
+        except Exception as exc:
+            logger.exception("Erreur agent appel manqué (artisan %s): %s", artisan.id, exc)
+
+    return jsonify({"status": "ok"})
+
+# ============================================================
 # DEEPL — PRO
 # ============================================================
 @app.route("/api/translate", methods=["POST"])
-@require_artisan
+@require_pro
 def translate():
-    artisan = db.session.get(Artisan, request.artisan_id)
-    if getattr(artisan, "plan", "free") != "pro":
-        return jsonify({"error": "Cette fonctionnalité est réservée aux abonnés Pro."}), 403
-
     data = request.get_json(silent=True) or {}
     text = str(data.get("text", "")).strip()
     target_lang = str(data.get("target_lang", "FR")).upper()
@@ -2026,6 +2287,74 @@ def admin_stats():
         "total_leads": Lead.query.count(),
         "leads_disponibles": Lead.query.filter_by(statut="disponible").count(),
         "leads_vendus": Lead.query.filter_by(statut="acheté").count(),
+    })
+
+
+# ─── CAPACITÉ D'HÉBERGEMENT (artisans, base de données, plan Render) ────────
+# Les limites sont des variables d'environnement pour que tu puisses les
+# augmenter toi-même le jour où tu passes sur un plan Render payant, sans
+# toucher au code.
+ARTISAN_LIMIT = int(os.environ.get("ARTISAN_LIMIT", "500"))
+DB_SIZE_LIMIT_MB = int(os.environ.get("DB_SIZE_LIMIT_MB", "1024"))  # 1 Go par défaut (plan gratuit)
+RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "")
+RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "")
+
+
+def get_database_size_mb():
+    """Taille réelle de la base PostgreSQL, indépendamment du plan Render.
+    Fonctionne uniquement sur PostgreSQL (pas sur SQLite en local)."""
+    try:
+        result = db.session.execute(db.text("SELECT pg_database_size(current_database())")).scalar()
+        return round(result / (1024 * 1024), 2) if result else None
+    except Exception as exc:
+        logger.info("Taille DB non disponible (probablement SQLite en local): %s", exc)
+        return None
+
+
+def get_render_service_info():
+    """Best-effort : l'API publique Render ne fournit pas d'heures de calcul
+    consommées de façon fiable pour tous les plans. On récupère au moins le
+    nom du plan et le statut du service si RENDER_API_KEY/RENDER_SERVICE_ID
+    sont configurés."""
+    if not RENDER_API_KEY or not RENDER_SERVICE_ID:
+        return {"configured": False}
+    try:
+        response = requests.get(
+            f"https://api.render.com/v1/services/{RENDER_SERVICE_ID}",
+            headers={"Authorization": f"Bearer {RENDER_API_KEY}", "Accept": "application/json"},
+            timeout=8,
+        )
+        response.raise_for_status()
+        data = response.json()
+        return {
+            "configured": True,
+            "plan": data.get("serviceDetails", {}).get("plan") or data.get("plan"),
+            "status": data.get("suspended") or data.get("status") or "unknown",
+        }
+    except Exception as exc:
+        logger.warning("Impossible de récupérer les infos Render: %s", exc)
+        return {"configured": True, "error": "Requête API Render échouée."}
+
+
+@app.route("/api/admin/capacity", methods=["GET"])
+@require_admin
+def admin_capacity():
+    artisan_count = Artisan.query.filter_by(role="artisan").count()
+    db_size_mb = get_database_size_mb()
+
+    return jsonify({
+        "artisans": {
+            "used": artisan_count,
+            "limit": ARTISAN_LIMIT,
+            "percent": round(100 * artisan_count / ARTISAN_LIMIT, 1) if ARTISAN_LIMIT else None,
+        },
+        "database": {
+            "used_mb": db_size_mb,
+            "limit_mb": DB_SIZE_LIMIT_MB,
+            "percent": round(100 * db_size_mb / DB_SIZE_LIMIT_MB, 1) if db_size_mb is not None else None,
+            "available": db_size_mb is not None,
+        },
+        "render_service": get_render_service_info(),
     })
 
 # ============================================================
@@ -2317,6 +2646,42 @@ def check_relances():
         leads = Lead.query.filter_by(statut="acheté").all()
         now = datetime.now(timezone.utc)
 
+        # ─── Relance CLIENT à 48h après envoi d'un devis (Pro uniquement) ───
+        for lead in leads:
+            if not lead.devis_envoye_at or lead.relance_client_envoyee:
+                continue
+            if lead.statut_lead in ("signe", "perdu"):
+                continue  # le client a déjà répondu / le dossier est clos
+
+            devis_date = lead.devis_envoye_at
+            if devis_date.tzinfo is None:
+                devis_date = devis_date.replace(tzinfo=timezone.utc)
+
+            hours_since = (now - devis_date).total_seconds() / 3600
+            if hours_since < 48:
+                continue
+
+            artisan = db.session.get(Artisan, lead.artisan_id) if lead.artisan_id else None
+            if not artisan or getattr(artisan, "plan", "free") != "pro" or not getattr(artisan, "subscription_active", False):
+                continue
+            if not lead.client_telephone:
+                continue
+
+            try:
+                message = (
+                    f"Bonjour, concernant le devis envoyé par {artisan.nom_entreprise or artisan.nom} pour vos travaux "
+                    f"({lead.type_travaux}), avez-vous des questions ou souhaitez-vous valider ? "
+                    "N'hésitez pas à nous répondre."
+                )
+                sent = send_whatsapp(lead.client_telephone, message) or send_sms(lead.client_telephone, message)
+                if sent:
+                    lead.relance_client_envoyee = True
+                    db.session.commit()
+                    logger.info("Relance client 48h envoyée pour lead %s", lead.id)
+            except Exception as exc:
+                db.session.rollback()
+                logger.exception("Erreur relance client 48h pour lead %s: %s", lead.id, exc)
+
         for lead in leads:
             if not lead.date_creation:
                 continue
@@ -2368,8 +2733,16 @@ def start_scheduler():
         max_instances=1,
         coalesce=True,
     )
+    scheduler.add_job(
+        func=check_monthly_roi_job,
+        trigger=IntervalTrigger(hours=24),
+        id="roi_monthly_job",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     scheduler.start()
-    logger.info("Planificateur de relances démarré (toutes les heures).")
+    logger.info("Planificateur de relances démarré (toutes les heures) + vérification ROI mensuel (quotidienne).")
 
 
 def stop_scheduler():
