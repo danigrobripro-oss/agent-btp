@@ -80,6 +80,33 @@ CORS(
     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     max_age=3600,
 )
+# ============================================================
+# MIDDLEWARE CORS EXPLICITE (complément à Flask-CORS)
+# ============================================================
+# Flask-CORS a parfois des ratés avec les origines multiples + credentials
+# derrière des proxys (Render/Cloudflare). Ce middleware force les en-têtes
+# CORS corrects sur toutes les réponses, quelle que soit la route.
+@app.after_request
+def add_cors_headers(response):
+    origin = request.headers.get("Origin", "")
+    if origin and origin in CORS_ORIGINS:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Content-Type, Authorization, X-Requested-With, Accept, X-Admin-Secret"
+    )
+    return response
+
+
+@app.route("/api/admin/stats", methods=["OPTIONS"])
+@app.route("/api/admin/leads", methods=["OPTIONS"])
+@app.route("/api/admin/artisans", methods=["OPTIONS"])
+@app.route("/api/admin/capacity", methods=["OPTIONS"])
+def admin_preflight():
+    """Réponse explicite aux requêtes préflight OPTIONS pour les routes admin."""
+    return ("", 204)
 
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
