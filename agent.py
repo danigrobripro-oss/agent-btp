@@ -49,7 +49,19 @@ app.config.update(
     SQLALCHEMY_DATABASE_URI=os.environ.get("DATABASE_URL", "sqlite:///batiswift.db"),
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
 )
-
+# ============================================================
+# RATE LIMITING (protection des routes publiques)
+# ============================================================
+# Limite globale par défaut : 200 requêtes par jour et 50 par heure par IP.
+# Les routes critiques (/api/client/request, /api/faq) ont des limites plus
+# strictes définies directement sur leurs décorateurs.
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["200 per day", "50 per hour"],
+    storage_uri="memory://",
+    strategy="fixed-window",
+)
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://batiswift.com").rstrip("/")
 BACKEND_URL = os.environ.get("BACKEND_URL", "https://agent-btp.onrender.com").rstrip("/")
 
