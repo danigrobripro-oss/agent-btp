@@ -242,8 +242,94 @@ class Avis(db.Model):
 
 
 def init_db(app):
-    """Initialise SQLAlchemy et crée les tables si elles n'existent pas."""
+    """Initialise SQLAlchemy, crée les tables manquantes
+    et ajoute automatiquement les colonnes manquantes.
+
+    Compatible PostgreSQL.
+    N'efface ni ne recrée les données existantes.
+    """
     db.init_app(app)
+
     with app.app_context():
+        # 1. Crée uniquement les TABLES qui n'existent pas encore.
         db.create_all()
-        print("✅ Base de données initialisée.")
+
+        engine = db.engine
+
+        # Cette synchronisation automatique est destinée à PostgreSQL.
+        if engine.dialect.name != "postgresql":
+            print(
+                f"ℹ️ Synchronisation automatique des colonnes ignorée "
+                f"(base détectée : {engine.dialect.name})."
+            )
+            print("✅ Base de données initialisée.")
+            return
+
+        from sqlalchemy import inspect, text
+
+        inspector = inspect(engine)
+
+        # Parcourt automatiquement TOUS les modèles SQLAlchemy.
+        for table in db.metadata.sorted_tables:
+
+            table_name = table.name
+
+            # Vérifie que la table existe réellement en base.
+            if not inspector.has_table(table_name):
+                continue
+
+            try:
+                existing_columns = {
+                    column["name"]
+                    for column in inspector.get_columns(table_name)
+                }
+
+                for column in table.columns:
+
+                    # Colonne déjà présente : rien à faire.
+                    if column.name in existing_columns:
+                        continue
+
+                    # Convertit le type SQLAlchemy vers le type PostgreSQL.
+                    column_type = column.type.compile(
+                        dialect=engine.dialect
+                    )
+
+                    # Sécurise les noms de table/colonne.
+                    preparer = engine.dialect.identifier_preparer
+                    quoted_table = preparer.quote(table_name)
+                    quoted_column = preparer.quote(column.name)
+
+                    sql = (
+                        f"ALTER TABLE {quoted_table} "
+                        f"ADD COLUMN IF NOT EXISTS "
+                        f"{quoted_column} {column_type}"
+                    )
+
+                    print(
+                        f"🔧 Ajout automatique de la colonne "
+                        f"{table_name}.{column.name} ({column_type})..."
+                    )
+
+                    try:
+                        with engine.begin() as connection:
+                            connection.execute(text(sql))
+
+                        print(
+                            f"   ✅ {table_name}.{column.name} ajoutée."
+                        )
+
+                    except Exception as column_error:
+                        print(
+                            f"   ⚠️ Impossible d'ajouter "
+                            f"{table_name}.{column.name} : "
+                            f"{column_error}"
+                        )
+
+            except Exception as table_error:
+                print(
+                    f"⚠️ Impossible de vérifier la table "
+                    f"{table_name} : {table_error}"
+                )
+
+        print("✅ Base de données initialisée et schéma vérifié.")
