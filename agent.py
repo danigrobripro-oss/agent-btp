@@ -62,6 +62,15 @@ limiter = Limiter(
     storage_uri="memory://",
     strategy="fixed-window",
 )
+
+@app.errorhandler(429)
+def rate_limit_exceeded(e):
+    """Réponse JSON propre en cas de dépassement du rate limit."""
+    return jsonify({
+        "error": "Trop de requêtes. Veuillez réessayer dans quelques minutes.",
+        "retry_after": getattr(e, "description", None),
+    }), 429
+
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://batiswift.com").rstrip("/")
 BACKEND_URL = os.environ.get("BACKEND_URL", "https://agent-btp.onrender.com").rstrip("/")
 
@@ -546,20 +555,42 @@ def send_avis_email(artisan, lead):
 # NOTIFICATION ARTISANS
 # ============================================================
 def notify_artisans(lead):
-    artisans = Artisan.query.filter_by(role="artisan", confirmed=True).all()
-    for artisan in artisans:
-        if not artisan.ville or not lead.client_ville:
-            continue
+    """Notifie les artisans dont la zone d'intervention couvre le lead.
 
-        same_city = artisan.ville.strip().casefold() == lead.client_ville.strip().casefold()
-        if not same_city:
-            # Si les coordonnées existent, le rayon est utilisé.
-            if not (artisan.latitude and artisan.longitude and lead.latitude and lead.longitude):
-                continue
-            distance = haversine(artisan.latitude, artisan.longitude, lead.latitude, lead.longitude)
+    Logique :
+    1. Si les coordonnées GPS de l'artisan ET du lead sont disponibles,
+       on utilise la distance réelle (haversine) comparée au rayon de l'artisan.
+       → le nom de la ville n'a alors aucune importance.
+    2. Sinon (coordonnées manquantes), on tombe en fallback sur la comparaison
+       du nom de ville (insensible à la casse).
+    3. Sinon (aucune info), on n'envoie rien.
+    """
+    artisans = Artisan.query.filter_by(role="artisan", confirmed=True).all()
+
+    for artisan in artisans:
+        # Étape 1 : décider si l'artisan est dans la zone du lead
+        has_coords = (
+            artisan.latitude is not None
+            and artisan.longitude is not None
+            and lead.latitude is not None
+            and lead.longitude is not None
+        )
+
+        if has_coords:
+            distance = haversine(
+                artisan.latitude, artisan.longitude,
+                lead.latitude, lead.longitude,
+            )
             if distance > (artisan.rayon or 30):
                 continue
+        else:
+            # Fallback sans coordonnées : même ville obligatoire
+            if not artisan.ville or not lead.client_ville:
+                continue
+            if artisan.ville.strip().casefold() != lead.client_ville.strip().casefold():
+                continue
 
+        # Étape 2 : notifications multicanal
         message_wa = (
             f"🔔 *BâtiSwift* — Nouveau lead !\n\n"
             f"📍 Ville : {lead.client_ville}\n"
@@ -574,7 +605,11 @@ def notify_artisans(lead):
         if getattr(artisan, "notif_email", True):
             send_new_lead_email(artisan, lead)
         if getattr(artisan, "notif_sms", True):
-            send_sms(artisan.telephone, f"🔔 BâtiSwift: Nouveau lead {lead.client_ville} - {lead.type_travaux}. {FRONTEND_URL}/dashboard.html")
+            send_sms(
+                artisan.telephone,
+                f"🔔 BâtiSwift: Nouveau lead {lead.client_ville} - "
+                f"{lead.type_travaux}. {FRONTEND_URL}/dashboard.html",
+            )
 
 # ============================================================
 # ROUTES — SANTÉ
@@ -1300,9 +1335,13 @@ def update_notifications():
 # ============================================================
 # CLIENT — QUALIFICATION IA
 # ============================================================
-@app.route("/api/client/request", methods=["POST"])
-def client_request():
-    data = request.get_json(silent=True) or {}
+def _process_client_request(data):
+    """
+    Logique métier du traitement d'une demande client.
+    Appelée par :
+      - la route HTTP /api/client/request (rate-limitée)
+      - le webhook Infobip (non rate-limité, source interne)
+    """
     description = str(data.get("description", "")).strip()
     if not description:
         return jsonify({"error": "Veuillez décrire votre problème."}), 400
@@ -1389,6 +1428,13 @@ def client_request():
         "lead_created": lead_id is not None,
         "lead_id": lead_id,
     })
+
+
+@app.route("/api/client/request", methods=["POST"])
+@limiter.limit("10 per hour")
+def client_request():
+    data = request.get_json(silent=True) or {}
+    return _process_client_request(data)
 
 # ============================================================
 # LEADS
@@ -1909,6 +1955,7 @@ Pour tout problème technique, contactez support@batiswift.fr.
 
 
 @app.route("/api/faq", methods=["POST"])
+@limiter.limit("30 per hour")
 def faq():
     data = request.get_json(silent=True) or {}
     question = str(data.get("question", "")).strip()
@@ -2201,16 +2248,15 @@ def infobip_webhook():
             if not from_num or not text:
                 continue
 
-            # Réutilisation directe de la logique IA sans HTTP interne.
-            with app.test_request_context(
-                "/api/client/request",
-                method="POST",
-                json={"description": text, "telephone": from_num},
-            ):
-                result_response = client_request()
-                response_data = result_response.get_json() or {}
-                ai_response = response_data.get("response", "Votre demande a été reçue.")
-                send_whatsapp(from_num, ai_response)
+            # On appelle directement la logique métier (sans passer par le rate limiter,
+            # car ces messages proviennent d'Infobip et non d'un utilisateur public).
+            response_data, status_code = _process_client_request({
+                "description": text,
+                "telephone": from_num,
+            })
+            response_json = response_data.get_json() or {}
+            ai_response = response_json.get("response", "Votre demande a été reçue.")
+            send_whatsapp(from_num, ai_response)
     except Exception as exc:
         logger.exception("Infobip webhook error: %s", exc)
 
