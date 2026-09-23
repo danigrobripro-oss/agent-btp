@@ -18,6 +18,8 @@ from functools import wraps, lru_cache
 import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 import google.generativeai as genai
