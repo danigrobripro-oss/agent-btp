@@ -634,6 +634,22 @@ def artisan_register():
     if role not in ("artisan", "client"):
         return jsonify({"error": 'Le rôle doit être "artisan" ou "client".'}), 400
 
+    # ─── Limite de capacité sur les artisans ─────────────────
+    if role == "artisan":
+        current_artisans = Artisan.query.filter_by(role="artisan").count()
+        if current_artisans >= ARTISAN_LIMIT:
+            logger.warning(
+                "Inscription artisan refusée : limite atteinte (%s/%s)",
+                current_artisans,
+                ARTISAN_LIMIT,
+            )
+            return jsonify({
+                "error": (
+                    "Capacité maximale d'artisans atteinte. "
+                    "Contactez le support à contact@batiswift.com."
+                )
+            }), 503
+
     email = str(data["email"]).strip().lower()
     if Artisan.query.filter_by(email=email).first():
         return jsonify({"error": "Un compte existe déjà avec cet e-mail. Connectez-vous."}), 409
