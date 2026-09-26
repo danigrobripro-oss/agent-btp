@@ -56,6 +56,12 @@ class Artisan(db.Model):
     subscription_active     = db.Column(db.Boolean, default=False)
     stripe_customer_id      = db.Column(db.String(200), nullable=True)
 
+    # ─── STRIPE CONNECT (paiements des prestations) ──────────
+    stripe_account_id       = db.Column(db.String(200), nullable=True)
+    stripe_account_status   = db.Column(db.String(30), default='not_created')
+    # Statuts possibles : not_created | pending | verified | restricted
+    credit_cents            = db.Column(db.Integer, default=0)  # crédit pour remboursement lead
+
     # ─── CHAMPS POUR LES PARAMÈTRES ──────────────────────────
     nom_entreprise   = db.Column(db.String(100), nullable=True)
     adresse          = db.Column(db.String(200), nullable=True)
@@ -129,6 +135,9 @@ class Artisan(db.Model):
             data['email'] = self.email
             data['stripe_subscription_id'] = self.stripe_subscription_id
             data['stripe_customer_id'] = self.stripe_customer_id
+            data['stripe_account_id'] = self.stripe_account_id
+            data['stripe_account_status'] = self.stripe_account_status
+            data['credit_cents'] = self.credit_cents or 0
             data['reset_token'] = self.reset_token
             data['reset_token_expiry'] = self.reset_token_expiry.isoformat() if self.reset_token_expiry else None
 
@@ -332,4 +341,71 @@ def init_db(app):
                     f"{table_name} : {table_error}"
                 )
 
+        # ─── 2. Crée les INDEX manquants ─────────────────────
+        # db.create_all() crée les index UNIQUEMENT sur les tables
+        # qu'il vient de créer. Sur une table existante, les nouveaux
+        # index déclarés dans les modèles ne sont jamais ajoutés.
+        # Cette seconde boucle s'en charge.
+        for table in db.metadata.sorted_tables:
+
+            table_name = table.name
+
+            if not inspector.has_table(table_name):
+                continue
+
+            try:
+                # Récupère les index existants en base
+                existing_indexes = {
+                    idx.get("name")
+                    for idx in inspector.get_indexes(table_name)
+                    if idx.get("name")
+                }
+
+                # Ajoute aussi les contraintes d'unicité (souvent
+                # représentées comme des index implicites en PG)
+                for uc in inspector.get_unique_constraints(table_name):
+                    uc_name = uc.get("name")
+                    if uc_name:
+                        existing_indexes.add(uc_name)
+
+                preparer = engine.dialect.identifier_preparer
+
+                for index in table.indexes:
+
+                    if index.name in existing_indexes:
+                        continue
+
+                    columns = ", ".join(
+                        preparer.quote(col.name)
+                        for col in index.columns
+                    )
+                    quoted_index = preparer.quote(index.name)
+                    quoted_table = preparer.quote(table_name)
+                    unique = "UNIQUE " if index.unique else ""
+
+                    sql = (
+                        f"CREATE {unique}INDEX IF NOT EXISTS "
+                        f"{quoted_index} ON {quoted_table} ({columns})"
+                    )
+
+                    print(
+                        f"🔧 Création de l'index manquant "
+                        f"{table_name}.{index.name}..."
+                    )
+
+                    try:
+                        with engine.begin() as connection:
+                            connection.execute(text(sql))
+                        print(f"   ✅ Index {index.name} créé.")
+                    except Exception as index_error:
+                        print(
+                            f"   ⚠️ Impossible de créer "
+                            f"{index.name} : {index_error}"
+                        )
+
+            except Exception as table_error:
+                print(
+                    f"⚠️ Impossible de vérifier les index de "
+                    f"{table_name} : {table_error}"
+                )
         print("✅ Base de données initialisée et schéma vérifié.")
