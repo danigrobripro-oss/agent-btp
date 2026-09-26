@@ -52,9 +52,6 @@ app.config.update(
 # ============================================================
 # RATE LIMITING (protection des routes publiques)
 # ============================================================
-# Limite globale par défaut : 200 requêtes par jour et 50 par heure par IP.
-# Les routes critiques (/api/client/request, /api/faq) ont des limites plus
-# strictes définies directement sur leurs décorateurs.
 limiter = Limiter(
     get_remote_address,
     app=app,
@@ -74,8 +71,6 @@ def rate_limit_exceeded(e):
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://batiswift.com").rstrip("/")
 BACKEND_URL = os.environ.get("BACKEND_URL", "https://agent-btp.onrender.com").rstrip("/")
 
-# Origines CORS réellement autorisées.
-# CORS ne doit pas recevoir une chaîne regex brute dans la liste des origines.
 CORS_ORIGINS = [
     FRONTEND_URL,
     "https://batiswift.com",
@@ -106,9 +101,6 @@ CORS(
 # ============================================================
 # MIDDLEWARE CORS EXPLICITE (complément à Flask-CORS)
 # ============================================================
-# Flask-CORS a parfois des ratés avec les origines multiples + credentials
-# derrière des proxys (Render/Cloudflare). Ce middleware force les en-têtes
-# CORS corrects sur toutes les réponses, quelle que soit la route.
 @app.after_request
 def add_cors_headers(response):
     origin = request.headers.get("Origin", "")
@@ -199,9 +191,7 @@ def require_artisan(f):
 
 
 def require_pro(f):
-    """Auth + rôle artisan + abonnement Pro actif (19€/mois).
-    À utiliser sur toute route réservée aux fonctionnalités Pro :
-    devis IA, agent d'appels manqués, relances auto, traduction DeepL, ROI."""
+    """Auth + rôle artisan + abonnement Pro actif (19€/mois)."""
     @wraps(f)
     @require_artisan
     def decorated(*args, **kwargs):
@@ -278,6 +268,19 @@ def haversine(lat1, lon1, lat2, lon2):
     )
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
+
+def artisan_can_access_lead_contact(artisan, lead):
+    """Contrôle d'accès centralisé aux coordonnées privées d'un lead."""
+    if not artisan or not lead:
+        return False
+    if lead.artisan_id is None:
+        return False
+    if lead.artisan_id != artisan.id:
+        return False
+    if lead.statut != "acheté":
+        return False
+    return True
+
 # ============================================================
 # GEMINI — QUALIFICATION
 # ============================================================
@@ -313,7 +316,6 @@ def parse_ai_response(full_text):
     return text_part.strip(), qualification
 
 
-# Compatibilité avec l'ancien nom utilisé dans certains développements.
 parse_claude_response = parse_ai_response
 
 # ============================================================
@@ -555,20 +557,10 @@ def send_avis_email(artisan, lead):
 # NOTIFICATION ARTISANS
 # ============================================================
 def notify_artisans(lead):
-    """Notifie les artisans dont la zone d'intervention couvre le lead.
-
-    Logique :
-    1. Si les coordonnées GPS de l'artisan ET du lead sont disponibles,
-       on utilise la distance réelle (haversine) comparée au rayon de l'artisan.
-       → le nom de la ville n'a alors aucune importance.
-    2. Sinon (coordonnées manquantes), on tombe en fallback sur la comparaison
-       du nom de ville (insensible à la casse).
-    3. Sinon (aucune info), on n'envoie rien.
-    """
+    """Notifie les artisans dont la zone d'intervention couvre le lead."""
     artisans = Artisan.query.filter_by(role="artisan", confirmed=True).all()
 
     for artisan in artisans:
-        # Étape 1 : décider si l'artisan est dans la zone du lead
         has_coords = (
             artisan.latitude is not None
             and artisan.longitude is not None
@@ -584,13 +576,11 @@ def notify_artisans(lead):
             if distance > (artisan.rayon or 30):
                 continue
         else:
-            # Fallback sans coordonnées : même ville obligatoire
             if not artisan.ville or not lead.client_ville:
                 continue
             if artisan.ville.strip().casefold() != lead.client_ville.strip().casefold():
                 continue
 
-        # Étape 2 : notifications multicanal
         message_wa = (
             f"🔔 *BâtiSwift* — Nouveau lead !\n\n"
             f"📍 Ville : {lead.client_ville}\n"
@@ -634,7 +624,6 @@ def artisan_register():
     if role not in ("artisan", "client"):
         return jsonify({"error": 'Le rôle doit être "artisan" ou "client".'}), 400
 
-    # ─── Limite de capacité sur les artisans ─────────────────
     if role == "artisan":
         current_artisans = Artisan.query.filter_by(role="artisan").count()
         if current_artisans >= ARTISAN_LIMIT:
@@ -769,7 +758,6 @@ def confirm_account(token):
         </html>
         """, 404
 
-    # Le compte est déjà confirmé
     if artisan.confirmed:
         return f"""
         <!DOCTYPE html>
@@ -810,7 +798,6 @@ def confirm_account(token):
         </html>
         """
 
-    # Confirmation du compte
     artisan.confirmed = True
     artisan.confirmation_token = None
 
@@ -829,10 +816,6 @@ def confirm_account(token):
         return jsonify({
             "error": "Impossible de confirmer le compte."
         }), 500
-
-    # Le compte est maintenant confirmé.
-    # Les notifications sont secondaires : une erreur de mail/SMS
-    # ne doit pas annuler la confirmation du compte.
 
     try:
         send_welcome_email(artisan)
@@ -922,7 +905,6 @@ def resend_confirmation():
 
     artisan = Artisan.query.filter_by(email=email).first()
     if not artisan:
-        # Réponse générique pour éviter l'énumération des comptes.
         return jsonify({"success": True, "message": "Si ce compte existe et n'est pas confirmé, un lien a été envoyé."})
 
     if artisan.confirmed:
@@ -976,7 +958,6 @@ def artisan_login():
 
 @app.route("/api/artisan/logout", methods=["POST"])
 def artisan_logout():
-    # JWT stateless : le frontend doit supprimer son token.
     return jsonify({"success": True, "message": "Déconnexion réussie."})
 
 
@@ -995,15 +976,7 @@ def get_me():
 @app.route("/api/artisan/settings", methods=["PUT"])
 @require_artisan
 def update_settings():
-    """
-    Enregistre TOUS les paramètres de l'artisan en une seule opération.
-
-    Important :
-    - une seule requête frontend
-    - une seule transaction BDD
-    - un seul commit
-    - retourne immédiatement les données réellement enregistrées
-    """
+    """Enregistre TOUS les paramètres de l'artisan en une seule opération."""
 
     artisan = db.session.get(Artisan, request.artisan_id)
 
@@ -1013,10 +986,6 @@ def update_settings():
     data = request.get_json(silent=True) or {}
 
     try:
-        # =====================================================
-        # INFORMATIONS ENTREPRISE
-        # =====================================================
-
         for field in (
             "nom",
             "telephone",
@@ -1029,14 +998,8 @@ def update_settings():
             if field in data and data[field] is not None:
                 setattr(artisan, field, str(data[field]).strip())
 
-        # =====================================================
-        # ZONE & LEADS
-        # =====================================================
-
         if "ville" in data and data["ville"] is not None:
             artisan.ville = str(data["ville"]).strip()
-
-            # Recalcul des coordonnées uniquement si la ville change.
             artisan.latitude, artisan.longitude = geocode_ville(artisan.ville)
 
         if "rayon" in data and data["rayon"] is not None:
@@ -1061,10 +1024,6 @@ def update_settings():
                 ensure_ascii=False
             )
 
-        # =====================================================
-        # AGENT IA
-        # =====================================================
-
         if "agent_tone" in data and data["agent_tone"] is not None:
             artisan.agent_tone = str(data["agent_tone"]).strip()
 
@@ -1077,10 +1036,6 @@ def update_settings():
                 ensure_ascii=False
             )
 
-        # =====================================================
-        # NOTIFICATIONS
-        # =====================================================
-
         for field in (
             "notif_sms",
             "notif_whatsapp",
@@ -1089,20 +1044,12 @@ def update_settings():
             if field in data:
                 setattr(artisan, field, bool(data[field]))
 
-        # =====================================================
-        # HORAIRES
-        # =====================================================
-
         for field in (
             "horaires_debut",
             "horaires_fin",
         ):
             if field in data and data[field] is not None:
                 setattr(artisan, field, str(data[field]).strip())
-
-        # =====================================================
-        # MOT DE PASSE
-        # =====================================================
 
         if data.get("password"):
             password = str(data["password"])
@@ -1113,10 +1060,6 @@ def update_settings():
                 }), 400
 
             artisan.set_password(password)
-
-        # =====================================================
-        # IMMATRICULATION
-        # =====================================================
 
         for field in (
             "country",
@@ -1130,15 +1073,7 @@ def update_settings():
                     str(data[field]).strip()
                 )
 
-        # =====================================================
-        # UN SEUL COMMIT
-        # =====================================================
-
         db.session.commit()
-
-        # =====================================================
-        # RETOUR DES DONNÉES RÉELLEMENT ENREGISTRÉES
-        # =====================================================
 
         return jsonify({
             "success": True,
@@ -1159,10 +1094,6 @@ def update_settings():
             "error": "Impossible d'enregistrer les paramètres."
         }), 500
 
-
-# ============================================================
-# ANCIENNE ROUTE PROFIL — CONSERVÉE POUR COMPATIBILITÉ
-# ============================================================
 
 @app.route("/api/artisan/profile", methods=["PUT"])
 @require_auth
@@ -1283,10 +1214,6 @@ def update_profile():
         }), 500
 
 
-# ============================================================
-# ANCIENNE ROUTE NOTIFICATIONS — CONSERVÉE POUR COMPATIBILITÉ
-# ============================================================
-
 @app.route("/api/artisan/notifications", methods=["PUT"])
 @require_artisan
 def update_notifications():
@@ -1352,17 +1279,11 @@ def update_notifications():
 # CLIENT — QUALIFICATION IA
 # ============================================================
 def _process_client_request(data):
-    """
-    Logique métier du traitement d'une demande client.
-    Appelée par :
-      - la route HTTP /api/client/request (rate-limitée)
-      - le webhook Infobip (non rate-limité, source interne)
-    """
+    """Logique métier du traitement d'une demande client."""
     description = str(data.get("description", "")).strip()
     if not description:
         return jsonify({"error": "Veuillez décrire votre problème."}), 400
 
-    # On copie pour ne pas modifier l'objet reçu du client par effet de bord.
     historique = list(data.get("historique") or [])
     historique.append({"role": "user", "content": description})
 
@@ -1375,7 +1296,6 @@ def _process_client_request(data):
         }), 503
 
     try:
-        # On inclut l'historique utile pour les conversations multi-tours.
         conversation = "\n".join(
             f"{m.get('role', 'user')}: {m.get('content', '')}"
             for m in historique[-10:]
@@ -1476,10 +1396,36 @@ def artisan_leads():
                 continue
 
         lead_dict = lead.to_dict()
-        lead_dict["distance_km"] = round(distance, 1) if distance is not None else None
+        # Lead Lock : la distance est arrondie à 5 km près pour les leads
+        # non achetés. Sans cet arrondi, un artisan peut trianguler la
+        # position GPS exacte du client en modifiant plusieurs fois sa
+        # propre ville (chaque modification redéclenche un géocodage et
+        # renvoie une nouvelle distance au 0,1 km près).
+        lead_dict["distance_km"] = (
+            round(distance / 5) * 5 if distance is not None else None
+        )
         available.append(lead_dict)
 
-    purchased = Lead.query.filter_by(artisan_id=artisan.id).order_by(Lead.date_creation.desc()).all()
+    purchased_all = (
+        Lead.query
+        .filter_by(artisan_id=artisan.id)
+        .order_by(Lead.date_creation.desc())
+        .all()
+    )
+
+    # Contrôle d'accès centralisé : ne renvoyer les coordonnées que pour
+    # les leads effectivement payés. Un lead attribué sans statut "acheté"
+    # est anormal : on le filtre et on le signale dans les logs.
+    purchased = []
+    for lead in purchased_all:
+        if artisan_can_access_lead_contact(artisan, lead):
+            purchased.append(lead)
+        else:
+            logger.warning(
+                "Lead %s attribué à l'artisan %s mais filtré (statut=%s)",
+                lead.id, artisan.id, lead.statut,
+            )
+
     return jsonify({
         "success": True,
         "available": available,
@@ -1502,12 +1448,16 @@ def artisan_purchases():
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
 
-    purchased = (
+    purchased_all = (
         Lead.query
         .filter_by(artisan_id=artisan.id, statut="acheté")
         .order_by(Lead.date_creation.desc())
         .all()
     )
+    purchased = [
+        lead for lead in purchased_all
+        if artisan_can_access_lead_contact(artisan, lead)
+    ]
 
     subscription = {
         "active": bool(getattr(artisan, "subscription_active", False)),
@@ -1636,7 +1586,6 @@ def deposer_avis():
     if not artisan:
         return jsonify({"error": "Artisan introuvable."}), 404
 
-    # Un avis ne doit pas pouvoir être envoyé au nom d'un lead arbitraire.
     if lead_id:
         lead = db.session.get(Lead, lead_id)
         if not lead or lead.artisan_id != artisan.id:
@@ -1798,8 +1747,7 @@ Rédige uniquement le texte du devis, sans préambule ni signature d'IA."""
 @app.route("/api/leads/<int:lead_id>/generate-quote", methods=["POST"])
 @require_pro
 def generate_quote(lead_id):
-    """Génère une ébauche de devis via Gemini pour un lead déjà acheté par l'artisan Pro connecté.
-    Ne modifie rien en base et n'envoie rien au client : c'est une étape de brouillon."""
+    """Génère une ébauche de devis via Gemini pour un lead déjà acheté par l'artisan Pro connecté."""
     artisan = db.session.get(Artisan, request.artisan_id)
     lead = db.session.get(Lead, lead_id)
 
@@ -1833,8 +1781,7 @@ def generate_quote(lead_id):
 @app.route("/api/leads/<int:lead_id>/send-quote", methods=["POST"])
 @require_pro
 def send_quote(lead_id):
-    """Envoie le texte du devis (validé/édité par l'artisan) au client par SMS/WhatsApp,
-    et démarre le suivi automatique de relance à 48h si le client ne répond pas."""
+    """Envoie le texte du devis au client par SMS/WhatsApp."""
     artisan = db.session.get(Artisan, request.artisan_id)
     lead = db.session.get(Lead, lead_id)
 
@@ -1881,16 +1828,7 @@ def send_quote(lead_id):
 # RAPPORT ROI MENSUEL — RÉSERVÉ PRO
 # ============================================================
 def build_roi_report(artisan, period_start, period_end):
-    """Calcule les indicateurs ROI d'un artisan Pro sur une période donnée.
-
-    Hypothèses de calcul (à ajuster si ta définition métier diffère) :
-    - « Appels récupérés » = leads créés via l'agent d'appels manqués pour cet artisan sur la période.
-      Comme ces leads sont directement rattachés à l'artisan, on les identifie par artisan_id
-      + date de création dans la période, sans passer par le marketplace.
-    - « Devis générés » = leads de l'artisan dont devis_envoye_at tombe dans la période.
-    - « CA estimé » = somme des budget_estime des leads dont le devis a été envoyé dans la période
-      (estimation déclarative, pas un chiffre d'affaires facturé réellement encaissé).
-    """
+    """Calcule les indicateurs ROI d'un artisan Pro sur une période donnée."""
     leads_periode = Lead.query.filter(
         Lead.artisan_id == artisan.id,
         Lead.date_creation >= period_start,
@@ -1918,7 +1856,7 @@ def build_roi_report(artisan, period_start, period_end):
 @app.route("/api/artisan/roi", methods=["GET"])
 @require_pro
 def artisan_roi():
-    """Rapport ROI à la demande pour le mois en cours (ou le mois précédent complet)."""
+    """Rapport ROI à la demande pour le mois en cours."""
     artisan = db.session.get(Artisan, request.artisan_id)
     now = datetime.now(timezone.utc)
     period_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -1927,8 +1865,7 @@ def artisan_roi():
 
 
 def send_monthly_roi_reports():
-    """Envoie par email le rapport ROI du mois écoulé à chaque artisan Pro actif.
-    Prévu pour être déclenché le 1er de chaque mois par le planificateur."""
+    """Envoie par email le rapport ROI du mois écoulé à chaque artisan Pro actif."""
     with app.app_context():
         now = datetime.now(timezone.utc)
         this_month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -2027,8 +1964,6 @@ def create_payment_intent():
     if lead.statut != "disponible":
         return jsonify({"error": "Ce lead n'est plus disponible."}), 409
 
-    # Le Marketplace ne doit permettre l'achat que d'un lead situé
-    # dans le rayon configuré par l'artisan.
     if (
         artisan.latitude is not None
         and artisan.longitude is not None
@@ -2161,7 +2096,6 @@ def stripe_webhook():
         if webhook_secret:
             event = stripe.Webhook.construct_event(payload, signature, webhook_secret)
         else:
-            # À utiliser uniquement en environnement de développement.
             if os.environ.get("FLASK_ENV", "development") == "production":
                 return jsonify({"error": "STRIPE_WEBHOOK_SECRET manquant."}), 500
             event = stripe.Event.construct_from(json.loads(payload), stripe.api_key)
@@ -2180,31 +2114,65 @@ def stripe_webhook():
             artisan_id = metadata.get("artisan_id")
 
             if lead_id and artisan_id:
-                lead = db.session.get(Lead, int(lead_id))
-                artisan = db.session.get(Artisan, int(artisan_id))
+                lead_id_int = int(lead_id)
+                artisan_id_int = int(artisan_id)
 
-                if lead and artisan and lead.statut == "disponible":
-                    lead.statut = "acheté"
-                    lead.artisan_id = artisan.id
-                    lead.stripe_payment_id = intent["id"]
-                    db.session.commit()
-
-                    message = (
-                        f"✅ *BâtiSwift* — Lead acheté !\n\n"
-                        f"👤 Client : {lead.client_nom}\n"
-                        f"📞 Tél : {lead.client_telephone}\n"
-                        f"📍 Ville : {lead.client_ville}\n"
-                        f"🔧 Travaux : {lead.type_travaux}\n"
-                        f"📝 {(lead.description or '')[:200]}"
+                # 1. Si ce paiement a déjà été traité (retry Stripe), on ignore.
+                deja_traite = Lead.query.filter_by(
+                    stripe_payment_id=intent["id"]
+                ).first()
+                if deja_traite:
+                    logger.info(
+                        "Webhook %s déjà traité (lead %s). Ignoré.",
+                        intent["id"], deja_traite.id,
                     )
-                    if getattr(artisan, "notif_whatsapp", True):
-                        send_whatsapp(artisan.telephone, message)
-                    send_lead_purchased_email(artisan, lead)
-                    if getattr(artisan, "notif_sms", True):
-                        send_sms(artisan.telephone, f"✅ BâtiSwift: Lead acheté ! Client: {lead.client_nom} - {lead.client_telephone}")
-                elif lead and lead.statut != "disponible":
-                    # Important : un même lead ne doit pas être attribué deux fois.
-                    logger.warning("Paiement %s reçu alors que le lead %s n'est plus disponible.", intent["id"], lead.id)
+                    return jsonify({"received": True})
+
+                # 2. Transition ATOMIQUE : un seul artisan peut gagner.
+                result = (
+                    Lead.query
+                    .filter_by(id=lead_id_int, statut="disponible")
+                    .update({
+                        "statut": "acheté",
+                        "artisan_id": artisan_id_int,
+                        "stripe_payment_id": intent["id"],
+                    })
+                )
+                db.session.commit()
+
+                # 3. Si result == 0, un autre artisan a gagné la course.
+                if result == 0:
+                    logger.error(
+                        "Course perdue sur lead %s. Paiement %s (artisan %s) "
+                        "à rembourser d'urgence.",
+                        lead_id_int, intent["id"], artisan_id_int,
+                    )
+                    return jsonify({"received": True})
+
+                # 4. On est le gagnant : notifications.
+                lead = db.session.get(Lead, lead_id_int)
+                artisan = db.session.get(Artisan, artisan_id_int)
+
+                if not lead or not artisan:
+                    logger.error(
+                        "Lead %s ou artisan %s introuvable après attribution.",
+                        lead_id_int, artisan_id_int,
+                    )
+                    return jsonify({"received": True})
+
+                message = (
+                    f"✅ *BâtiSwift* — Lead acheté !\n\n"
+                    f"👤 Client : {lead.client_nom}\n"
+                    f"📞 Tél : {lead.client_telephone}\n"
+                    f"📍 Ville : {lead.client_ville}\n"
+                    f"🔧 Travaux : {lead.type_travaux}\n"
+                    f"📝 {(lead.description or '')[:200]}"
+                )
+                if getattr(artisan, "notif_whatsapp", True):
+                    send_whatsapp(artisan.telephone, message)
+                send_lead_purchased_email(artisan, lead)
+                if getattr(artisan, "notif_sms", True):
+                    send_sms(artisan.telephone, f"✅ BâtiSwift: Lead acheté ! Client: {lead.client_nom} - {lead.client_telephone}")
 
         elif event_type == "checkout.session.completed":
             session = obj
@@ -2264,8 +2232,6 @@ def infobip_webhook():
             if not from_num or not text:
                 continue
 
-            # On appelle directement la logique métier (sans passer par le rate limiter,
-            # car ces messages proviennent d'Infobip et non d'un utilisateur public).
             response_data, status_code = _process_client_request({
                 "description": text,
                 "telephone": from_num,
@@ -2281,11 +2247,6 @@ def infobip_webhook():
 # ============================================================
 # APPELS MANQUÉS — AGENT DE RÉPONSE AUTOMATIQUE (RÉSERVÉ PRO)
 # ============================================================
-# IMPORTANT : le format exact du webhook dépend de la configuration Infobip
-# (produit Voice / Missed Call Alert) choisie dans ton compte Infobip.
-# Les clés lues ci-dessous ("from"/"to"/"state" et leurs variantes) couvrent
-# les formats les plus courants, mais vérifie dans Infobip > Webhooks le
-# payload réel envoyé et ajuste si besoin les noms de champs.
 MISSED_CALL_KEYWORDS = ("MISS", "NO_ANSWER", "NOANSWER", "UNANSWERED", "CANCEL")
 
 
@@ -2307,7 +2268,7 @@ def infobip_missed_call_webhook():
         if not caller or not callee:
             continue
         if status and not any(keyword in status for keyword in MISSED_CALL_KEYWORDS):
-            continue  # cet évènement n'est pas un appel manqué
+            continue
 
         callee_digits = "".join(ch for ch in str(callee) if ch.isdigit())
         artisan = Artisan.query.filter_by(telephone=callee).first()
@@ -2393,19 +2354,14 @@ def admin_stats():
     })
 
 
-# ─── CAPACITÉ D'HÉBERGEMENT (artisans, base de données, plan Render) ────────
-# Les limites sont des variables d'environnement pour que tu puisses les
-# augmenter toi-même le jour où tu passes sur un plan Render payant, sans
-# toucher au code.
 ARTISAN_LIMIT = int(os.environ.get("ARTISAN_LIMIT", "500"))
-DB_SIZE_LIMIT_MB = int(os.environ.get("DB_SIZE_LIMIT_MB", "1024"))  # 1 Go par défaut (plan gratuit)
+DB_SIZE_LIMIT_MB = int(os.environ.get("DB_SIZE_LIMIT_MB", "1024"))
 RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "")
 RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "")
 
 
 def get_database_size_mb():
-    """Taille réelle de la base PostgreSQL, indépendamment du plan Render.
-    Fonctionne uniquement sur PostgreSQL (pas sur SQLite en local)."""
+    """Taille réelle de la base PostgreSQL, indépendamment du plan Render."""
     try:
         result = db.session.execute(db.text("SELECT pg_database_size(current_database())")).scalar()
         return round(result / (1024 * 1024), 2) if result else None
@@ -2415,10 +2371,7 @@ def get_database_size_mb():
 
 
 def get_render_service_info():
-    """Best-effort : l'API publique Render ne fournit pas d'heures de calcul
-    consommées de façon fiable pour tous les plans. On récupère au moins le
-    nom du plan et le statut du service si RENDER_API_KEY/RENDER_SERVICE_ID
-    sont configurés."""
+    """Best-effort : infos sur le service Render."""
     if not RENDER_API_KEY or not RENDER_SERVICE_ID:
         return {"configured": False}
     try:
@@ -2466,16 +2419,7 @@ def admin_capacity():
 
 @app.route("/api/forgot-password", methods=["POST"])
 def forgot_password():
-    """
-    Demande de réinitialisation du mot de passe.
-
-    Sécurité :
-    - Toujours retourner une réponse générique pour éviter
-      de révéler si un email existe dans la base.
-    - Le token est valable 15 minutes.
-    - Le lien envoyé pointe vers le FRONTEND, pas vers le backend.
-    """
-
+    """Demande de réinitialisation du mot de passe."""
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
 
@@ -2487,16 +2431,12 @@ def forgot_password():
         "message": "Si cet email existe, un lien de réinitialisation a été envoyé.",
     }
 
-    # --------------------------------------------------------
-    # 1. Recherche du compte
-    # --------------------------------------------------------
     try:
         artisan = Artisan.query.filter_by(email=email).first()
     except Exception:
         logger.exception("RESET PASSWORD — erreur recherche BDD")
         return jsonify(generic_response)
 
-    # Aucun compte : réponse volontairement générique
     if not artisan:
         logger.info(
             "RESET PASSWORD — aucun compte trouvé pour %s",
@@ -2504,18 +2444,11 @@ def forgot_password():
         )
         return jsonify(generic_response)
 
-    # --------------------------------------------------------
-    # 2. Génération + sauvegarde du token
-    # --------------------------------------------------------
     try:
         artisan.reset_token = generate_reset_token()
-
-        # On stocke une date UTC naïve car la colonne SQLAlchemy
-        # est un DateTime sans timezone.
         artisan.reset_token_expiry = (
             datetime.utcnow() + timedelta(minutes=15)
         )
-
         db.session.commit()
 
         logger.info(
@@ -2530,17 +2463,11 @@ def forgot_password():
         )
         return jsonify(generic_response)
 
-    # --------------------------------------------------------
-    # 3. Création du lien FRONTEND
-    # --------------------------------------------------------
     reset_link = (
         f"{FRONTEND_URL}/reset-password.html"
         f"?token={artisan.reset_token}"
     )
 
-    # --------------------------------------------------------
-    # 4. Email HTML
-    # --------------------------------------------------------
     html_content = f"""
     <!DOCTYPE html>
     <html lang="fr">
@@ -2613,9 +2540,6 @@ def forgot_password():
     </html>
     """
 
-    # --------------------------------------------------------
-    # 5. Envoi Brevo
-    # --------------------------------------------------------
     try:
         email_sent = send_brevo_email(
             artisan.email,
@@ -2635,24 +2559,17 @@ def forgot_password():
         )
         email_sent = False
 
-    # On conserve volontairement la réponse générique.
     return jsonify(generic_response)
 
 
 @app.route("/api/reset-password", methods=["POST"])
 def reset_password():
-    """
-    Réinitialise réellement le mot de passe à partir du token.
-    """
-
+    """Réinitialise réellement le mot de passe à partir du token."""
     data = request.get_json(silent=True) or {}
 
     token = str(data.get("token", "")).strip()
     new_password = str(data.get("password", ""))
 
-    # --------------------------------------------------------
-    # 1. Validation
-    # --------------------------------------------------------
     if not token or not new_password:
         return jsonify({
             "error": "Token et mot de passe requis."
@@ -2663,9 +2580,6 @@ def reset_password():
             "error": "Le mot de passe doit contenir au moins 6 caractères."
         }), 400
 
-    # --------------------------------------------------------
-    # 2. Recherche du token
-    # --------------------------------------------------------
     artisan = Artisan.query.filter_by(
         reset_token=token
     ).first()
@@ -2675,9 +2589,6 @@ def reset_password():
             "error": "Token invalide ou expiré."
         }), 400
 
-    # --------------------------------------------------------
-    # 3. Vérification expiration
-    # --------------------------------------------------------
     expiry = artisan.reset_token_expiry
 
     if not expiry:
@@ -2685,23 +2596,15 @@ def reset_password():
             "error": "Token invalide ou expiré."
         }), 400
 
-    # La BDD stocke une date UTC sans timezone.
-    # On compare donc avec datetime.utcnow().
     if expiry < datetime.utcnow():
         return jsonify({
             "error": "Le lien de réinitialisation a expiré (15 minutes)."
         }), 400
 
-    # --------------------------------------------------------
-    # 4. Nouveau mot de passe
-    # --------------------------------------------------------
     try:
         artisan.set_password(new_password)
-
-        # Le token ne doit être utilisable qu'une seule fois.
         artisan.reset_token = None
         artisan.reset_token_expiry = None
-
         db.session.commit()
 
     except Exception:
@@ -2713,9 +2616,6 @@ def reset_password():
             "error": "Impossible de réinitialiser le mot de passe."
         }), 500
 
-    # --------------------------------------------------------
-    # 5. Email de confirmation
-    # --------------------------------------------------------
     try:
         send_brevo_email(
             artisan.email,
@@ -2749,12 +2649,11 @@ def check_relances():
         leads = Lead.query.filter_by(statut="acheté").all()
         now = datetime.now(timezone.utc)
 
-        # ─── Relance CLIENT à 48h après envoi d'un devis (Pro uniquement) ───
         for lead in leads:
             if not lead.devis_envoye_at or lead.relance_client_envoyee:
                 continue
             if lead.statut_lead in ("signe", "perdu"):
-                continue  # le client a déjà répondu / le dossier est clos
+                continue
 
             devis_date = lead.devis_envoye_at
             if devis_date.tzinfo is None:
@@ -2853,8 +2752,6 @@ def stop_scheduler():
         scheduler.shutdown(wait=False)
 
 
-# Sur Render/Gunicorn, __main__ n'est pas exécuté. Si vous voulez le scheduler
-# dans ce même processus, définissez RUN_SCHEDULER=true et utilisez un seul worker.
 RUN_SCHEDULER = os.environ.get("RUN_SCHEDULER", "false").lower() == "true"
 if RUN_SCHEDULER and os.environ.get("WERKZEUG_RUN_MAIN", "true") == "true":
     start_scheduler()
@@ -2866,7 +2763,6 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
     debug = os.environ.get("FLASK_ENV", "development") != "production"
 
-    # En développement, éviter le double scheduler du reloader Flask.
     use_reloader = debug
     if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         start_scheduler()
