@@ -249,6 +249,40 @@ class Avis(db.Model):
             'date': self.date_creation.isoformat(),
         }
 
+# ─── TABLE LEAD ACCESS LOG (traçabilité) ──────────────────────
+class LeadAccessLog(db.Model):
+    """Journal d'accès aux coordonnées d'un lead.
+
+    Une ligne = un accès. On y trace :
+      - l'artisan qui a consulté ou acheté ;
+      - le lead concerné ;
+      - la date de l'évènement.
+
+    Objectif : pouvoir répondre à toute question du type
+    « le 12 mars à 14h32, quel artisan a consulté le lead #1287 ? »
+    en cas de litige ou de suspicion de fuite.
+    """
+    __tablename__ = 'lead_access_logs'
+
+    __table_args__ = (
+        db.Index('idx_lead_access_artisan', 'artisan_id'),
+        db.Index('idx_lead_access_lead', 'lead_id'),
+        db.Index('idx_lead_access_date', 'accessed_at'),
+    )
+
+    id          = db.Column(db.Integer, primary_key=True)
+    artisan_id  = db.Column(db.Integer, db.ForeignKey('artisans.id'), nullable=False)
+    lead_id     = db.Column(db.Integer, db.ForeignKey('leads.id'), nullable=False)
+    accessed_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'artisan_id': self.artisan_id,
+            'lead_id': self.lead_id,
+            'accessed_at': self.accessed_at.isoformat() if self.accessed_at else None,
+        }
+
 
 def init_db(app):
     """Initialise SQLAlchemy, crée les tables manquantes
