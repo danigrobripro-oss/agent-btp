@@ -9,6 +9,7 @@ python-dotenv==1.0.1
 werkzeug==3.0.3
 gunicorn==22.0.0
 psycopg2-binary==2.9.12
+psycopg[binary]==3.2.10
 httpx==0.28.1
 PyJWT==2.8.0
 apscheduler==3.10.4
