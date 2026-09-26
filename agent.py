@@ -29,7 +29,7 @@ import jwt
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from database import db, Artisan, Lead, Avis, init_db
+from database import db, Artisan, Lead, Avis, LeadAccessLog, init_db
 
 load_dotenv()
 
@@ -281,6 +281,28 @@ def artisan_can_access_lead_contact(artisan, lead):
         return False
     return True
 
+
+def log_lead_access(artisan_id, lead_id):
+    """Ajoute une ligne dans lead_access_logs.
+
+    On ne commit PAS ici : c'est à l'appelant de décider quand
+    valider la transaction, pour regrouper plusieurs logs en un
+    seul commit si nécessaire.
+
+    La fonction est silencieuse en cas d'erreur : un échec de log
+    ne doit JAMAIS bloquer la consultation ou l'achat du lead.
+    """
+    try:
+        entry = LeadAccessLog(
+            artisan_id=artisan_id,
+            lead_id=lead_id,
+        )
+        db.session.add(entry)
+    except Exception as exc:
+        logger.warning(
+            "Impossible de tracer l'accès artisan=%s lead=%s : %s",
+            artisan_id, lead_id, exc,
+        )
 # ============================================================
 # GEMINI — QUALIFICATION
 # ============================================================
@@ -1420,11 +1442,21 @@ def artisan_leads():
     for lead in purchased_all:
         if artisan_can_access_lead_contact(artisan, lead):
             purchased.append(lead)
+            # Traçabilité : on note qu'un artisan a consulté les
+            # coordonnées de ce lead.
+            log_lead_access(artisan.id, lead.id)
         else:
             logger.warning(
                 "Lead %s attribué à l'artisan %s mais filtré (statut=%s)",
                 lead.id, artisan.id, lead.statut,
             )
+
+    if purchased:
+        try:
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.warning("Impossible d'enregistrer les logs d'accès : %s", exc)
 
     return jsonify({
         "success": True,
@@ -1458,6 +1490,18 @@ def artisan_purchases():
         lead for lead in purchased_all
         if artisan_can_access_lead_contact(artisan, lead)
     ]
+
+    # Traçabilité : on note chaque consultation de coordonnées
+    # via cette route.
+    for lead in purchased:
+        log_lead_access(artisan.id, lead.id)
+
+    if purchased:
+        try:
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.warning("Impossible d'enregistrer les logs d'accès : %s", exc)
 
     subscription = {
         "active": bool(getattr(artisan, "subscription_active", False)),
@@ -2159,6 +2203,18 @@ def stripe_webhook():
                         lead_id_int, artisan_id_int,
                     )
                     return jsonify({"received": True})
+
+                # Traçabilité : on note l'achat comme un accès aux
+                # coordonnées du lead (Option C : consultation + achat).
+                try:
+                    log_lead_access(artisan_id_int, lead_id_int)
+                    db.session.commit()
+                except Exception as exc:
+                    db.session.rollback()
+                    logger.warning(
+                        "Impossible de tracer l'achat artisan=%s lead=%s : %s",
+                        artisan_id_int, lead_id_int, exc,
+                    )
 
                 message = (
                     f"✅ *BâtiSwift* — Lead acheté !\n\n"
