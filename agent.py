@@ -12,11 +12,13 @@ import json
 import math
 import secrets
 import logging
+import hmac
+import hashlib
 from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
 
 import requests
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -122,6 +124,14 @@ def add_cors_headers(response):
 def admin_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes admin."""
     return ("", 204)
+
+
+@app.route("/api/artisan/stripe/connect", methods=["OPTIONS"])
+@app.route("/api/artisan/stripe/connect/refresh", methods=["OPTIONS"])
+@app.route("/api/artisan/stripe/status", methods=["OPTIONS"])
+def stripe_preflight():
+    """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe."""
+    return ("", 204)  
 
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
@@ -2126,6 +2136,206 @@ def stripe_portal():
     except Exception as exc:
         logger.exception("Erreur portail Stripe: %s", exc)
         return jsonify({"error": "Impossible d'ouvrir le portail Stripe."}), 502
+
+# ============================================================
+# STRIPE CONNECT — ONBOARDING ARTISAN
+# ============================================================
+# Stripe Connect Express : l'artisan remplit un formulaire hébergé
+# par Stripe (IBAN, identité, etc.). BâtiSwift ne stocke que
+# l'identifiant de compte et le statut.
+STRIPE_CONNECT_COUNTRY = os.environ.get("STRIPE_CONNECT_COUNTRY", "FR")
+
+
+def _sign_refresh_token(artisan_id):
+    """Signe un token HMAC pour l'URL de refresh.
+
+    Stripe revient en GET sans header Authorization : on ne peut pas
+    utiliser le JWT habituel. On signe donc un token court qui contient
+    l'artisan_id et qu'on peut vérifier en retour.
+    """
+    msg = str(artisan_id).encode()
+    sig = hmac.new(JWT_SECRET.encode(), msg, hashlib.sha256).hexdigest()
+    return f"{artisan_id}.{sig}"
+
+
+def _verify_refresh_token(token):
+    """Vérifie un token de refresh. Retourne l'artisan_id ou None."""
+    try:
+        parts = (token or "").split(".")
+        if len(parts) != 2:
+            return None
+        artisan_id_str, sig = parts
+        expected = hmac.new(
+            JWT_SECRET.encode(),
+            artisan_id_str.encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        return int(artisan_id_str)
+    except Exception:
+        return None
+
+
+def _create_express_account(artisan):
+    """Crée un compte Stripe Express pour l'artisan et le stocke en base."""
+    account = stripe.Account.create(
+        type="express",
+        country=STRIPE_CONNECT_COUNTRY,
+        email=artisan.email,
+        capabilities={
+            "card_payments": {"requested": True},
+            "transfers": {"requested": True},
+        },
+        business_type="individual",
+        metadata={"artisan_id": str(artisan.id)},
+    )
+    artisan.stripe_account_id = account.id
+    artisan.stripe_account_status = "pending"
+    db.session.commit()
+    return account
+
+
+def _create_account_link(artisan):
+    """Génère un lien d'onboarding Stripe pour l'artisan."""
+    refresh_token = _sign_refresh_token(artisan.id)
+    link = stripe.AccountLink.create(
+        account=artisan.stripe_account_id,
+        refresh_url=(
+            f"{BACKEND_URL}/api/artisan/stripe/connect/refresh"
+            f"?token={refresh_token}"
+        ),
+        return_url=f"{FRONTEND_URL}/stripe.html?stripe=success",
+        type="account_onboarding",
+    )
+    return link.url
+
+
+def _compute_stripe_status(account):
+    """Calcule le statut BâtiSwift à partir de l'objet Stripe Account."""
+    if not account.get("details_submitted"):
+        return "pending"
+    if account.get("charges_enabled") and account.get("payouts_enabled"):
+        return "verified"
+    if account.get("requirements", {}).get("disabled_reason"):
+        return "restricted"
+    return "pending"
+
+
+@app.route("/api/artisan/stripe/connect", methods=["POST"])
+@require_artisan
+def stripe_connect():
+    """Crée le compte Stripe Express de l'artisan (si pas déjà créé)
+    et renvoie l'URL d'onboarding à ouvrir dans le navigateur."""
+    if not stripe.api_key:
+        return jsonify({"error": "Stripe n'est pas configuré."}), 503
+
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    try:
+        if not artisan.stripe_account_id:
+            _create_express_account(artisan)
+
+        url = _create_account_link(artisan)
+        return jsonify({
+            "success": True,
+            "onboarding_url": url,
+            "status": artisan.stripe_account_status or "pending",
+        })
+    except stripe.error.StripeError as exc:
+        logger.exception("Erreur Stripe Connect artisan %s: %s", artisan.id, exc)
+        return jsonify({"error": f"Erreur Stripe : {str(exc)}"}), 502
+    except Exception as exc:
+        logger.exception(
+            "Erreur inattendue Stripe Connect artisan %s: %s",
+            artisan.id, exc,
+        )
+        return jsonify({"error": "Impossible de créer le compte Stripe."}), 500
+
+
+@app.route("/api/artisan/stripe/connect/refresh", methods=["GET"])
+def stripe_connect_refresh():
+    """Stripe redirige ici quand le lien d'onboarding a expiré.
+
+    On régénère un lien et on redirige automatiquement l'artisan
+    vers Stripe. Il ne voit rien, l'expérience est fluide.
+    """
+    token = request.args.get("token", "")
+    artisan_id = _verify_refresh_token(token)
+    if not artisan_id:
+        return jsonify({"error": "Lien invalide."}), 400
+
+    artisan = db.session.get(Artisan, artisan_id)
+    if not artisan or not artisan.stripe_account_id:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    try:
+        url = _create_account_link(artisan)
+        return redirect(url)
+    except Exception as exc:
+        logger.exception(
+            "Erreur régénération lien onboarding artisan %s: %s",
+            artisan.id, exc,
+        )
+        return jsonify({"error": "Impossible de régénérer le lien."}), 502
+
+
+@app.route("/api/artisan/stripe/status", methods=["GET"])
+@require_artisan
+def stripe_status():
+    """Renvoie le statut Stripe Connect de l'artisan connecté.
+
+    On interroge Stripe en live pour être sûr d'avoir l'état réel,
+    puis on synchronise la base si le statut a changé.
+    """
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    if not artisan.stripe_account_id:
+        return jsonify({
+            "success": True,
+            "status": "not_created",
+            "account_id": None,
+            "charges_enabled": False,
+            "payouts_enabled": False,
+            "details_submitted": False,
+        })
+
+    try:
+        account = stripe.Account.retrieve(artisan.stripe_account_id)
+        status = _compute_stripe_status(account)
+
+        if artisan.stripe_account_status != status:
+            artisan.stripe_account_status = status
+            db.session.commit()
+
+        return jsonify({
+            "success": True,
+            "status": status,
+            "account_id": artisan.stripe_account_id,
+            "charges_enabled": bool(account.get("charges_enabled")),
+            "payouts_enabled": bool(account.get("payouts_enabled")),
+            "details_submitted": bool(account.get("details_submitted")),
+        })
+    except stripe.error.StripeError as exc:
+        logger.warning(
+            "Impossible de récupérer le compte Stripe artisan %s: %s",
+            artisan.id, exc,
+        )
+        return jsonify({
+            "success": True,
+            "status": artisan.stripe_account_status or "not_created",
+            "account_id": artisan.stripe_account_id,
+        })
+    except Exception as exc:
+        logger.exception(
+            "Erreur inattendue stripe_status artisan %s: %s",
+            artisan.id, exc,
+        )
+        return jsonify({"error": "Erreur interne."}), 500
 
 # ============================================================
 # WEBHOOK STRIPE
