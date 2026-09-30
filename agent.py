@@ -131,8 +131,7 @@ def admin_preflight():
 @app.route("/api/artisan/stripe/status", methods=["OPTIONS"])
 def stripe_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe."""
-    return ("", 204)  
-
+    return ("", 204)    
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
 init_db(app)
@@ -2178,18 +2177,30 @@ def _verify_refresh_token(token):
 
 
 def _create_express_account(artisan):
-    """Crée un compte Stripe Express pour l'artisan et le stocke en base."""
-    account = stripe.Account.create(
-        type="express",
-        country=STRIPE_CONNECT_COUNTRY,
-        email=artisan.email,
-        capabilities={
-            "card_payments": {"requested": True},
-            "transfers": {"requested": True},
+    """Crée un compte Stripe Connect Express (API v2) pour l'artisan."""
+    account = stripe.v2.core.accounts.create({
+        "contact_email": artisan.email,
+        "display_name": artisan.nom,
+        "identity": {
+            "country": STRIPE_CONNECT_COUNTRY,
+            "entity_type": "individual",
         },
-        business_type="individual",
-        metadata={"artisan_id": str(artisan.id)},
-    )
+        "dashboard": "express",
+        "defaults": {
+            "responsibilities": {
+                "fees_collector": "application",
+                "losses_collector": "application",
+            }
+        },
+        "configuration": {
+            "recipient": {
+                "capabilities": {
+                    "stripe_transfers": {"requested": True}
+                }
+            }
+        },
+        "metadata": {"artisan_id": str(artisan.id)},
+    })
     artisan.stripe_account_id = account.id
     artisan.stripe_account_status = "pending"
     db.session.commit()
@@ -2197,17 +2208,22 @@ def _create_express_account(artisan):
 
 
 def _create_account_link(artisan):
-    """Génère un lien d'onboarding Stripe pour l'artisan."""
+    """Génère un lien d'onboarding Stripe (API v2) pour l'artisan."""
     refresh_token = _sign_refresh_token(artisan.id)
-    link = stripe.AccountLink.create(
-        account=artisan.stripe_account_id,
-        refresh_url=(
-            f"{BACKEND_URL}/api/artisan/stripe/connect/refresh"
-            f"?token={refresh_token}"
-        ),
-        return_url=f"{FRONTEND_URL}/stripe.html?stripe=success",
-        type="account_onboarding",
-    )
+    link = stripe.v2.core.account_links.create({
+        "account": artisan.stripe_account_id,
+        "use_case": {
+            "type": "account_onboarding",
+            "account_onboarding": {
+                "configurations": ["recipient"],
+                "refresh_url": (
+                    f"{BACKEND_URL}/api/artisan/stripe/connect/refresh"
+                    f"?token={refresh_token}"
+                ),
+                "return_url": f"{FRONTEND_URL}/stripe.html?stripe=success",
+            }
+        }
+    })
     return link.url
 
 
@@ -2285,11 +2301,7 @@ def stripe_connect_refresh():
 @app.route("/api/artisan/stripe/status", methods=["GET"])
 @require_artisan
 def stripe_status():
-    """Renvoie le statut Stripe Connect de l'artisan connecté.
-
-    On interroge Stripe en live pour être sûr d'avoir l'état réel,
-    puis on synchronise la base si le statut a changé.
-    """
+    """Renvoie le statut Stripe Connect de l'artisan connecté (API v2)."""
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
@@ -2305,8 +2317,24 @@ def stripe_status():
         })
 
     try:
-        account = stripe.Account.retrieve(artisan.stripe_account_id)
-        status = _compute_stripe_status(account)
+        account = stripe.v2.core.accounts.retrieve(artisan.stripe_account_id)
+
+        # En v2, le statut se lit via les configurations et les exigences
+        recipient_config = account.get("configuration", {}).get("recipient", {})
+        capabilities = recipient_config.get("capabilities", {})
+        requirements = account.get("requirements", {})
+
+        transfers_enabled = capabilities.get("stripe_transfers", {}).get("status") == "active"
+        details_submitted = requirements.get("summary", {}).get("minimum_deadline", {}).get("status") == "passed"
+
+        if transfers_enabled:
+            status = "verified"
+        elif details_submitted:
+            status = "pending"
+        elif requirements.get("disabled_reason"):
+            status = "restricted"
+        else:
+            status = "pending"
 
         if artisan.stripe_account_status != status:
             artisan.stripe_account_status = status
@@ -2316,25 +2344,19 @@ def stripe_status():
             "success": True,
             "status": status,
             "account_id": artisan.stripe_account_id,
-            "charges_enabled": bool(account.get("charges_enabled")),
-            "payouts_enabled": bool(account.get("payouts_enabled")),
-            "details_submitted": bool(account.get("details_submitted")),
+            "charges_enabled": transfers_enabled,
+            "payouts_enabled": transfers_enabled,
+            "details_submitted": details_submitted,
         })
     except stripe.error.StripeError as exc:
-        logger.warning(
-            "Impossible de récupérer le compte Stripe artisan %s: %s",
-            artisan.id, exc,
-        )
+        logger.warning("Impossible de récupérer le compte Stripe artisan %s: %s", artisan.id, exc)
         return jsonify({
             "success": True,
             "status": artisan.stripe_account_status or "not_created",
             "account_id": artisan.stripe_account_id,
         })
     except Exception as exc:
-        logger.exception(
-            "Erreur inattendue stripe_status artisan %s: %s",
-            artisan.id, exc,
-        )
+        logger.exception("Erreur inattendue stripe_status artisan %s: %s", artisan.id, exc)
         return jsonify({"error": "Erreur interne."}), 500
 
 # ============================================================
