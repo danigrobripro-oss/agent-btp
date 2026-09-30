@@ -121,6 +121,9 @@ def add_cors_headers(response):
 @app.route("/api/admin/leads", methods=["OPTIONS"])
 @app.route("/api/admin/artisans", methods=["OPTIONS"])
 @app.route("/api/admin/capacity", methods=["OPTIONS"])
+@app.route("/api/admin/stripe/overview", methods=["OPTIONS"])
+@app.route("/api/admin/stripe/payments", methods=["OPTIONS"])
+@app.route("/api/admin/stripe/subscriptions", methods=["OPTIONS"])
 def admin_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes admin."""
     return ("", 204)
@@ -2680,26 +2683,161 @@ def get_render_service_info():
         return {"configured": True, "error": "Requête API Render échouée."}
 
 
-@app.route("/api/admin/capacity", methods=["GET"])
-@require_admin
-def admin_capacity():
-    artisan_count = Artisan.query.filter_by(role="artisan").count()
-    db_size_mb = get_database_size_mb()
+# ============================================================
+# ADMIN — STRIPE FINANCE (performances BâtiSwift)
+# ============================================================
 
-    return jsonify({
-        "artisans": {
-            "used": artisan_count,
-            "limit": ARTISAN_LIMIT,
-            "percent": round(100 * artisan_count / ARTISAN_LIMIT, 1) if ARTISAN_LIMIT else None,
-        },
-        "database": {
-            "used_mb": db_size_mb,
-            "limit_mb": DB_SIZE_LIMIT_MB,
-            "percent": round(100 * db_size_mb / DB_SIZE_LIMIT_MB, 1) if db_size_mb is not None else None,
-            "available": db_size_mb is not None,
-        },
-        "render_service": get_render_service_info(),
-    })
+@app.route("/api/admin/stripe/overview", methods=["GET"])
+@require_admin
+def admin_stripe_overview():
+    """KPI financiers du compte Stripe BâtiSwift."""
+    if not stripe.api_key:
+        return jsonify({"error": "Stripe n'est pas configuré."}), 503
+
+    try:
+        # Solde disponible
+        balance = stripe.Balance.retrieve()
+        available_cents = sum(
+            b["amount"] for b in balance.get("available", []) if b["currency"] == "eur"
+        )
+        pending_cents = sum(
+            b["amount"] for b in balance.get("pending", []) if b["currency"] == "eur"
+        )
+
+        # Paiements des 30 derniers jours
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        thirty_days_ago = now_ts - (30 * 86400)
+
+        pi_30d = stripe.PaymentIntent.list(created={"gte": thirty_days_ago}, limit=100)
+        ca_30d = 0
+        daily = {}
+        for pi in pi_30d.auto_paging_iter():
+            if pi.status != "succeeded":
+                continue
+            ca_30d += pi.amount
+            day = datetime.fromtimestamp(pi.created, tz=timezone.utc).strftime("%Y-%m-%d")
+            daily[day] = daily.get(day, 0) + pi.amount
+
+        # Paiements totaux (limité aux 500 plus récents pour perf)
+        pi_all = stripe.PaymentIntent.list(limit=100)
+        ca_total = 0
+        nb_transactions = 0
+        for pi in pi_all.auto_paging_iter():
+            if pi.status != "succeeded":
+                continue
+            ca_total += pi.amount
+            nb_transactions += 1
+            if nb_transactions >= 500:
+                break
+
+        # Abonnements actifs → MRR
+        subs = stripe.Subscription.list(status="active", limit=100)
+        mrr_cents = 0
+        nb_subs = 0
+        for sub in subs.auto_paging_iter():
+            nb_subs += 1
+            for item in sub.get("items", {}).get("data", []):
+                price = item.get("price", {})
+                amount = price.get("unit_amount") or 0
+                rec = price.get("recurring")
+                if rec:
+                    if rec.get("interval") == "month":
+                        mrr_cents += amount
+                    elif rec.get("interval") == "year":
+                        mrr_cents += int(amount / 12)
+
+        return jsonify({
+            "success": True,
+            "balance": {
+                "available_eur": round(available_cents / 100, 2),
+                "pending_eur": round(pending_cents / 100, 2),
+            },
+            "revenue": {
+                "ca_total_eur": round(ca_total / 100, 2),
+                "ca_30d_eur": round(ca_30d / 100, 2),
+                "mrr_eur": round(mrr_cents / 100, 2),
+                "nb_transactions": nb_transactions,
+                "nb_subscriptions_actives": nb_subs,
+            },
+            "daily_30d": [
+                {"date": d, "amount_eur": round(v / 100, 2)}
+                for d, v in sorted(daily.items())
+            ],
+            "mode": "test" if stripe.api_key.startswith("sk_test_") else "live",
+        })
+
+    except stripe.error.StripeError as exc:
+        logger.exception("Erreur Stripe overview: %s", exc)
+        return jsonify({"error": f"Erreur Stripe : {str(exc)}"}), 502
+
+
+@app.route("/api/admin/stripe/payments", methods=["GET"])
+@require_admin
+def admin_stripe_payments():
+    """Derniers paiements Stripe."""
+    if not stripe.api_key:
+        return jsonify({"error": "Stripe n'est pas configuré."}), 503
+
+    try:
+        limit = request.args.get("limit", type=int, default=20)
+        limit = max(1, min(limit, 100))
+
+        pis = stripe.PaymentIntent.list(limit=limit)
+        items = []
+        for pi in pis.auto_paging_iter():
+            items.append({
+                "id": pi.id,
+                "amount_eur": round(pi.amount / 100, 2),
+                "currency": pi.currency,
+                "status": pi.status,
+                "description": pi.description or "",
+                "created": datetime.fromtimestamp(pi.created, tz=timezone.utc).isoformat(),
+                "metadata": dict(pi.metadata) if pi.get("metadata") else {},
+            })
+            if len(items) >= limit:
+                break
+
+        return jsonify({"success": True, "payments": items})
+    except stripe.error.StripeError as exc:
+        logger.exception("Erreur Stripe payments: %s", exc)
+        return jsonify({"error": f"Erreur Stripe : {str(exc)}"}), 502
+
+
+@app.route("/api/admin/stripe/subscriptions", methods=["GET"])
+@require_admin
+def admin_stripe_subscriptions():
+    """Abonnements Pro (actifs et récents)."""
+    if not stripe.api_key:
+        return jsonify({"error": "Stripe n'est pas configuré."}), 503
+
+    try:
+        subs = stripe.Subscription.list(status="all", limit=50)
+        items = []
+        for sub in subs.auto_paging_iter():
+            try:
+                amount_cents = sub["items"]["data"][0]["price"]["unit_amount"] or 0
+            except (KeyError, IndexError, TypeError):
+                amount_cents = 0
+
+            items.append({
+                "id": sub.id,
+                "status": sub.status,
+                "customer": sub.get("customer"),
+                "amount_eur": round(amount_cents / 100, 2),
+                "created": datetime.fromtimestamp(sub.created, tz=timezone.utc).isoformat(),
+                "current_period_end": (
+                    datetime.fromtimestamp(sub.current_period_end, tz=timezone.utc).isoformat()
+                    if sub.get("current_period_end") else None
+                ),
+                "cancel_at_period_end": sub.get("cancel_at_period_end", False),
+            })
+            if len(items) >= 50:
+                break
+
+        return jsonify({"success": True, "subscriptions": items})
+    except stripe.error.StripeError as exc:
+        logger.exception("Erreur Stripe subscriptions: %s", exc)
+        return jsonify({"error": f"Erreur Stripe : {str(exc)}"}), 502
 
 # ============================================================
 # MOT DE PASSE
