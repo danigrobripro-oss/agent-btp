@@ -154,7 +154,8 @@ init_db(app)
 # ============================================================
 # DIAGNOSTIC MOTEUR SQLALCHEMY
 # ============================================================
-logger.info("🔎 Moteur SQLAlchemy utilisé : %s", db.engine.dialect.name)
+with app.app_context():
+    logger.info("🔎 Moteur SQLAlchemy utilisé : %s", db.engine.dialect.name)
 
 # ============================================================
 # JWT
