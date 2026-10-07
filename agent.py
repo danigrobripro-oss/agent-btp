@@ -51,6 +51,18 @@ app.config.update(
     SQLALCHEMY_DATABASE_URI=os.environ.get("DATABASE_URL", "sqlite:///batiswift.db"),
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
 )
+
+# ============================================================
+# DIAGNOSTIC DATABASE_URL (non sensible)
+# ============================================================
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+logger.info("🔎 DATABASE_URL présente : %s", "OUI" if DATABASE_URL else "NON")
+if DATABASE_URL:
+    # On log seulement le schéma (postgresql://, postgres://, sqlite:///, etc.)
+    # sans jamais exposer le mot de passe ou l'hôte complet
+    scheme = DATABASE_URL.split("://", 1)[0]
+    logger.info("🔎 Schéma DATABASE_URL : %s", scheme)
+
 # ============================================================
 # RATE LIMITING (protection des routes publiques)
 # ============================================================
@@ -138,6 +150,11 @@ def stripe_preflight():
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
 init_db(app)
+
+# ============================================================
+# DIAGNOSTIC MOTEUR SQLALCHEMY
+# ============================================================
+logger.info("🔎 Moteur SQLAlchemy utilisé : %s", db.engine.dialect.name)
 
 # ============================================================
 # JWT
