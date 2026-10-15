@@ -1375,6 +1375,7 @@ def _process_client_request(data):
     if complete and ville:
         lat, lon = geocode_ville(ville)
         lead = Lead(
+            client_id=data.get("_client_id"),
             client_nom=str(data.get("nom", "Anonyme")).strip() or "Anonyme",
             client_telephone=str(data.get("telephone", qualification.get("contact", ""))).strip(),
             client_ville=ville,
@@ -1422,7 +1423,30 @@ def _process_client_request(data):
 @limiter.limit("10 per hour")
 def client_request():
     data = request.get_json(silent=True) or {}
+    # Associe la demande au compte connecté si un JWT valide est fourni.
+    # La valeur provient du JWT signé, jamais d'un client_id envoyé dans le JSON.
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        try:
+            payload = jwt.decode(auth[7:].strip(), JWT_SECRET, algorithms=["HS256"])
+            account_id = payload.get("sub")
+            if account_id is not None:
+                data["_client_id"] = int(account_id)
+        except (jwt.InvalidTokenError, TypeError, ValueError):
+            pass  # les demandes publiques restent possibles sans compte valide
     return _process_client_request(data)
+
+
+@app.route("/api/client/leads", methods=["GET"])
+@require_auth
+def client_leads():
+    """Retourne uniquement les demandes créées depuis le compte authentifié."""
+    account = db.session.get(Artisan, request.artisan_id)
+    if not account:
+        return jsonify({"error": "Compte introuvable."}), 404
+    leads = (Lead.query.filter_by(client_id=account.id)
+             .order_by(Lead.date_creation.desc()).all())
+    return jsonify({"leads": [lead.to_dict() for lead in leads], "total": len(leads)})
 
 # ============================================================
 # LEADS
