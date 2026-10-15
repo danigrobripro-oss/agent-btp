@@ -157,6 +157,7 @@ class Lead(db.Model):
     )
 
     id                = db.Column(db.Integer, primary_key=True)
+    client_id         = db.Column(db.Integer, nullable=True, index=True)  # compte client ayant créé la demande
     client_nom        = db.Column(db.String(100), default='Anonyme')
     client_telephone  = db.Column(db.String(20), default='')
     client_ville      = db.Column(db.String(100), default='')
@@ -204,6 +205,7 @@ class Lead(db.Model):
     def to_dict(self, include_contact=False) -> dict:
         base = {
             'id':             self.id,
+            'client_id':      self.client_id,
             'client_ville':   self.client_ville,
             'description':    self.description,
             'type_travaux':   self.type_travaux,
