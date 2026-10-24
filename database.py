@@ -85,6 +85,16 @@ class Artisan(db.Model):
     # ─── RELATION AVIS ──────────────────────────────────────
     avis = db.relationship('Avis', backref='artisan', lazy=True, cascade='all, delete-orphan')
 
+    # ─── SOUSCRIPTIONS AUX MODULES IA (BâtiSwift AI) ─────────
+    ai_subscriptions = db.relationship('ArtisanAISubscription', backref='artisan', lazy=True, cascade='all, delete-orphan')
+
+    def has_ai_module(self, module_id: str) -> bool:
+        """Vérifie si l'artisan dispose d'un accès actif au module IA spécifié."""
+        for sub in getattr(self, 'ai_subscriptions', []):
+            if sub.module_id == module_id and sub.is_active():
+                return True
+        return False
+
     def set_password(self, password: str):
         self.password_hash = generate_password_hash(password)
 
@@ -283,6 +293,57 @@ class LeadAccessLog(db.Model):
             'artisan_id': self.artisan_id,
             'lead_id': self.lead_id,
             'accessed_at': self.accessed_at.isoformat() if self.accessed_at else None,
+        }
+
+
+# ─── TABLE SOUSCRIPTIONS MODULES IA (BÂTISWIFT AI) ───────────
+class ArtisanAISubscription(db.Model):
+    """Abonnement individuel d'un artisan à un module BâtiSwift AI.
+    Permet la vente granulaire à la carte des 5 modules sans forcer
+    un abonnement global et sans interférer avec les achats de leads.
+    """
+    __tablename__ = 'artisan_ai_subscriptions'
+
+    __table_args__ = (
+        db.Index('idx_ai_sub_artisan_module', 'artisan_id', 'module_id'),
+        db.Index('idx_ai_sub_stripe', 'stripe_subscription_id'),
+        db.Index('idx_ai_sub_status', 'status'),
+    )
+
+    id                     = db.Column(db.Integer, primary_key=True)
+    artisan_id             = db.Column(db.Integer, db.ForeignKey('artisans.id'), nullable=False, index=True)
+    module_id              = db.Column(db.String(50), nullable=False)  # 'qualification', 'chantier', 'achats', 'travaux_sup', 'coordination'
+    status                 = db.Column(db.String(30), default='active', nullable=False)  # 'active', 'past_due', 'canceled', 'unpaid'
+    stripe_subscription_id = db.Column(db.String(200), nullable=True)
+    stripe_customer_id     = db.Column(db.String(200), nullable=True)
+    stripe_price_id        = db.Column(db.String(200), nullable=True)
+    auto_renew             = db.Column(db.Boolean, default=True)
+    date_debut             = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    date_fin               = db.Column(db.DateTime, nullable=True)
+    created_at             = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    updated_at             = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    settings               = db.Column(db.Text, default='{}')
+
+    def is_active(self) -> bool:
+        if self.status != 'active':
+            return False
+        if self.date_fin and self.date_fin < datetime.utcnow():
+            return False
+        return True
+
+    def to_dict(self) -> dict:
+        return {
+            'id': self.id,
+            'artisan_id': self.artisan_id,
+            'module_id': self.module_id,
+            'status': self.status,
+            'is_active': self.is_active(),
+            'stripe_subscription_id': self.stripe_subscription_id,
+            'stripe_price_id': self.stripe_price_id,
+            'auto_renew': self.auto_renew,
+            'date_debut': self.date_debut.isoformat() if self.date_debut else None,
+            'date_fin': self.date_fin.isoformat() if self.date_fin else None,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
         }
 
 
