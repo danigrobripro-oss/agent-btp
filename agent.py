@@ -31,7 +31,8 @@ import jwt
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from database import db, Artisan, Lead, Avis, LeadAccessLog, init_db
+from database import db, Artisan, Lead, Avis, LeadAccessLog, ArtisanAISubscription, init_db
+from ai_routes import init_ai_blueprint, ai_bp
 
 load_dotenv()
 
@@ -218,6 +219,12 @@ def require_artisan(f):
         return f(*args, **kwargs)
 
     return decorated
+
+# ============================================================
+# BLUEPRINT BÂTISWIFT AI
+# ============================================================
+ai_blueprint = init_ai_blueprint(require_artisan)
+app.register_blueprint(ai_blueprint, url_prefix="/api/ai")
 
 
 def require_pro(f):
@@ -2510,6 +2517,36 @@ def stripe_webhook():
         elif event_type == "checkout.session.completed":
             session = obj
             metadata = session.get("metadata", {})
+
+            # ─── Cas A : Souscription à un module BâtiSwift AI ─────────
+            if metadata.get("type") == "ai_module" or metadata.get("module_id"):
+                module_id = metadata.get("module_id")
+                artisan_id = metadata.get("artisan_id") or session.get("client_reference_id")
+                if module_id and artisan_id:
+                    try:
+                        artisan_id_int = int(artisan_id)
+                        sub = ArtisanAISubscription.query.filter_by(
+                            artisan_id=artisan_id_int,
+                            module_id=module_id
+                        ).first()
+                        if not sub:
+                            sub = ArtisanAISubscription(
+                                artisan_id=artisan_id_int,
+                                module_id=module_id
+                            )
+                            db.session.add(sub)
+                        sub.status = "active"
+                        sub.stripe_subscription_id = session.get("subscription")
+                        sub.stripe_customer_id = session.get("customer")
+                        sub.date_debut = datetime.utcnow()
+                        db.session.commit()
+                        logger.info("Module IA '%s' activé avec succès pour artisan_id=%s", module_id, artisan_id_int)
+                    except Exception as exc:
+                        db.session.rollback()
+                        logger.exception("Erreur enregistrement souscription IA artisan=%s: %s", artisan_id, exc)
+                return jsonify({"received": True})
+
+            # ─── Cas B : Abonnement BâtiSwift Pro marketplace classique ─
             artisan_id = metadata.get("artisan_id") or session.get("client_reference_id")
             if artisan_id:
                 artisan = db.session.get(Artisan, int(artisan_id))
@@ -2528,6 +2565,18 @@ def stripe_webhook():
 
         elif event_type in ("customer.subscription.deleted", "customer.subscription.paused"):
             subscription = obj
+            sub_id = subscription.get("id")
+
+            # 1. Vérification si abonnement d'un module IA
+            ai_sub = ArtisanAISubscription.query.filter_by(stripe_subscription_id=sub_id).first() if sub_id else None
+            if ai_sub:
+                ai_sub.status = "canceled"
+                ai_sub.date_fin = datetime.utcnow()
+                db.session.commit()
+                logger.info("Module IA '%s' résilié pour artisan_id=%s", ai_sub.module_id, ai_sub.artisan_id)
+                return jsonify({"received": True})
+
+            # 2. Sinon, abonnement marketplace
             customer_id = subscription.get("customer")
             artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
             if artisan:
@@ -2537,11 +2586,30 @@ def stripe_webhook():
 
         elif event_type == "invoice.payment_failed":
             invoice = obj
+            sub_id = invoice.get("subscription")
+
+            ai_sub = ArtisanAISubscription.query.filter_by(stripe_subscription_id=sub_id).first() if sub_id else None
+            if ai_sub:
+                ai_sub.status = "past_due"
+                db.session.commit()
+                logger.warning("Paiement échoué sur module IA '%s' (artisan_id=%s)", ai_sub.module_id, ai_sub.artisan_id)
+                return jsonify({"received": True})
+
             customer_id = invoice.get("customer")
             artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
             if artisan:
                 artisan.subscription_active = False
                 db.session.commit()
+
+        elif event_type == "invoice.payment_succeeded":
+            invoice = obj
+            sub_id = invoice.get("subscription")
+            if sub_id:
+                ai_sub = ArtisanAISubscription.query.filter_by(stripe_subscription_id=sub_id).first()
+                if ai_sub:
+                    ai_sub.status = "active"
+                    db.session.commit()
+                    logger.info("Renouvellement réussi sur module IA '%s' (artisan_id=%s)", ai_sub.module_id, ai_sub.artisan_id)
 
     except Exception as exc:
         db.session.rollback()
@@ -2687,8 +2755,12 @@ def admin_stats():
     })
 
 
-ARTISAN_LIMIT = int(os.environ.get("ARTISAN_LIMIT", "500"))
-DB_SIZE_LIMIT_MB = int(os.environ.get("DB_SIZE_LIMIT_MB", "1024"))
+def _safe_int_env(key, default):
+    val = os.environ.get(key, "").strip()
+    return int(val) if val.isdigit() else default
+
+ARTISAN_LIMIT = _safe_int_env("ARTISAN_LIMIT", 500)
+DB_SIZE_LIMIT_MB = _safe_int_env("DB_SIZE_LIMIT_MB", 1024)
 RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "")
 RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "")
 
