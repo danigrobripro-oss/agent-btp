@@ -2420,16 +2420,25 @@ def stripe_webhook():
     signature = request.headers.get("Stripe-Signature", "")
     webhook_secret = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 
+    # Sécurité : ne jamais accepter un webhook Stripe sans secret de signature,
+    # quel que soit FLASK_ENV (Render ne définit pas toujours cette variable).
+    if not webhook_secret:
+        logger.critical(
+            "STRIPE_WEBHOOK_SECRET manquant : webhook Stripe refusé par sécurité."
+        )
+        return jsonify({"error": "Configuration webhook Stripe indisponible."}), 500
+
     try:
-        if webhook_secret:
-            event = stripe.Webhook.construct_event(payload, signature, webhook_secret)
-        else:
-            if os.environ.get("FLASK_ENV", "development") == "production":
-                return jsonify({"error": "STRIPE_WEBHOOK_SECRET manquant."}), 500
-            event = stripe.Event.construct_from(json.loads(payload), stripe.api_key)
-    except Exception as exc:
-        logger.error("Webhook Stripe invalide: %s", exc)
+        if not signature:
+            logger.warning("Webhook Stripe reçu sans en-tête Stripe-Signature.")
+            return jsonify({"error": "Signature Stripe manquante."}), 400
+        event = stripe.Webhook.construct_event(payload, signature, webhook_secret)
+    except (ValueError, stripe.error.SignatureVerificationError) as exc:
+        logger.warning("Signature ou payload webhook Stripe invalide : %s", exc)
         return jsonify({"error": "Webhook Stripe invalide."}), 400
+    except Exception:
+        logger.exception("Erreur inattendue lors de la validation du webhook Stripe.")
+        return jsonify({"error": "Impossible de valider le webhook Stripe."}), 400
 
     event_type = event["type"]
     obj = event["data"]["object"]
@@ -2519,31 +2528,56 @@ def stripe_webhook():
             metadata = session.get("metadata", {})
 
             # ─── Cas A : Souscription à un module BâtiSwift AI ─────────
-            if metadata.get("type") == "ai_module" or metadata.get("module_id"):
+            # Toute session explicitement marquée ai_module reste dans cette
+            # branche, même si ses métadonnées sont incomplètes : elle ne doit
+            # jamais être interprétée comme un abonnement marketplace.
+            if metadata.get("type") == "ai_module":
                 module_id = metadata.get("module_id")
                 artisan_id = metadata.get("artisan_id") or session.get("client_reference_id")
-                if module_id and artisan_id:
-                    try:
-                        artisan_id_int = int(artisan_id)
-                        sub = ArtisanAISubscription.query.filter_by(
+                allowed_modules = {
+                    "qualification", "chantier", "achats",
+                    "travaux_sup", "coordination",
+                }
+
+                if module_id not in allowed_modules or not artisan_id:
+                    logger.error(
+                        "Session Checkout ai_module malformée (session=%s, module_id=%r, artisan_id_present=%s).",
+                        session.get("id"), module_id, bool(artisan_id),
+                    )
+                    # Accuser réception pour éviter une boucle de retries,
+                    # mais ne rien activer et surtout ne pas tomber dans le
+                    # traitement des abonnements marketplace ci-dessous.
+                    return jsonify({"received": True})
+
+                try:
+                    artisan_id_int = int(artisan_id)
+                    sub = ArtisanAISubscription.query.filter_by(
+                        artisan_id=artisan_id_int,
+                        module_id=module_id,
+                    ).first()
+                    if not sub:
+                        sub = ArtisanAISubscription(
                             artisan_id=artisan_id_int,
-                            module_id=module_id
-                        ).first()
-                        if not sub:
-                            sub = ArtisanAISubscription(
-                                artisan_id=artisan_id_int,
-                                module_id=module_id
-                            )
-                            db.session.add(sub)
-                        sub.status = "active"
-                        sub.stripe_subscription_id = session.get("subscription")
-                        sub.stripe_customer_id = session.get("customer")
-                        sub.date_debut = datetime.utcnow()
-                        db.session.commit()
-                        logger.info("Module IA '%s' activé avec succès pour artisan_id=%s", module_id, artisan_id_int)
-                    except Exception as exc:
-                        db.session.rollback()
-                        logger.exception("Erreur enregistrement souscription IA artisan=%s: %s", artisan_id, exc)
+                            module_id=module_id,
+                        )
+                        db.session.add(sub)
+                    sub.status = "active"
+                    sub.stripe_subscription_id = session.get("subscription")
+                    sub.stripe_customer_id = session.get("customer")
+                    sub.date_debut = datetime.utcnow()
+                    db.session.commit()
+                    logger.info(
+                        "Module IA '%s' activé avec succès pour artisan_id=%s",
+                        module_id, artisan_id_int,
+                    )
+                except Exception as exc:
+                    db.session.rollback()
+                    logger.exception(
+                        "Erreur enregistrement souscription IA artisan=%s: %s",
+                        artisan_id, exc,
+                    )
+                    return jsonify({"error": "Erreur lors de l'activation du module IA."}), 500
+
                 return jsonify({"received": True})
 
             # ─── Cas B : Abonnement BâtiSwift Pro marketplace classique ─
