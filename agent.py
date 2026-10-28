@@ -223,7 +223,12 @@ def require_artisan(f):
 # ============================================================
 # BLUEPRINT BÂTISWIFT AI
 # ============================================================
-ai_blueprint = init_ai_blueprint(require_artisan)
+# Les fonctions d'envoi sont résolues au moment de l'appel (elles sont définies plus bas dans ce fichier).
+ai_blueprint = init_ai_blueprint(require_artisan, services={
+    "send_sms": lambda to, msg: send_sms(to, msg),
+    "send_whatsapp": lambda to, msg: send_whatsapp(to, msg),
+    "send_email": lambda to, subject, html_content: send_brevo_email(to, subject, html_content),
+})
 app.register_blueprint(ai_blueprint, url_prefix="/api/ai")
 
 
@@ -2549,6 +2554,15 @@ def stripe_webhook():
                     # traitement des abonnements marketplace ci-dessous.
                     return jsonify({"received": True})
 
+                # Une session « terminée » n'est pas forcément payée : on n'active
+                # le module que si Stripe confirme l'encaissement.
+                if session.get("payment_status") not in ("paid", "no_payment_required"):
+                    logger.warning(
+                        "Session Checkout ai_module %s terminée sans paiement confirmé (payment_status=%r) : activation différée.",
+                        session.get("id"), session.get("payment_status"),
+                    )
+                    return jsonify({"received": True})
+
                 try:
                     artisan_id_int = int(artisan_id)
                     sub = ArtisanAISubscription.query.filter_by(
@@ -2565,6 +2579,10 @@ def stripe_webhook():
                     sub.stripe_subscription_id = session.get("subscription")
                     sub.stripe_customer_id = session.get("customer")
                     sub.date_debut = datetime.utcnow()
+                    # Réabonnement après une résiliation : sans cette remise à zéro,
+                    # l'ancienne date_fin (passée) bloquait l'accès malgré status='active'.
+                    sub.date_fin = None
+                    sub.auto_renew = True
                     db.session.commit()
                     logger.info(
                         "Module IA '%s' activé avec succès pour artisan_id=%s",
@@ -2610,6 +2628,11 @@ def stripe_webhook():
                 logger.info("Module IA '%s' résilié pour artisan_id=%s", ai_sub.module_id, ai_sub.artisan_id)
                 return jsonify({"received": True})
 
+            # Abonnement IA introuvable en base : ne surtout pas rétrograder le plan marketplace.
+            if (subscription.get("metadata") or {}).get("type") == "ai_module":
+                logger.warning("Abonnement IA %s supprimé côté Stripe mais absent de la base.", sub_id)
+                return jsonify({"received": True})
+
             # 2. Sinon, abonnement marketplace
             customer_id = subscription.get("customer")
             artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
@@ -2617,6 +2640,27 @@ def stripe_webhook():
                 artisan.subscription_active = False
                 artisan.plan = "free"
                 db.session.commit()
+
+        elif event_type == "customer.subscription.updated":
+            sub_id = obj.get("id")
+            ai_sub = ArtisanAISubscription.query.filter_by(stripe_subscription_id=sub_id).first() if sub_id else None
+            if ai_sub:
+                status_map = {
+                    "active": "active", "trialing": "active",
+                    "past_due": "past_due", "unpaid": "unpaid",
+                    "canceled": "canceled", "incomplete_expired": "canceled",
+                }
+                new_status = status_map.get(obj.get("status"))
+                if new_status:
+                    ai_sub.status = new_status
+                    if new_status == "active":
+                        ai_sub.date_fin = None
+                    elif new_status == "canceled" and not ai_sub.date_fin:
+                        ai_sub.date_fin = datetime.utcnow()
+                ai_sub.auto_renew = not bool(obj.get("cancel_at_period_end"))
+                db.session.commit()
+                logger.info("Abonnement IA '%s' synchronisé (stripe=%s, artisan_id=%s)",
+                            ai_sub.module_id, obj.get("status"), ai_sub.artisan_id)
 
         elif event_type == "invoice.payment_failed":
             invoice = obj
