@@ -188,6 +188,27 @@ def init_ai_blueprint(require_artisan_func, services=None):
         return jsonify({"modules": result})
 
 
+    @ai_bp.route("/catalog", methods=["GET"])
+    def get_public_catalog():
+        """Catalogue public des modules IA (sans authentification).
+        Utilisé par /tarifs.html pour afficher les prix à jour.
+        Ne contient aucune donnée personnelle : uniquement le contenu
+        statique du MODULES_CATALOG, avec le prix effectif (override env
+        appliqué s'il existe).
+        """
+        modules = []
+        for mod_id, mod in MODULES_CATALOG.items():
+            modules.append({
+                "id": mod_id,
+                "name": mod["name"],
+                "short_desc": mod["short_desc"],
+                "icon": mod["icon"],
+                "price_eur": get_module_price_eur(mod_id),
+                "features": mod["features"],
+            })
+        return jsonify({"modules": modules})
+
+
     @ai_bp.route("/me", methods=["GET"])
     @require_artisan_func
     def get_ai_profile():
@@ -212,86 +233,163 @@ def init_ai_blueprint(require_artisan_func, services=None):
     @ai_bp.route("/checkout-session", methods=["POST"])
     @require_artisan_func
     def create_checkout_session():
-        """Crée une session Stripe Checkout pour souscrire à un module individuel."""
-        data = request.get_json(silent=True) or {}
-        module_id = data.get("module_id", "").strip()
+        """Crée une session Stripe Checkout pour un ou plusieurs modules IA.
 
-        if module_id not in MODULES_CATALOG:
-            return jsonify({"error": f"Module '{module_id}' inconnu."}), 400
+        Rétrocompatibilité : accepte `module_id` (string, ancien format)
+        OU `module_ids` (liste, nouveau format).
+        Les modules déjà actifs pour l'artisan sont automatiquement retirés
+        de la sélection ; si la sélection devient vide, on renvoie une
+        erreur explicite plutôt que d'ouvrir un checkout inutile.
+        """
+        data = request.get_json(silent=True) or {}
+
+        # Compatibilité rétroactive : module_id (str) OU module_ids (list)
+        raw = data.get("module_ids")
+        if raw is None:
+            single = str(data.get("module_id", "")).strip()
+            raw = [single] if single else []
+        elif isinstance(raw, str):
+            raw = [raw]
+        elif not isinstance(raw, list):
+            raw = []
+
+        # Nettoyage : suppression des vides + dédoublonnage en conservant l'ordre
+        module_ids = []
+        for item in raw:
+            m = str(item).strip()
+            if m and m not in module_ids:
+                module_ids.append(m)
+
+        if not module_ids:
+            return jsonify({"error": "Aucun module sélectionné."}), 400
+
+        unknown = [m for m in module_ids if m not in MODULES_CATALOG]
+        if unknown:
+            return jsonify({
+                "error": f"Module(s) inconnu(s) : {', '.join(unknown)}."
+            }), 400
 
         artisan_id = request.artisan_id
         artisan = db.session.get(Artisan, artisan_id)
         if not artisan:
             return jsonify({"error": "Artisan introuvable."}), 404
 
-        # Vérifier si l'artisan n'a pas déjà un abonnement actif
-        existing_sub = ArtisanAISubscription.query.filter_by(
-            artisan_id=artisan_id, module_id=module_id, status="active"
-        ).first()
-        if existing_sub and existing_sub.is_active():
+        # Retirer les modules déjà actifs : on ne veut pas refacturer
+        active_ids = {
+            sub.module_id
+            for sub in ArtisanAISubscription.query.filter_by(
+                artisan_id=artisan_id, status="active"
+            ).all()
+            if sub.is_active()
+        }
+        skipped = [m for m in module_ids if m in active_ids]
+        module_ids = [m for m in module_ids if m not in active_ids]
+
+        if not module_ids:
             return jsonify({
-                "error": "Vous disposez déjà d'un abonnement actif pour ce module.",
-                "already_active": True,
+                "error": "Vous êtes déjà abonné à tous les modules sélectionnés.",
+                "already_active": skipped,
             }), 400
 
-        price_id = get_stripe_price_id(module_id)
-        frontend_url = os.environ.get("FRONTEND_URL", "https://batiswift.com").rstrip("/")
+        if skipped:
+            logger.info(
+                "Checkout IA : modules déjà actifs ignorés %s (artisan_id=%s)",
+                skipped, artisan_id,
+            )
 
-        success_url = f"{frontend_url}/app-ai/index.html?sub_success=1&module={module_id}"
-        cancel_url = f"{frontend_url}/app-ai/index.html?sub_canceled=1&module={module_id}"
+        frontend_url = os.environ.get(
+            "FRONTEND_URL", "https://batiswift.com"
+        ).rstrip("/")
+        success_url = (
+            f"{frontend_url}/app-ai/index.html?"
+            f"sub_success=1&modules={','.join(module_ids)}"
+        )
+        cancel_url = f"{frontend_url}/app-ai/index.html?sub_canceled=1"
 
-        try:
-            session_params = {
-                "payment_method_types": ["card"],
-                "mode": "subscription",
-                "customer_email": artisan.email if not artisan.stripe_customer_id else None,
-                "customer": artisan.stripe_customer_id or None,
-                "success_url": success_url,
-                "cancel_url": cancel_url,
-                "metadata": {
-                    "type": "ai_module",
-                    "module_id": module_id,
-                    "artisan_id": str(artisan.id),
-                },
-                "subscription_data": {
-                    "metadata": {
-                        "type": "ai_module",
-                        "module_id": module_id,
-                        "artisan_id": str(artisan.id),
-                    }
-                },
-            }
-
+        # Construction des lignes Stripe.
+        # - Si un Price ID est configuré (env), on l'utilise : produit Stripe
+        #   durable, comptabilité propre, pas de doublons.
+        # - Sinon on bascule en price_data dynamique : utile en test, mais
+        #   Stripe crée un nouveau Price à chaque session (acceptable en dev).
+        line_items = []
+        for module_id in module_ids:
+            price_id = get_stripe_price_id(module_id)
             if price_id:
-                session_params["line_items"] = [{"price": price_id, "quantity": 1}]
+                line_items.append({"price": price_id, "quantity": 1})
             else:
-                # Mode tarif dynamique si Price ID non préconfiguré dans Stripe Dashboard
                 price_eur = get_module_price_eur(module_id)
-                mod_name = MODULES_CATALOG[module_id]["name"]
-                session_params["line_items"] = [{
+                mod = MODULES_CATALOG[module_id]
+                line_items.append({
                     "price_data": {
                         "currency": "eur",
                         "product_data": {
-                            "name": f"BâtiSwift AI — {mod_name}",
-                            "description": MODULES_CATALOG[module_id]["short_desc"],
-                            "metadata": {"type": "ai_module", "module_id": module_id},
+                            "name": f"BâtiSwift AI — {mod['name']}",
+                            "description": mod["short_desc"],
+                            "metadata": {
+                                "type": "ai_module",
+                                "module_id": module_id,
+                            },
                         },
                         "unit_amount": price_eur * 100,
                         "recurring": {"interval": "month"},
                     },
                     "quantity": 1,
-                }]
+                })
 
+        metadata = {
+            "type": "ai_module",
+            "module_ids": json.dumps(module_ids),
+            "artisan_id": str(artisan.id),
+        }
+        # Compat webhook legacy : si un seul module, on duplique module_id
+        if len(module_ids) == 1:
+            metadata["module_id"] = module_ids[0]
+
+        session_params = {
+            "payment_method_types": ["card"],
+            "mode": "subscription",
+            "line_items": line_items,
+            "success_url": success_url,
+            "cancel_url": cancel_url,
+            "metadata": metadata,
+            "subscription_data": {"metadata": metadata},
+        }
+
+        # Stripe refuse customer + customer_email simultanément.
+        # On privilégie le customer existant (cohérence de facturation),
+        # sinon on passe l'email pour que Stripe crée le customer.
+        if artisan.stripe_customer_id:
+            session_params["customer"] = artisan.stripe_customer_id
+        else:
+            session_params["customer_email"] = artisan.email
+
+        try:
             checkout_session = stripe.checkout.Session.create(**session_params)
+            logger.info(
+                "Checkout IA créé : modules=%s artisan_id=%s session=%s",
+                module_ids, artisan.id, checkout_session.id,
+            )
             return jsonify({
                 "checkout_url": checkout_session.url,
                 "session_id": checkout_session.id,
-                "module_id": module_id,
+                "module_ids": module_ids,
+                "module_id": module_ids[0] if len(module_ids) == 1 else None,
+                "total_eur": sum(
+                    get_module_price_eur(m) for m in module_ids
+                ),
+                "skipped_already_active": skipped,
             })
-
         except Exception as exc:
-            logger.exception("Erreur création session Stripe Checkout module %s: %s", module_id, exc)
-            return jsonify({"error": f"Erreur lors de l'initialisation du paiement Stripe: {str(exc)}"}), 500
+            logger.exception(
+                "Erreur création session Stripe Checkout modules %s: %s",
+                module_ids, exc,
+            )
+            return jsonify({
+                "error": (
+                    "Erreur lors de l'initialisation du paiement Stripe. "
+                    "Réessayez ou contactez le support."
+                )
+            }), 500
 
 
     # ============================================================
