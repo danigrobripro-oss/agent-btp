@@ -148,8 +148,8 @@ class Artisan(db.Model):
             data['stripe_account_id'] = self.stripe_account_id
             data['stripe_account_status'] = self.stripe_account_status
             data['credit_cents'] = self.credit_cents or 0
-            data['reset_token'] = self.reset_token
-            data['reset_token_expiry'] = self.reset_token_expiry.isoformat() if self.reset_token_expiry else None
+            # reset_token / reset_token_expiry volontairement NON exposés :
+            # le jeton de réinitialisation ne doit voyager que par e-mail.
 
         return data
 
