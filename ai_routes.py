@@ -13,6 +13,8 @@ from flask import Blueprint, request, jsonify
 import stripe
 
 from database import db, Artisan, ArtisanAISubscription
+import ai_models  # noqa: F401  (enregistre les tables IA avant init_db)
+from ai_module_routes import register_module_routes
 
 logger = logging.getLogger("batiswift.ai")
 
@@ -152,8 +154,9 @@ def require_ai_module(module_id: str):
 # ROUTES DU BLUEPRINT
 # ============================================================
 
-def init_ai_blueprint(require_artisan_func):
-    """Initialise le Blueprint en injectant le décorateur require_artisan du backend."""
+def init_ai_blueprint(require_artisan_func, services=None):
+    """Initialise le Blueprint en injectant le décorateur require_artisan du backend.
+    services : fonctions d'envoi existantes de agent.py {send_sms, send_whatsapp, send_email}."""
 
     @ai_bp.route("/modules", methods=["GET"])
     @require_artisan_func
@@ -314,6 +317,9 @@ def init_ai_blueprint(require_artisan_func):
             view_func=make_status_view(mod_key),
             methods=["GET"],
         )
+
+    # Routes métier des 5 modules (analyses, chantiers, factures, avenants, relances)
+    register_module_routes(ai_bp, require_artisan_func, require_ai_module, services)
 
     return ai_bp
 
