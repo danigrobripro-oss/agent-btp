@@ -150,13 +150,64 @@ def stripe_preflight():
     return ("", 204)
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
-init_db(app)
 
 # ============================================================
-# DIAGNOSTIC MOTEUR SQLALCHEMY
+# INITIALISATION DE LA BASE — EN ARRIÈRE-PLAN
 # ============================================================
-with app.app_context():
-    logger.info("🔎 Moteur SQLAlchemy utilisé : %s", db.engine.dialect.name)
+# Sur Render (Gunicorn), le chargement du module DOIT être rapide :
+# sinon le port-scan timeout et le déploiement échoue.
+# On lance donc `init_db` dans un thread daemon qui ne bloque PAS
+# l'ouverture du port. Un Event sert de filet de sécurité pour
+# les toutes premières requêtes si l'init n'est pas encore finie.
+
+import threading
+
+_db_init_done = False
+_db_init_lock = threading.Lock()
+
+
+def _run_init_db():
+    """Initialise la base + log le moteur utilisé. Idempotent."""
+    global _db_init_done
+    if _db_init_done:
+        return
+    with _db_init_lock:
+        if _db_init_done:
+            return
+        try:
+            with app.app_context():
+                logger.info("🔄 Initialisation de la base en arrière-plan…")
+                init_db(app)
+                try:
+                    logger.info(
+                        "🔎 Moteur SQLAlchemy utilisé : %s",
+                        db.engine.dialect.name,
+                    )
+                except Exception as exc:
+                    logger.warning("Diagnostic moteur indisponible : %s", exc)
+            _db_init_done = True
+            logger.info("✅ Base de données initialisée et schéma vérifié.")
+        except Exception:
+            logger.exception("❌ Erreur d'initialisation de la base.")
+
+
+# Lancement en arrière-plan : Gunicorn peut ouvrir le port immédiatement.
+threading.Thread(
+    target=_run_init_db,
+    daemon=True,
+    name="batiswift-db-init",
+).start()
+
+
+@app.before_request
+def _ensure_db_ready():
+    """Filet de sécurité : si le thread d'init a été perdu (fork Gunicorn)
+    ou n'a pas encore fini, on init de manière synchrone ici.
+    Au pire, la première requête est un peu plus lente.
+    """
+    if not _db_init_done:
+        _run_init_db()
+
 
 # ============================================================
 # JWT
@@ -2191,7 +2242,7 @@ def stripe_portal():
         return jsonify({"portal_url": session.url})
     except Exception as exc:
         logger.exception("Erreur portail Stripe: %s", exc)
-        return jsonify({"error": "Impossible d'ouvrir le portail Stripe."}), 502
+        return jsonify({"error": "Impossible d'ouvrir le portail Stripe."}), 502            
 
 # ============================================================
 # STRIPE CONNECT — ONBOARDING ARTISAN
@@ -3460,10 +3511,14 @@ if RUN_SCHEDULER and os.environ.get("WERKZEUG_RUN_MAIN", "true") == "true":
 # MAIN
 # ============================================================
 if __name__ == "__main__":
+    # En local, on attend que l'init DB soit finie avant d'accepter
+    # des requêtes (plus propre pour le développement).
+    _run_init_db()
+
     port = int(os.environ.get("PORT", "8000"))
     debug = os.environ.get("FLASK_ENV", "development") != "production"
-
     use_reloader = debug
+
     if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         start_scheduler()
 
