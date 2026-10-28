@@ -7,7 +7,6 @@ Isolation multi-tenant stricte par artisan_id extrait du JWT validé.
 import os
 import json
 import logging
-from datetime import datetime
 from functools import wraps
 from flask import Blueprint, request, jsonify
 import stripe
@@ -241,6 +240,9 @@ def init_ai_blueprint(require_artisan_func, services=None):
         de la sélection ; si la sélection devient vide, on renvoie une
         erreur explicite plutôt que d'ouvrir un checkout inutile.
         """
+        if not stripe.api_key:
+            return jsonify({"error": "Stripe n'est pas configuré."}), 503
+
         data = request.get_json(silent=True) or {}
 
         # Compatibilité rétroactive : module_id (str) OU module_ids (list)
@@ -380,6 +382,8 @@ def init_ai_blueprint(require_artisan_func, services=None):
                 "skipped_already_active": skipped,
             })
         except Exception as exc:
+            # On ne renvoie JAMAIS str(exc) au client : cela pourrait exposer
+            # des détails Stripe (clé tronquée, ID produit, etc.).
             logger.exception(
                 "Erreur création session Stripe Checkout modules %s: %s",
                 module_ids, exc,
