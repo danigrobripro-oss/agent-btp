@@ -147,7 +147,7 @@ def admin_preflight():
 @app.route("/api/artisan/stripe/status", methods=["OPTIONS"])
 def stripe_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe."""
-    return ("", 204)    
+    return ("", 204)
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
 init_db(app)
@@ -2532,69 +2532,100 @@ def stripe_webhook():
             session = obj
             metadata = session.get("metadata", {})
 
-            # ─── Cas A : Souscription à un module BâtiSwift AI ─────────
+            # ─── Cas A : Souscription aux modules BâtiSwift AI ─────────
             # Toute session explicitement marquée ai_module reste dans cette
             # branche, même si ses métadonnées sont incomplètes : elle ne doit
             # jamais être interprétée comme un abonnement marketplace.
             if metadata.get("type") == "ai_module":
-                module_id = metadata.get("module_id")
-                artisan_id = metadata.get("artisan_id") or session.get("client_reference_id")
+                artisan_id = (
+                    metadata.get("artisan_id")
+                    or session.get("client_reference_id")
+                )
+
+                # Format multi (module_ids JSON) ou legacy (module_id)
+                module_ids = []
+                raw_ids = metadata.get("module_ids")
+                if raw_ids:
+                    try:
+                        parsed = json.loads(raw_ids)
+                        if isinstance(parsed, list):
+                            module_ids = [str(m) for m in parsed if m]
+                    except (json.JSONDecodeError, TypeError):
+                        logger.warning(
+                            "metadata.module_ids illisible (session=%s) : %r",
+                            session.get("id"), raw_ids,
+                        )
+                if not module_ids and metadata.get("module_id"):
+                    module_ids = [metadata["module_id"]]
+
                 allowed_modules = {
                     "qualification", "chantier", "achats",
                     "travaux_sup", "coordination",
                 }
+                module_ids = [m for m in module_ids if m in allowed_modules]
 
-                if module_id not in allowed_modules or not artisan_id:
+                if not module_ids or not artisan_id:
                     logger.error(
-                        "Session Checkout ai_module malformée (session=%s, module_id=%r, artisan_id_present=%s).",
-                        session.get("id"), module_id, bool(artisan_id),
+                        "Session Checkout ai_module malformée "
+                        "(session=%s, module_ids=%r, artisan_id_present=%s).",
+                        session.get("id"), module_ids, bool(artisan_id),
                     )
                     # Accuser réception pour éviter une boucle de retries,
                     # mais ne rien activer et surtout ne pas tomber dans le
                     # traitement des abonnements marketplace ci-dessous.
                     return jsonify({"received": True})
 
-                # Une session « terminée » n'est pas forcément payée : on n'active
-                # le module que si Stripe confirme l'encaissement.
-                if session.get("payment_status") not in ("paid", "no_payment_required"):
+                # Une session « terminée » n'est pas forcément payée : on
+                # n'active les modules que si Stripe confirme l'encaissement.
+                if session.get("payment_status") not in (
+                    "paid", "no_payment_required"
+                ):
                     logger.warning(
-                        "Session Checkout ai_module %s terminée sans paiement confirmé (payment_status=%r) : activation différée.",
+                        "Session Checkout ai_module %s terminée sans "
+                        "paiement confirmé (payment_status=%r) : "
+                        "activation différée.",
                         session.get("id"), session.get("payment_status"),
                     )
                     return jsonify({"received": True})
 
                 try:
                     artisan_id_int = int(artisan_id)
-                    sub = ArtisanAISubscription.query.filter_by(
-                        artisan_id=artisan_id_int,
-                        module_id=module_id,
-                    ).first()
-                    if not sub:
-                        sub = ArtisanAISubscription(
+                    activated = []
+                    for module_id in module_ids:
+                        sub = ArtisanAISubscription.query.filter_by(
                             artisan_id=artisan_id_int,
                             module_id=module_id,
-                        )
-                        db.session.add(sub)
-                    sub.status = "active"
-                    sub.stripe_subscription_id = session.get("subscription")
-                    sub.stripe_customer_id = session.get("customer")
-                    sub.date_debut = datetime.utcnow()
-                    # Réabonnement après une résiliation : sans cette remise à zéro,
-                    # l'ancienne date_fin (passée) bloquait l'accès malgré status='active'.
-                    sub.date_fin = None
-                    sub.auto_renew = True
+                        ).first()
+                        if not sub:
+                            sub = ArtisanAISubscription(
+                                artisan_id=artisan_id_int,
+                                module_id=module_id,
+                            )
+                            db.session.add(sub)
+                        sub.status = "active"
+                        sub.stripe_subscription_id = session.get("subscription")
+                        sub.stripe_customer_id = session.get("customer")
+                        sub.date_debut = datetime.utcnow()
+                        # Réabonnement après résiliation : sans cette remise à
+                        # zéro, l'ancienne date_fin (passée) bloquait l'accès
+                        # malgré status='active'.
+                        sub.date_fin = None
+                        sub.auto_renew = True
+                        activated.append(module_id)
                     db.session.commit()
                     logger.info(
-                        "Module IA '%s' activé avec succès pour artisan_id=%s",
-                        module_id, artisan_id_int,
+                        "Modules IA activés avec succès : %s (artisan_id=%s)",
+                        activated, artisan_id_int,
                     )
                 except Exception as exc:
                     db.session.rollback()
                     logger.exception(
-                        "Erreur enregistrement souscription IA artisan=%s: %s",
+                        "Erreur enregistrement souscriptions IA artisan=%s: %s",
                         artisan_id, exc,
                     )
-                    return jsonify({"error": "Erreur lors de l'activation du module IA."}), 500
+                    return jsonify({
+                        "error": "Erreur lors de l'activation des modules IA."
+                    }), 500
 
                 return jsonify({"received": True})
 
@@ -2619,21 +2650,40 @@ def stripe_webhook():
             subscription = obj
             sub_id = subscription.get("id")
 
-            # 1. Vérification si abonnement d'un module IA
-            ai_sub = ArtisanAISubscription.query.filter_by(stripe_subscription_id=sub_id).first() if sub_id else None
-            if ai_sub:
-                ai_sub.status = "canceled"
-                ai_sub.date_fin = datetime.utcnow()
+            # 1. Vérification si abonnement de modules IA.
+            #    Un abonnement multi-lignes Stripe partage le même
+            #    stripe_subscription_id : on doit donc mettre à jour
+            #    TOUTES les lignes correspondantes, pas seulement la
+            #    première (bug latent corrigé ici).
+            ai_subs = (
+                ArtisanAISubscription.query
+                .filter_by(stripe_subscription_id=sub_id)
+                .all()
+                if sub_id else []
+            )
+            if ai_subs:
+                for ai_sub in ai_subs:
+                    ai_sub.status = "canceled"
+                    if not ai_sub.date_fin:
+                        ai_sub.date_fin = datetime.utcnow()
                 db.session.commit()
-                logger.info("Module IA '%s' résilié pour artisan_id=%s", ai_sub.module_id, ai_sub.artisan_id)
+                logger.info(
+                    "Modules IA résiliés : %s (artisan_id=%s)",
+                    [s.module_id for s in ai_subs],
+                    ai_subs[0].artisan_id,
+                )
                 return jsonify({"received": True})
 
-            # Abonnement IA introuvable en base : ne surtout pas rétrograder le plan marketplace.
+            # Abonnement IA introuvable en base : ne surtout pas rétrograder
+            # le plan marketplace.
             if (subscription.get("metadata") or {}).get("type") == "ai_module":
-                logger.warning("Abonnement IA %s supprimé côté Stripe mais absent de la base.", sub_id)
+                logger.warning(
+                    "Abonnement IA %s supprimé côté Stripe mais absent de la base.",
+                    sub_id,
+                )
                 return jsonify({"received": True})
 
-            # 2. Sinon, abonnement marketplace
+            # 2. Sinon, abonnement marketplace legacy.
             customer_id = subscription.get("customer")
             artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
             if artisan:
@@ -2643,8 +2693,15 @@ def stripe_webhook():
 
         elif event_type == "customer.subscription.updated":
             sub_id = obj.get("id")
-            ai_sub = ArtisanAISubscription.query.filter_by(stripe_subscription_id=sub_id).first() if sub_id else None
-            if ai_sub:
+            # Un abonnement multi-lignes partage le même sub_id :
+            # on synchronise toutes les lignes IA associées.
+            ai_subs = (
+                ArtisanAISubscription.query
+                .filter_by(stripe_subscription_id=sub_id)
+                .all()
+                if sub_id else []
+            )
+            if ai_subs:
                 status_map = {
                     "active": "active", "trialing": "active",
                     "past_due": "past_due", "unpaid": "unpaid",
@@ -2652,25 +2709,41 @@ def stripe_webhook():
                 }
                 new_status = status_map.get(obj.get("status"))
                 if new_status:
-                    ai_sub.status = new_status
-                    if new_status == "active":
-                        ai_sub.date_fin = None
-                    elif new_status == "canceled" and not ai_sub.date_fin:
-                        ai_sub.date_fin = datetime.utcnow()
-                ai_sub.auto_renew = not bool(obj.get("cancel_at_period_end"))
-                db.session.commit()
-                logger.info("Abonnement IA '%s' synchronisé (stripe=%s, artisan_id=%s)",
-                            ai_sub.module_id, obj.get("status"), ai_sub.artisan_id)
+                    for ai_sub in ai_subs:
+                        ai_sub.status = new_status
+                        if new_status == "active":
+                            ai_sub.date_fin = None
+                        elif new_status == "canceled" and not ai_sub.date_fin:
+                            ai_sub.date_fin = datetime.utcnow()
+                        ai_sub.auto_renew = not bool(obj.get("cancel_at_period_end"))
+                    db.session.commit()
+                    logger.info(
+                        "Abonnement IA multi-modules synchronisé "
+                        "(stripe=%s, artisan_id=%s, modules=%s)",
+                        obj.get("status"),
+                        ai_subs[0].artisan_id,
+                        [s.module_id for s in ai_subs],
+                    )
 
         elif event_type == "invoice.payment_failed":
             invoice = obj
             sub_id = invoice.get("subscription")
 
-            ai_sub = ArtisanAISubscription.query.filter_by(stripe_subscription_id=sub_id).first() if sub_id else None
-            if ai_sub:
-                ai_sub.status = "past_due"
+            # Multi-lignes IA : on passe toutes les lignes en past_due.
+            ai_subs = (
+                ArtisanAISubscription.query
+                .filter_by(stripe_subscription_id=sub_id)
+                .all()
+                if sub_id else []
+            )
+            if ai_subs:
+                for ai_sub in ai_subs:
+                    ai_sub.status = "past_due"
                 db.session.commit()
-                logger.warning("Paiement échoué sur module IA '%s' (artisan_id=%s)", ai_sub.module_id, ai_sub.artisan_id)
+                logger.warning(
+                    "Paiement échoué sur %d module(s) IA (sub=%s)",
+                    len(ai_subs), sub_id,
+                )
                 return jsonify({"received": True})
 
             customer_id = invoice.get("customer")
@@ -2683,11 +2756,20 @@ def stripe_webhook():
             invoice = obj
             sub_id = invoice.get("subscription")
             if sub_id:
-                ai_sub = ArtisanAISubscription.query.filter_by(stripe_subscription_id=sub_id).first()
-                if ai_sub:
+                # Multi-lignes IA : on remet toutes les lignes en active.
+                ai_subs = ArtisanAISubscription.query.filter_by(
+                    stripe_subscription_id=sub_id
+                ).all()
+                for ai_sub in ai_subs:
                     ai_sub.status = "active"
+                    ai_sub.date_fin = None
+                if ai_subs:
                     db.session.commit()
-                    logger.info("Renouvellement réussi sur module IA '%s' (artisan_id=%s)", ai_sub.module_id, ai_sub.artisan_id)
+                    logger.info(
+                        "Renouvellement réussi sur %d module(s) IA "
+                        "(sub=%s, artisan_id=%s)",
+                        len(ai_subs), sub_id, ai_subs[0].artisan_id,
+                    )
 
     except Exception as exc:
         db.session.rollback()
