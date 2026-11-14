@@ -61,6 +61,8 @@ logger = logging.getLogger("batiswift")
 # ============================================================
 # APP CONFIG
 # ============================================================
+IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
+
 app = Flask(__name__)
 
 app.config.update(
@@ -72,7 +74,10 @@ app.config.update(
         in {"1", "true", "yes", "on"}
     ),
     LEAD_PAYMENTS_ENABLED=(
-        os.environ.get("LEAD_PAYMENTS_ENABLED", "false").strip().lower()
+        os.environ.get(
+            "LEAD_PAYMENTS_ENABLED",
+            "true" if IS_TEST_MODE else "false",
+        ).strip().lower()
         in {"1", "true", "yes", "on"}
     ),
 )
@@ -167,13 +172,13 @@ def admin_preflight():
     return ("", 204)
 
 
+@app.route("/api/artisan/dashboard-stats", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/connect", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/connect/refresh", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/status", methods=["OPTIONS"])
 def stripe_preflight():
-    """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe."""
+    """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe et artisan."""
     return ("", 204)
-IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
 
 # ============================================================
@@ -335,6 +340,9 @@ else:
     logger.warning("GEMINI_API_KEY non définie. L'agent IA ne fonctionnera pas.")
 
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
+if IS_TEST_MODE and stripe.api_key and stripe.api_key.startswith("sk_live_"):
+    logger.critical("SÉCURITÉ : Clé Stripe LIVE détectée en mode test ! Clé désactivée pour protéger les fonds réels.")
+    stripe.api_key = ""
 LEAD_PRICE_CENTS = 1000
 LEAD_CURRENCY = "eur"
 LEAD_PAYMENT_RESERVATION_MINUTES = 15
@@ -701,14 +709,14 @@ def send_avis_email(artisan, lead):
 # ============================================================
 def can_notify_artisan(artisan, lead):
     """Vérifie si un artisan doit recevoir une notification pour ce lead.
-    
+
     Pour une demande directe : seul l'artisan ciblé (direct_artisan_id) doit être notifié.
     Pour une demande générale : tous les artisans éligibles (zone géographique) sont notifiés.
     """
     # Demande directe : seul l'artisan ciblé
     if lead.demande_type == "directe":
         return artisan.id == lead.direct_artisan_id
-    
+
     # Demande générale : vérification de la zone géographique
     has_coords = (
         artisan.latitude is not None
@@ -716,7 +724,7 @@ def can_notify_artisan(artisan, lead):
         and lead.latitude is not None
         and lead.longitude is not None
     )
-    
+
     if has_coords:
         distance = haversine(
             artisan.latitude, artisan.longitude,
@@ -894,8 +902,8 @@ def _finish_notification(notification_id, success, error_message=None):
             time.sleep(0.01 * (attempt + 1))
 
 
-def log_notification(destinataire_type, destinataire_id, notification_type, lead_id=None, 
-                     artisan_id=None, canal=None, statut='sent', error_message=None, 
+def log_notification(destinataire_type, destinataire_id, notification_type, lead_id=None,
+                     artisan_id=None, canal=None, statut='sent', error_message=None,
                      event_id=None, titre=None, message=None):
     """Enregistre une notification dans la base de données."""
     try:
@@ -938,10 +946,10 @@ def log_notification(destinataire_type, destinataire_id, notification_type, lead
 
 def send_notification_to_artisan(artisan, notification_type, lead, canal=None, titre=None, message=None, event_id=None):
     """Envoie une notification à un artisan spécifique.
-    
+
     Respecte les préférences de notification de l'artisan.
     Évite les doublons via la table Notification.
-    
+
     Args:
         artisan: L'artisan destinataire (objet Artisan avec les attributs nécessaires)
         notification_type: Type de notification (ex: 'new_lead', 'lead_purchased')
@@ -950,13 +958,13 @@ def send_notification_to_artisan(artisan, notification_type, lead, canal=None, t
         titre: Titre de la notification (optionnel)
         message: Message de la notification (optionnel)
         event_id: ID de l'événement source pour éviter les doublons (ex: PaymentIntent ID)
-    
+
     Note: Cette fonction doit être appelée dans un contexte Flask app_context pour accéder à la base.
           Les objets artisan et lead doivent être attachés à une session SQLAlchemy valide.
     """
     if not artisan or not lead:
         return False
-    
+
     # Extraire les IDs
     artisan_id = artisan.id if hasattr(artisan, 'id') else artisan
     lead_id = lead.id if hasattr(lead, 'id') else lead
@@ -971,7 +979,7 @@ def send_notification_to_artisan(artisan, notification_type, lead, canal=None, t
             lead_id,
         )
         return False
-    
+
     # Préparer les messages par défaut si non fournis
     if not titre or not message:
         titre, message = generate_notification_content(notification_type, artisan, lead)
@@ -1171,33 +1179,33 @@ def generate_notification_content(notification_type, artisan, lead):
     else:
         titre = "BâtiSwift Notification"
         message = "Vous avez une nouvelle notification de BâtiSwift."
-    
+
     return titre, message
 
 
 def notify_artisans(lead):
     """Notifie les artisans concernés par un nouveau lead.
-    
+
     Pour une demande directe : seul l'artisan ciblé (direct_artisan_id) est notifié.
     Pour une demande générale : tous les artisans éligibles (zone géographique) sont notifiés.
-    
+
     Respecte les préférences de notification et évite les doublons.
     """
     if not lead:
         return
-    
+
     artisans = Artisan.query.filter_by(role="artisan", confirmed=True).all()
-    
+
     for artisan in artisans:
         if not can_notify_artisan(artisan, lead):
             continue
-        
+
         # Déterminer le type de notification
         notification_type = 'direct_request' if lead.demande_type == "directe" else 'new_lead'
-        
+
         # Générer le message
         titre, message = generate_notification_content(notification_type, artisan, lead)
-        
+
         # Envoyer la notification
         send_notification_to_artisan(
             artisan,
@@ -2666,7 +2674,7 @@ def update_lead_statut(lead_id):
     if new_statut:
         lead.statut_lead = new_statut
         db.session.commit()
-        
+
         # Envoyer notification de changement de statut
         if new_statut != old_statut:
             artisan = db.session.get(Artisan, request.artisan_id)
@@ -2677,7 +2685,7 @@ def update_lead_statut(lead_id):
                     lead,
                     event_id=f"statut_{new_statut}_{lead.id}"
                 )
-        
+
         # Notification spécifique pour demander un avis quand le chantier est terminé
         if new_statut == "terminé":
             artisan = db.session.get(Artisan, request.artisan_id)
@@ -2975,6 +2983,92 @@ def stats():
             statut="acheté",
             demande_type="generale",
         ).count(),
+    })
+
+
+@app.route("/api/artisan/dashboard-stats", methods=["GET"])
+@require_artisan
+def artisan_dashboard_stats():
+    """Indicateurs KPI personnalisés pour le tableau de bord de l'artisan."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    # 1. Leads disponibles dans le rayon et spécialité pour cet artisan
+    available_raw = (
+        Lead.query
+        .filter(
+            Lead.statut == "disponible",
+            or_(
+                Lead.demande_type == "generale",
+                and_(
+                    Lead.demande_type == "directe",
+                    Lead.direct_artisan_id == artisan.id,
+                ),
+            ),
+        )
+        .all()
+    )
+    leads_disponibles = 0
+    for lead in available_raw:
+        if (
+            artisan.latitude is not None
+            and artisan.longitude is not None
+            and lead.latitude is not None
+            and lead.longitude is not None
+        ):
+            distance = haversine(artisan.latitude, artisan.longitude, lead.latitude, lead.longitude)
+            if (
+                lead.demande_type == "generale"
+                and distance > (artisan.rayon or 30)
+            ):
+                continue
+        leads_disponibles += 1
+
+    # 2. Leads achetés par cet artisan
+    leads_achetes = (
+        Lead.query
+        .filter_by(artisan_id=artisan.id, statut="acheté")
+        .count()
+    )
+
+    # 3. Avis reçus et note moyenne
+    avis_list = (
+        Avis.query
+        .filter_by(artisan_id=artisan.id)
+        .all()
+    )
+    avis_total = len(avis_list)
+    note_moyenne = round(sum(a.note for a in avis_list) / avis_total, 1) if avis_total > 0 else None
+
+    # 4. Solde de crédits et balance
+    credit_cents = artisan.credit_cents or 0
+    balance_eur = round(credit_cents / 100, 2)
+
+    # 5. Notifications non lues
+    unread_notifications = (
+        Notification.query
+        .filter_by(
+            destinataire_type="artisan",
+            destinataire_id=artisan.id,
+            statut="sent",
+        )
+        .count()
+    )
+
+    return jsonify({
+        "success": True,
+        "leads_disponibles": leads_disponibles,
+        "leads_achetes": leads_achetes,
+        "avis_total": avis_total,
+        "note_moyenne": note_moyenne,
+        "credit_cents": credit_cents,
+        "balance_eur": balance_eur,
+        "unread_notifications": unread_notifications,
+        "rayon_km": artisan.rayon or 30,
+        "plan": artisan.plan or "standard",
+        "subscription_active": bool(artisan.subscription_active),
+        "stripe_account_status": artisan.stripe_account_status or "not_created",
     })
 
 # ============================================================
@@ -3537,7 +3631,7 @@ def stripe_portal():
         return jsonify({"portal_url": session.url})
     except Exception as exc:
         logger.exception("Erreur portail Stripe: %s", exc)
-        return jsonify({"error": "Impossible d'ouvrir le portail Stripe."}), 502            
+        return jsonify({"error": "Impossible d'ouvrir le portail Stripe."}), 502
 
 # ============================================================
 # STRIPE CONNECT — ONBOARDING ARTISAN
@@ -4010,12 +4104,12 @@ def _handle_lead_payment_intent_event(event_type, intent):
 
     # Envoyer notification d'achat via le nouveau système (évite les doublons)
     send_notification_to_artisan(
-        artisan, 
-        'lead_purchased', 
+        artisan,
+        'lead_purchased',
         lead,
         event_id=payment_intent_id  # Utiliser le PaymentIntent ID comme event_id pour éviter les doublons
     )
-    
+
     return True
 
 
@@ -4908,13 +5002,13 @@ def get_artisan_notifications():
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     # Récupérer les notifications destinées à cet artisan
     notifications = Notification.query.filter_by(
         destinataire_type='artisan',
         destinataire_id=artisan.id
     ).order_by(Notification.created_at.desc()).all()
-    
+
     return jsonify({
         "success": True,
         "notifications": [n.to_dict() for n in notifications],
@@ -4928,16 +5022,16 @@ def get_artisan_notification(notification_id):
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     notification = Notification.query.filter_by(
         id=notification_id,
         destinataire_type='artisan',
         destinataire_id=artisan.id
     ).first()
-    
+
     if not notification:
         return jsonify({"error": "Notification introuvable."}), 404
-    
+
     return jsonify({"success": True, "notification": notification.to_dict()})
 
 @app.route("/api/artisan/notifications/mark-read/<int:notification_id>", methods=["POST"])
@@ -4947,16 +5041,16 @@ def mark_notification_read(notification_id):
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     notification = Notification.query.filter_by(
         id=notification_id,
         destinataire_type='artisan',
         destinataire_id=artisan.id
     ).first()
-    
+
     if not notification:
         return jsonify({"error": "Notification introuvable."}), 404
-    
+
     if notification.statut == "sent":
         notification.statut = "read"
         notification.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -4965,7 +5059,7 @@ def mark_notification_read(notification_id):
         return jsonify({
             "error": "Seules les notifications envoyées peuvent être marquées comme lues."
         }), 409
-    
+
     return jsonify({"success": True, "notification": notification.to_dict()})
 
 @app.route("/api/artisan/notification-count", methods=["GET"])
@@ -4975,13 +5069,13 @@ def get_unread_notification_count():
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     count = Notification.query.filter_by(
         destinataire_type='artisan',
         destinataire_id=artisan.id,
         statut='sent'  # Les notifications 'sent' sont considérées comme non lues
     ).count()
-    
+
     return jsonify({"success": True, "unread_count": count})
 
 
@@ -4992,22 +5086,22 @@ def get_lead_notifications(lead_id):
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     lead = db.session.get(Lead, lead_id)
     if not lead:
         return jsonify({"error": "Lead introuvable."}), 404
-    
+
     # Vérifier que l'artisan a accès à ce lead
     if lead.artisan_id != artisan.id and lead.direct_artisan_id != artisan.id:
         return jsonify({"error": "Accès refusé."}), 403
-    
+
     # Récupérer toutes les notifications liées à ce lead
     notifications = Notification.query.filter_by(
         lead_id=lead_id,
         destinataire_type="artisan",
         destinataire_id=artisan.id,
     ).order_by(Notification.created_at.desc()).all()
-    
+
     return jsonify({
         "success": True,
         "lead_id": lead_id,
