@@ -14,10 +14,16 @@ import secrets
 import logging
 import hmac
 import hashlib
+import re
+import time
+import unicodedata
+import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
 
 import requests
+from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
 from flask_limiter import Limiter
@@ -31,7 +37,17 @@ import jwt
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from database import db, Artisan, Lead, Avis, LeadAccessLog, ArtisanAISubscription, init_db
+from database import (
+    db,
+    Artisan,
+    Lead,
+    LeadPaymentAttempt,
+    Avis,
+    LeadAccessLog,
+    ArtisanAISubscription,
+    Notification,
+    init_db,
+)
 from ai_routes import init_ai_blueprint, ai_bp
 
 load_dotenv()
@@ -51,6 +67,14 @@ app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY", "batiswift-dev-secret-change-in-prod"),
     SQLALCHEMY_DATABASE_URI=os.environ.get("DATABASE_URL", "sqlite:///batiswift.db"),
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
+    DIRECT_REQUESTS_ENABLED=(
+        os.environ.get("DIRECT_REQUESTS_ENABLED", "false").strip().lower()
+        in {"1", "true", "yes", "on"}
+    ),
+    LEAD_PAYMENTS_ENABLED=(
+        os.environ.get("LEAD_PAYMENTS_ENABLED", "false").strip().lower()
+        in {"1", "true", "yes", "on"}
+    ),
 )
 
 # ============================================================
@@ -85,6 +109,7 @@ def rate_limit_exceeded(e):
 
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://batiswift.com").rstrip("/")
 BACKEND_URL = os.environ.get("BACKEND_URL", "https://agent-btp.onrender.com").rstrip("/")
+DIRECT_REQUEST_CONSENT_VERSION = "direct-request-v1"
 
 CORS_ORIGINS = [
     FRONTEND_URL,
@@ -310,6 +335,9 @@ else:
     logger.warning("GEMINI_API_KEY non définie. L'agent IA ne fonctionnera pas.")
 
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
+LEAD_PRICE_CENTS = 1000
+LEAD_CURRENCY = "eur"
+LEAD_PAYMENT_RESERVATION_MINUTES = 15
 
 INFOBIP_API_KEY = os.environ.get("INFOBIP_API_KEY", "")
 INFOBIP_BASE_URL = os.environ.get("INFOBIP_BASE_URL", "https://api.infobip.com").rstrip("/")
@@ -671,50 +699,514 @@ def send_avis_email(artisan, lead):
 # ============================================================
 # NOTIFICATION ARTISANS
 # ============================================================
-def notify_artisans(lead):
-    """Notifie les artisans dont la zone d'intervention couvre le lead."""
-    artisans = Artisan.query.filter_by(role="artisan", confirmed=True).all()
-
-    for artisan in artisans:
-        has_coords = (
-            artisan.latitude is not None
-            and artisan.longitude is not None
-            and lead.latitude is not None
-            and lead.longitude is not None
+def can_notify_artisan(artisan, lead):
+    """Vérifie si un artisan doit recevoir une notification pour ce lead.
+    
+    Pour une demande directe : seul l'artisan ciblé (direct_artisan_id) doit être notifié.
+    Pour une demande générale : tous les artisans éligibles (zone géographique) sont notifiés.
+    """
+    # Demande directe : seul l'artisan ciblé
+    if lead.demande_type == "directe":
+        return artisan.id == lead.direct_artisan_id
+    
+    # Demande générale : vérification de la zone géographique
+    has_coords = (
+        artisan.latitude is not None
+        and artisan.longitude is not None
+        and lead.latitude is not None
+        and lead.longitude is not None
+    )
+    
+    if has_coords:
+        distance = haversine(
+            artisan.latitude, artisan.longitude,
+            lead.latitude, lead.longitude,
         )
+        return distance <= (artisan.rayon or 30)
+    else:
+        if not artisan.ville or not lead.client_ville:
+            return False
+        return artisan.ville.strip().casefold() == lead.client_ville.strip().casefold()
 
-        if has_coords:
-            distance = haversine(
-                artisan.latitude, artisan.longitude,
-                lead.latitude, lead.longitude,
+
+def should_send_notification(destinataire_type, destinataire_id, notification_type, lead_id=None, event_id=None):
+    event_id = _notification_event_id(notification_type, lead_id, event_id)
+    existing = Notification.query.filter_by(
+        destinataire_type=destinataire_type,
+        destinataire_id=destinataire_id,
+        type=notification_type,
+        lead_id=lead_id,
+        event_id=event_id
+    ).first()
+    return existing is None or existing.statut == "failed"
+
+
+def _notification_event_id(notification_type, lead_id, event_id):
+    if event_id:
+        return str(event_id)[:100]
+    if lead_id is not None:
+        return f"{notification_type}:lead:{lead_id}"[:100]
+    return str(uuid.uuid4())
+
+
+def _find_notification_by_key(idempotency_key):
+    for attempt in range(8):
+        try:
+            return Notification.query.filter_by(
+                idempotency_key=idempotency_key,
+            ).first()
+        except OperationalError as exc:
+            db.session.rollback()
+            if "locked" not in str(exc).lower() or attempt == 7:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
+def _claim_notification(
+    destinataire_type,
+    destinataire_id,
+    notification_type,
+    lead_id,
+    artisan_id,
+    canal,
+    event_id,
+    titre,
+    message,
+):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    event_id = _notification_event_id(notification_type, lead_id, event_id)
+    idempotency_key = Notification.create_unique_key(
+        destinataire_type,
+        destinataire_id,
+        notification_type,
+        lead_id=lead_id,
+        event_id=event_id,
+        canal=canal,
+    )
+    existing = _find_notification_by_key(idempotency_key)
+    if existing:
+        notification_id = existing.id
+        if existing.statut in {"sent", "read"}:
+            return notification_id, existing.statut, False
+        retry_stale_pending = (
+            existing.statut == "pending"
+            and existing.updated_at is not None
+            and existing.updated_at
+            < now - timedelta(hours=1)
+        )
+        if existing.statut != "failed" and not retry_stale_pending:
+            return notification_id, existing.statut, False
+        retry_query = Notification.query.filter_by(
+            id=existing.id,
+            statut=existing.statut,
+        )
+        if existing.statut == "pending":
+            retry_query = retry_query.filter(
+                Notification.updated_at == existing.updated_at,
             )
-            if distance > (artisan.rayon or 30):
-                continue
+        updated = retry_query.update(
+            {
+                "statut": "pending",
+                "attempt_count": Notification.attempt_count + 1,
+                "error_message": None,
+                "sent_at": None,
+                "updated_at": now,
+            },
+            synchronize_session=False,
+        )
+        if updated != 1:
+            db.session.rollback()
+            return None, None, False
+        db.session.commit()
+        return notification_id, "pending", True
+
+    notification = Notification(
+        destinataire_type=destinataire_type,
+        destinataire_id=destinataire_id,
+        type=notification_type,
+        titre=titre,
+        message=message,
+        lead_id=lead_id,
+        artisan_id=artisan_id,
+        canal=canal,
+        statut="pending",
+        event_id=event_id,
+        idempotency_key=idempotency_key,
+        attempt_count=1,
+        created_at=now,
+        updated_at=now,
+    )
+    db.session.add(notification)
+    try:
+        db.session.flush()
+        notification_id = notification.id
+        db.session.commit()
+        return notification_id, "pending", True
+    except IntegrityError:
+        db.session.rollback()
+        existing = _find_notification_by_key(idempotency_key)
+        if not existing:
+            return None, None, False
+        return existing.id, existing.statut, False
+    except OperationalError as exc:
+        db.session.rollback()
+        if "locked" not in str(exc).lower():
+            raise
+        existing = _find_notification_by_key(idempotency_key)
+        if not existing:
+            return None, None, False
+        return existing.id, existing.statut, False
+
+
+def _finish_notification(notification_id, success, error_message=None):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    status = "sent" if success else "failed"
+    values = {
+        "statut": status,
+        "error_message": None if success else error_message,
+        "sent_at": now if success else None,
+        "updated_at": now,
+    }
+
+    # Release the read transaction opened while claiming the notification before
+    # upgrading it to a write transaction (notably needed by SQLite).
+    db.session.rollback()
+    for attempt in range(5):
+        try:
+            updated = Notification.query.filter_by(
+                id=notification_id,
+                statut="pending",
+            ).update(values, synchronize_session=False)
+            if updated != 1:
+                db.session.rollback()
+                raise RuntimeError(
+                    f"Notification {notification_id} n'est plus en attente."
+                )
+            db.session.commit()
+            return
+        except OperationalError as exc:
+            db.session.rollback()
+            if (
+                "locked" not in str(exc).lower()
+                or attempt == 4
+            ):
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
+def log_notification(destinataire_type, destinataire_id, notification_type, lead_id=None, 
+                     artisan_id=None, canal=None, statut='sent', error_message=None, 
+                     event_id=None, titre=None, message=None):
+    """Enregistre une notification dans la base de données."""
+    try:
+        event_id = _notification_event_id(notification_type, lead_id, event_id)
+        notification = Notification(
+            destinataire_type=destinataire_type,
+            destinataire_id=destinataire_id,
+            type=notification_type,
+            titre=titre,
+            message=message,
+            lead_id=lead_id,
+            artisan_id=artisan_id,
+            canal=canal,
+            statut=statut,
+            error_message=error_message,
+            event_id=event_id,
+            idempotency_key=Notification.create_unique_key(
+                destinataire_type,
+                destinataire_id,
+                notification_type,
+                lead_id=lead_id,
+                event_id=event_id,
+                canal=canal,
+            ),
+            attempt_count=1,
+            sent_at=(
+                datetime.now(timezone.utc).replace(tzinfo=None)
+                if statut == "sent"
+                else None
+            ),
+        )
+        db.session.add(notification)
+        db.session.commit()
+        return notification
+    except Exception as exc:
+        db.session.rollback()
+        logger.error(f"Erreur enregistrement notification {notification_type}: {exc}")
+        return None
+
+
+def send_notification_to_artisan(artisan, notification_type, lead, canal=None, titre=None, message=None, event_id=None):
+    """Envoie une notification à un artisan spécifique.
+    
+    Respecte les préférences de notification de l'artisan.
+    Évite les doublons via la table Notification.
+    
+    Args:
+        artisan: L'artisan destinataire (objet Artisan avec les attributs nécessaires)
+        notification_type: Type de notification (ex: 'new_lead', 'lead_purchased')
+        lead: Le lead concerné (objet Lead)
+        canal: Canal spécifique (whatsapp, email, sms) ou None pour tous
+        titre: Titre de la notification (optionnel)
+        message: Message de la notification (optionnel)
+        event_id: ID de l'événement source pour éviter les doublons (ex: PaymentIntent ID)
+    
+    Note: Cette fonction doit être appelée dans un contexte Flask app_context pour accéder à la base.
+          Les objets artisan et lead doivent être attachés à une session SQLAlchemy valide.
+    """
+    if not artisan or not lead:
+        return False
+    
+    # Extraire les IDs
+    artisan_id = artisan.id if hasattr(artisan, 'id') else artisan
+    lead_id = lead.id if hasattr(lead, 'id') else lead
+
+    if (
+        getattr(lead, "demande_type", None) == "directe"
+        and artisan_id != lead.direct_artisan_id
+    ):
+        logger.warning(
+            "Notification directe refusée pour artisan %s et lead %s",
+            artisan_id,
+            lead_id,
+        )
+        return False
+    
+    # Préparer les messages par défaut si non fournis
+    if not titre or not message:
+        titre, message = generate_notification_content(notification_type, artisan, lead)
+    enabled_channels = {
+        "whatsapp": getattr(artisan, "notif_whatsapp", True),
+        "email": getattr(artisan, "notif_email", True),
+        "sms": getattr(artisan, "notif_sms", True),
+    }
+    channels = (
+        [canal] if canal in enabled_channels and enabled_channels[canal]
+        else [] if canal
+        else [channel for channel, enabled in enabled_channels.items() if enabled]
+    )
+
+    if not channels:
+        log_notification(
+            "artisan",
+            artisan_id,
+            notification_type,
+            lead_id=lead_id,
+            artisan_id=artisan_id,
+            statut="skipped",
+            error_message="Aucun canal de notification activé.",
+            event_id=event_id,
+            titre=titre,
+            message=message,
+        )
+        return False
+
+    event_id = _notification_event_id(notification_type, lead_id, event_id)
+    any_succeeded = False
+    for channel in channels:
+        enabled = (
+            channel == "whatsapp" and getattr(artisan, "notif_whatsapp", True)
+        ) or (
+            channel == "email" and getattr(artisan, "notif_email", True)
+        ) or (
+            channel == "sms" and getattr(artisan, "notif_sms", True)
+        )
+        if not enabled:
+            continue
+
+        notification_id, notification_status, claimed = _claim_notification(
+            "artisan",
+            artisan_id,
+            notification_type,
+            lead_id,
+            artisan_id,
+            channel,
+            event_id,
+            titre,
+            message,
+        )
+        if not claimed:
+            if notification_status in {"sent", "read"}:
+                any_succeeded = True
+            continue
+
+        try:
+            if channel == "whatsapp":
+                success = send_whatsapp(artisan.telephone, message)
+            elif channel == "email":
+                success = send_brevo_email(artisan.email, titre, message)
+            elif channel == "sms":
+                success = send_sms(artisan.telephone, message)
+            else:
+                success = False
+        except Exception as exc:
+            logger.exception(
+                "Échec notification %s canal=%s artisan=%s lead=%s",
+                notification_type,
+                channel,
+                artisan_id,
+                lead_id,
+            )
+            success = False
+            error_message = str(exc)[:500]
         else:
-            if not artisan.ville or not lead.client_ville:
-                continue
-            if artisan.ville.strip().casefold() != lead.client_ville.strip().casefold():
-                continue
-
-        message_wa = (
-            f"🔔 *BâtiSwift* — Nouveau lead !\n\n"
-            f"📍 Ville : {lead.client_ville}\n"
-            f"🔧 Travaux : {lead.type_travaux}\n"
-            f"⚡ Urgence : {lead.urgence}\n"
-            f"📝 {(lead.description or '')[:120]}...\n\n"
-            f"💶 Lead : 10€ → {FRONTEND_URL}/dashboard.html"
-        )
-
-        if getattr(artisan, "notif_whatsapp", True):
-            send_whatsapp(artisan.telephone, message_wa)
-        if getattr(artisan, "notif_email", True):
-            send_new_lead_email(artisan, lead)
-        if getattr(artisan, "notif_sms", True):
-            send_sms(
-                artisan.telephone,
-                f"🔔 BâtiSwift: Nouveau lead {lead.client_ville} - "
-                f"{lead.type_travaux}. {FRONTEND_URL}/dashboard.html",
+            error_message = (
+                None if success else "Échec d'envoi sur le canal " + channel
             )
+
+        try:
+            _finish_notification(notification_id, success, error_message)
+        except Exception:
+            db.session.rollback()
+            logger.exception(
+                "Impossible d'enregistrer l'état notification id=%s",
+                notification_id,
+            )
+            continue
+        any_succeeded = any_succeeded or success
+
+    return any_succeeded
+
+
+def send_notification_to_client(artisan, notification_type, lead, event_id, titre, message):
+    if not artisan or not lead or not lead.client_telephone:
+        return False
+
+    channels = [
+        channel
+        for channel, enabled in (
+            ("whatsapp", getattr(artisan, "notif_whatsapp", True)),
+            ("sms", getattr(artisan, "notif_sms", True)),
+        )
+        if enabled
+    ]
+    if not channels:
+        log_notification(
+            "client",
+            lead.client_id or 0,
+            notification_type,
+            lead_id=lead.id,
+            artisan_id=artisan.id,
+            statut="skipped",
+            error_message="Aucun canal de notification activé.",
+            event_id=event_id,
+            titre=titre,
+            message=message,
+        )
+        return False
+
+    any_succeeded = False
+    for channel in channels:
+        notification_id, notification_status, claimed = _claim_notification(
+            "client",
+            lead.client_id or 0,
+            notification_type,
+            lead.id,
+            artisan.id,
+            channel,
+            event_id,
+            titre,
+            message,
+        )
+        if not claimed:
+            if notification_status in {"sent", "read"}:
+                any_succeeded = True
+            continue
+
+        try:
+            if channel == "whatsapp":
+                success = send_whatsapp(lead.client_telephone, message)
+            else:
+                success = send_sms(lead.client_telephone, message)
+        except Exception:
+            logger.exception(
+                "Échec notification client %s canal=%s lead=%s",
+                notification_type,
+                channel,
+                lead.id,
+            )
+            success = False
+            error_message = "Exception pendant l'envoi du canal " + channel
+        else:
+            error_message = (
+                None if success else "Échec d'envoi sur le canal " + channel
+            )
+
+        try:
+            _finish_notification(notification_id, success, error_message)
+        except Exception:
+            db.session.rollback()
+            logger.exception(
+                "Impossible d'enregistrer l'état notification client id=%s",
+                notification_id,
+            )
+            continue
+        any_succeeded = any_succeeded or success
+    return any_succeeded
+
+
+def generate_notification_content(notification_type, artisan, lead):
+    """Génère le titre et le message pour une notification."""
+    if notification_type == 'new_lead':
+        titre = "🔔 Nouveau lead disponible"
+        message = f"Nouveau lead à {lead.client_ville} pour {lead.type_travaux}. Urgence: {lead.urgence}. {FRONTEND_URL}/dashboard.html"
+    elif notification_type == 'direct_request':
+        titre = "🎯 Nouvelle demande directe"
+        message = f"Vous avez reçu une demande directe de {lead.client_nom} à {lead.client_ville} pour {lead.type_travaux}. {FRONTEND_URL}/dashboard.html"
+    elif notification_type == 'lead_purchased':
+        titre = "✅ Lead acheté"
+        message = f"Lead acheté ! Client: {lead.client_nom}, Tél: {lead.client_telephone}, Ville: {lead.client_ville}, Travaux: {lead.type_travaux}"
+    elif notification_type == 'status_change':
+        titre = "📊 Statut du lead mis à jour"
+        message = f"Le statut du lead pour {lead.client_nom} ({lead.type_travaux}) a été mis à jour."
+    elif notification_type == 'relance_artisan':
+        titre = "📧 Relance"
+        message = f"Pensez à relancer votre client {lead.client_nom} pour le devis."
+    elif notification_type == 'relance_client':
+        titre = "📧 Relance devis"
+        message = f"Bonjour, concernant le devis de {artisan.nom_entreprise or artisan.nom} pour vos travaux ({lead.type_travaux}), avez-vous des questions ?"
+    elif notification_type == 'avis_request':
+        titre = "⭐ Demande d'avis"
+        message = f"Pensez à demander un avis à {lead.client_nom} après le chantier."
+    else:
+        titre = "BâtiSwift Notification"
+        message = "Vous avez une nouvelle notification de BâtiSwift."
+    
+    return titre, message
+
+
+def notify_artisans(lead):
+    """Notifie les artisans concernés par un nouveau lead.
+    
+    Pour une demande directe : seul l'artisan ciblé (direct_artisan_id) est notifié.
+    Pour une demande générale : tous les artisans éligibles (zone géographique) sont notifiés.
+    
+    Respecte les préférences de notification et évite les doublons.
+    """
+    if not lead:
+        return
+    
+    artisans = Artisan.query.filter_by(role="artisan", confirmed=True).all()
+    
+    for artisan in artisans:
+        if not can_notify_artisan(artisan, lead):
+            continue
+        
+        # Déterminer le type de notification
+        notification_type = 'direct_request' if lead.demande_type == "directe" else 'new_lead'
+        
+        # Générer le message
+        titre, message = generate_notification_content(notification_type, artisan, lead)
+        
+        # Envoyer la notification
+        send_notification_to_artisan(
+            artisan,
+            notification_type,
+            lead,
+            titre=titre,
+            message=message,
+            event_id=f"{notification_type}:lead:{lead.id}",
+        )
 
 # ============================================================
 # ROUTES — SANTÉ
@@ -1113,6 +1605,11 @@ def update_settings():
             if field in data and data[field] is not None:
                 setattr(artisan, field, str(data[field]).strip())
 
+        if "profil_public" in data:
+            if not isinstance(data["profil_public"], bool):
+                return jsonify({"error": "profil_public doit être un booléen."}), 400
+            artisan.profil_public = data["profil_public"]
+
         if "ville" in data and data["ville"] is not None:
             artisan.ville = str(data["ville"]).strip()
             artisan.latitude, artisan.longitude = geocode_ville(artisan.ville)
@@ -1338,20 +1835,22 @@ def update_notifications():
         return jsonify({"error": "Compte introuvable."}), 404
 
     data = request.get_json(silent=True) or {}
+    boolean_fields = (
+        "notif_sms",
+        "notif_whatsapp",
+        "notif_email",
+        "deepl_enabled",
+    )
+    if any(
+        field in data and not isinstance(data[field], bool)
+        for field in boolean_fields
+    ):
+        return jsonify({"error": "Les préférences doivent être booléennes."}), 400
 
     try:
-        for field in (
-            "notif_sms",
-            "notif_whatsapp",
-            "notif_email",
-            "deepl_enabled",
-        ):
+        for field in boolean_fields:
             if field in data:
-                setattr(
-                    artisan,
-                    field,
-                    bool(data[field])
-                )
+                setattr(artisan, field, data[field])
 
         for field in (
             "horaires_debut",
@@ -1500,6 +1999,221 @@ def client_request():
     return _process_client_request(data)
 
 
+def _matches_direct_request(lead, artisan_id, client_id, fields):
+    return (
+        lead.demande_type == "directe"
+        and lead.direct_artisan_id == artisan_id
+        and lead.client_id == client_id
+        and lead.client_nom == fields["client_nom"]
+        and lead.client_telephone == fields["client_telephone"]
+        and lead.client_ville == fields["client_ville"]
+        and lead.description == fields["description"]
+        and lead.type_travaux == fields["type_travaux"]
+        and lead.urgence == fields["urgence"]
+    )
+
+
+@app.route(
+    "/api/artisans/public/<int:artisan_id>/requests",
+    methods=["POST"],
+)
+@limiter.limit("5 per hour")
+def create_direct_artisan_request(artisan_id):
+    if not app.config.get("DIRECT_REQUESTS_ENABLED", False):
+        return jsonify({
+            "error": "Les demandes directes ne sont pas encore activées."
+        }), 503
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Le formulaire est invalide."}), 400
+
+    client_id = None
+    authorization = request.headers.get("Authorization", "").strip()
+    if authorization:
+        scheme, separator, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not separator or not token.strip():
+            return jsonify({"error": "Token invalide."}), 401
+        try:
+            payload = jwt.decode(
+                token.strip(),
+                JWT_SECRET,
+                algorithms=["HS256"],
+            )
+            client_id = int(payload.get("sub"))
+        except (jwt.InvalidTokenError, TypeError, ValueError):
+            return jsonify({"error": "Token invalide."}), 401
+        if not db.session.get(Artisan, client_id):
+            return jsonify({"error": "Compte introuvable."}), 401
+
+    client_nom = data.get("client_nom")
+    client_telephone = data.get("client_telephone")
+    client_ville = data.get("client_ville")
+    description = data.get("description")
+    type_travaux = data.get("type_travaux")
+    urgence = data.get("urgence")
+    submission_key = data.get("submission_key")
+
+    fields = {
+        "client_nom": client_nom,
+        "client_telephone": client_telephone,
+        "client_ville": client_ville,
+        "description": description,
+        "type_travaux": type_travaux,
+        "urgence": urgence,
+    }
+    if not all(isinstance(value, str) for value in fields.values()):
+        return jsonify({"error": "Tous les champs du formulaire sont requis."}), 400
+    fields = {key: value.strip() for key, value in fields.items()}
+    client_nom = fields["client_nom"]
+    client_telephone = fields["client_telephone"]
+    client_ville = fields["client_ville"]
+    description = fields["description"]
+    type_travaux = fields["type_travaux"]
+    urgence = fields["urgence"]
+
+    if not 2 <= len(client_nom) <= 100:
+        return jsonify({"error": "Le nom doit contenir entre 2 et 100 caractères."}), 400
+    phone_digits = re.sub(r"\D", "", client_telephone)
+    if (
+        len(client_telephone) > 24
+        or not re.fullmatch(r"\+?[0-9().\s-]{7,23}", client_telephone)
+        or not 8 <= len(phone_digits) <= 15
+    ):
+        return jsonify({"error": "Le numéro de téléphone est invalide."}), 400
+    if not 2 <= len(client_ville) <= 100:
+        return jsonify({"error": "La ville doit contenir entre 2 et 100 caractères."}), 400
+    if not 10 <= len(description) <= 5000:
+        return jsonify({"error": "La description doit contenir entre 10 et 5 000 caractères."}), 400
+
+    allowed_work_types = {
+        "plomberie",
+        "electricite",
+        "peinture",
+        "maconnerie",
+        "chauffage",
+        "menuiserie",
+        "toiture",
+        "serrurerie",
+        "autre",
+    }
+    if type_travaux not in allowed_work_types:
+        return jsonify({"error": "Le type de travaux est invalide."}), 400
+    if urgence not in {"immediate", "normale", "faible"}:
+        return jsonify({"error": "Le niveau d'urgence est invalide."}), 400
+    if data.get("consentement_coordonnees") is not True:
+        return jsonify({
+            "error": "Votre consentement au partage des coordonnées est obligatoire."
+        }), 400
+
+    try:
+        parsed_key = uuid.UUID(str(submission_key))
+    except (ValueError, TypeError, AttributeError):
+        return jsonify({"error": "Identifiant de soumission invalide."}), 400
+    submission_key = str(parsed_key)
+
+    target = _public_artisan_query().filter_by(id=artisan_id).first()
+    if not target:
+        return jsonify({"error": "Profil artisan introuvable."}), 404
+
+    existing = Lead.query.filter_by(submission_key=submission_key).first()
+    if existing:
+        if _matches_direct_request(
+            existing,
+            target.id,
+            client_id,
+            fields,
+        ):
+            return jsonify({
+                "success": True,
+                "lead_id": existing.id,
+                "duplicate": True,
+            }), 200
+        return jsonify({
+            "error": "Cet identifiant de soumission a déjà été utilisé."
+        }), 409
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    latitude, longitude = geocode_ville(client_ville)
+    lead = Lead(
+        client_id=client_id,
+        client_nom=client_nom,
+        client_telephone=client_telephone,
+        client_ville=client_ville,
+        latitude=latitude,
+        longitude=longitude,
+        description=description,
+        type_travaux=type_travaux,
+        urgence=urgence,
+        statut="disponible",
+        artisan_id=None,
+        direct_artisan_id=target.id,
+        demande_type="directe",
+        consentement_coordonnees=True,
+        consentement_at=now,
+        consentement_version=DIRECT_REQUEST_CONSENT_VERSION,
+        submission_key=submission_key,
+        statut_lead="nouveau",
+    )
+    lead.set_historique([{
+        "type": "demande_directe_creee",
+        "date": now.replace(tzinfo=timezone.utc).isoformat(),
+        "consentement_version": DIRECT_REQUEST_CONSENT_VERSION,
+    }])
+
+    try:
+        db.session.add(lead)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        existing = Lead.query.filter_by(submission_key=submission_key).first()
+        if existing and _matches_direct_request(
+            existing,
+            target.id,
+            client_id,
+            fields,
+        ):
+            return jsonify({
+                "success": True,
+                "lead_id": existing.id,
+                "duplicate": True,
+            }), 200
+        if existing:
+            return jsonify({
+                "error": "Cet identifiant de soumission a déjà été utilisé."
+            }), 409
+        logger.error("Contrainte de base de données lors d'une demande directe.")
+        return jsonify({"error": "La demande n'a pas pu être enregistrée."}), 500
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        logger.error(
+            "Erreur de base de données lors d'une demande directe (%s).",
+            type(exc).__name__,
+        )
+        return jsonify({"error": "La demande n'a pas pu être enregistrée."}), 500
+
+    try:
+        send_notification_to_artisan(
+            target,
+            "direct_request",
+            lead,
+            event_id=f"direct-request:{lead.id}",
+        )
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Erreur notification de demande directe lead=%s artisan=%s",
+            lead.id,
+            target.id,
+        )
+
+    return jsonify({
+        "success": True,
+        "lead_id": lead.id,
+        "duplicate": False,
+    }), 201
+
+
 @app.route("/api/client/leads", methods=["GET"])
 @require_auth
 def client_leads():
@@ -1516,7 +2230,12 @@ def client_leads():
 # ============================================================
 @app.route("/api/leads/available", methods=["GET"])
 def leads_available():
-    leads = Lead.query.filter_by(statut="disponible").order_by(Lead.date_creation.desc()).all()
+    leads = (
+        Lead.query
+        .filter_by(statut="disponible", demande_type="generale")
+        .order_by(Lead.date_creation.desc())
+        .all()
+    )
     return jsonify({"leads": [lead.to_dict() for lead in leads], "total": len(leads)})
 
 
@@ -1525,13 +2244,30 @@ def leads_available():
 def artisan_leads():
     artisan = db.session.get(Artisan, request.artisan_id)
 
-    available_raw = Lead.query.filter_by(statut="disponible").order_by(Lead.date_creation.desc()).all()
+    available_raw = (
+        Lead.query
+        .filter(
+            Lead.statut == "disponible",
+            or_(
+                Lead.demande_type == "generale",
+                and_(
+                    Lead.demande_type == "directe",
+                    Lead.direct_artisan_id == artisan.id,
+                ),
+            ),
+        )
+        .order_by(Lead.date_creation.desc())
+        .all()
+    )
     available = []
     for lead in available_raw:
         distance = None
         if artisan.latitude is not None and artisan.longitude is not None and lead.latitude is not None and lead.longitude is not None:
             distance = haversine(artisan.latitude, artisan.longitude, lead.latitude, lead.longitude)
-            if distance > (artisan.rayon or 30):
+            if (
+                lead.demande_type == "generale"
+                and distance > (artisan.rayon or 30)
+            ):
                 continue
 
         lead_dict = lead.to_dict()
@@ -1662,7 +2398,10 @@ def leads_map():
     lat = request.args.get("lat", type=float)
     lon = request.args.get("lon", type=float)
 
-    leads = Lead.query.filter_by(statut="disponible").all()
+    leads = Lead.query.filter_by(
+        statut="disponible",
+        demande_type="generale",
+    ).all()
     if rayon is not None and lat is not None and lon is not None:
         leads = [
             lead for lead in leads
@@ -1714,11 +2453,119 @@ def artisans_map():
     return jsonify({"zones": zones, "total": sum(z["count"] for z in zones.values())})
 
 
+def _public_artisan_query():
+    return Artisan.query.filter_by(
+        role="artisan",
+        confirmed=True,
+        profil_public=True,
+    )
+
+
+def _public_artisan_specialties(artisan):
+    values = re.split(r"[,;]", artisan.specialite or "")
+    return sorted(
+        {value.strip() for value in values if value.strip()},
+        key=str.casefold,
+    )
+
+
+def _city_level_public_coordinates(artisan):
+    if artisan.latitude is None or artisan.longitude is None:
+        return None, None
+    try:
+        city_latitude = float(artisan.latitude)
+        city_longitude = float(artisan.longitude)
+    except (TypeError, ValueError):
+        return None, None
+
+    if not math.isfinite(city_latitude) or not math.isfinite(city_longitude):
+        return None, None
+    return round(city_latitude, 2), round(city_longitude, 2)
+
+
+def _public_artisan_profile(artisan):
+    return {
+        "id": artisan.id,
+        "nom_entreprise": (artisan.nom_entreprise or "").strip() or None,
+        "specialites": _public_artisan_specialties(artisan),
+        "ville": (artisan.ville or "").strip(),
+    }
+
+
+def _normalize_public_filter(value):
+    return "".join(
+        character
+        for character in unicodedata.normalize("NFD", value.casefold())
+        if unicodedata.category(character) != "Mn"
+    )
+
+
+@app.route("/api/artisans/public/map", methods=["GET"])
+def public_artisans_map():
+    try:
+        latitude = float(request.args["lat"])
+        longitude = float(request.args["lon"])
+        radius = int(request.args["rayon"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"error": "lat, lon et rayon sont requis."}), 400
+
+    if (
+        not math.isfinite(latitude)
+        or not math.isfinite(longitude)
+        or not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
+        or not 1 <= radius <= 500
+    ):
+        return jsonify({"error": "Le centre ou le rayon est invalide."}), 400
+
+    requested_specialty = _normalize_public_filter(
+        request.args.get("specialite", "").strip()
+    )
+    if len(requested_specialty) > 100:
+        return jsonify({"error": "Le filtre métier est trop long."}), 400
+
+    profiles = []
+    artisans = _public_artisan_query().order_by(Artisan.id.asc()).all()
+    for artisan in artisans:
+        city = (artisan.ville or "").strip()
+        city_latitude, city_longitude = _city_level_public_coordinates(artisan)
+        if not city or city_latitude is None or city_longitude is None:
+            continue
+        if not -90 <= city_latitude <= 90 or not -180 <= city_longitude <= 180:
+            continue
+        if haversine(latitude, longitude, city_latitude, city_longitude) > radius:
+            continue
+
+        profile = _public_artisan_profile(artisan)
+        if requested_specialty and not any(
+            _normalize_public_filter(specialty) == requested_specialty
+            for specialty in profile["specialites"]
+        ):
+            continue
+
+        profile["latitude"] = city_latitude
+        profile["longitude"] = city_longitude
+        profiles.append(profile)
+
+    return jsonify({"artisans": profiles, "total": len(profiles)})
+
+
+@app.route("/api/artisans/public/<int:artisan_id>", methods=["GET"])
+def public_artisan_detail(artisan_id):
+    artisan = _public_artisan_query().filter_by(id=artisan_id).first()
+    if not artisan:
+        return jsonify({"error": "Profil artisan introuvable."}), 404
+    return jsonify({"artisan": _public_artisan_profile(artisan)})
+
+
 @app.route("/api/map/stats", methods=["GET"])
 def map_stats():
     return jsonify({
         "total_artisans": Artisan.query.filter_by(role="artisan", confirmed=True).count(),
-        "total_leads": Lead.query.filter_by(statut="disponible").count(),
+        "total_leads": Lead.query.filter_by(
+            statut="disponible",
+            demande_type="generale",
+        ).count(),
     })
 
 # ============================================================
@@ -1815,15 +2662,32 @@ def update_lead_statut(lead_id):
     if new_statut and new_statut not in allowed:
         return jsonify({"error": "Statut invalide."}), 400
 
+    old_statut = lead.statut_lead
     if new_statut:
         lead.statut_lead = new_statut
         db.session.commit()
+        
+        # Envoyer notification de changement de statut
+        if new_statut != old_statut:
+            artisan = db.session.get(Artisan, request.artisan_id)
+            if artisan:
+                send_notification_to_artisan(
+                    artisan,
+                    'status_change',
+                    lead,
+                    event_id=f"statut_{new_statut}_{lead.id}"
+                )
+        
+        # Notification spécifique pour demander un avis quand le chantier est terminé
         if new_statut == "terminé":
             artisan = db.session.get(Artisan, request.artisan_id)
             if artisan:
-                send_avis_email(artisan, lead)
-                if getattr(artisan, "notif_sms", True):
-                    send_sms(artisan.telephone, f"📝 BâtiSwift: Pensez à demander un avis à {lead.client_nom} pour le chantier terminé.")
+                send_notification_to_artisan(
+                    artisan,
+                    'avis_request',
+                    lead,
+                    event_id=f"avis_request_{lead.id}"
+                )
 
     return jsonify({"success": True, "statut_lead": lead.statut_lead})
 
@@ -1873,9 +2737,13 @@ def request_avis(lead_id):
         return jsonify({"error": "Lead introuvable."}), 404
 
     artisan = db.session.get(Artisan, request.artisan_id)
-    send_avis_email(artisan, lead)
-    if getattr(artisan, "notif_sms", True):
-        send_sms(artisan.telephone, f"📝 BâtiSwift: Demande d'avis envoyée pour {lead.client_nom}.")
+    if artisan:
+        send_notification_to_artisan(
+            artisan,
+            'avis_request',
+            lead,
+            event_id=f"manual_avis_{lead.id}_{datetime.now(timezone.utc).isoformat()}"
+        )
     return jsonify({"success": True, "message": "Demande d'avis envoyée."})
 
 # ============================================================
@@ -2097,33 +2965,293 @@ Réponse courte et utile :"""
 @app.route("/api/stats", methods=["GET"])
 def stats():
     return jsonify({
-        "leads_disponibles": Lead.query.filter_by(statut="disponible").count(),
+        "leads_disponibles": Lead.query.filter_by(
+            statut="disponible",
+            demande_type="generale",
+        ).count(),
         "artisans_inscrits": Artisan.query.filter_by(role="artisan").count(),
-        "leads_total": Lead.query.count(),
-        "leads_vendus": Lead.query.filter_by(statut="acheté").count(),
+        "leads_total": Lead.query.filter_by(demande_type="generale").count(),
+        "leads_vendus": Lead.query.filter_by(
+            statut="acheté",
+            demande_type="generale",
+        ).count(),
     })
 
 # ============================================================
 # STRIPE — ACHAT LEAD
 # ============================================================
+def _payment_intent_value(intent, key, default=None):
+    getter = getattr(intent, "get", None)
+    if callable(getter):
+        return getter(key, default)
+    return getattr(intent, key, default)
+
+
+def _clear_lead_payment_lock(attempt):
+    Lead.query.filter(
+        Lead.id == attempt.lead_id,
+        Lead.purchase_pending_artisan_id == attempt.artisan_id,
+        Lead.purchase_pending_request_key == attempt.request_key,
+    ).update(
+        {
+            "purchase_pending_artisan_id": None,
+            "purchase_pending_request_key": None,
+            "purchase_pending_expires_at": None,
+        },
+        synchronize_session=False,
+    )
+
+
+def _payment_attempt_status(attempt, intent):
+    status = _payment_intent_value(intent, "status", "")
+    if status in {
+        "requires_payment_method",
+        "requires_confirmation",
+        "requires_action",
+        "processing",
+        "requires_capture",
+        "succeeded",
+        "canceled",
+    }:
+        attempt.status = status
+    return status
+
+
+def _intent_matches_attempt(intent, attempt):
+    metadata = _payment_intent_value(intent, "metadata", {}) or {}
+    return (
+        _payment_intent_value(intent, "id") == attempt.stripe_payment_intent_id
+        and _payment_intent_value(intent, "amount") == attempt.amount_cents
+        and str(_payment_intent_value(intent, "currency", "")).lower()
+        == attempt.currency.lower()
+        and str(metadata.get("purchase_type", "")) == "lead_purchase"
+        and str(metadata.get("lead_id", "")) == str(attempt.lead_id)
+        and str(metadata.get("artisan_id", "")) == str(attempt.artisan_id)
+        and str(metadata.get("attempt_id", "")) == str(attempt.id)
+    )
+
+
+def _create_or_retrieve_attempt_intent(attempt):
+    if attempt.stripe_payment_intent_id:
+        intent = stripe.PaymentIntent.retrieve(attempt.stripe_payment_intent_id)
+        if not _intent_matches_attempt(intent, attempt):
+            raise ValueError("Le PaymentIntent ne correspond pas à la tentative.")
+    else:
+        intent = stripe.PaymentIntent.create(
+            amount=attempt.amount_cents,
+            currency=attempt.currency,
+            metadata={
+                "purchase_type": "lead_purchase",
+                "lead_id": str(attempt.lead_id),
+                "artisan_id": str(attempt.artisan_id),
+                "attempt_id": str(attempt.id),
+            },
+            description=f"BâtiSwift — achat lead #{attempt.lead_id}",
+            idempotency_key=attempt.stripe_idempotency_key,
+        )
+        intent_id = _payment_intent_value(intent, "id")
+        if not intent_id or not _payment_intent_value(intent, "client_secret"):
+            raise ValueError("Stripe n'a pas retourné un PaymentIntent utilisable.")
+        if (
+            _payment_intent_value(intent, "amount") != attempt.amount_cents
+            or str(_payment_intent_value(intent, "currency", "")).lower()
+            != attempt.currency.lower()
+        ):
+            raise ValueError("Le PaymentIntent créé ne correspond pas à la tentative.")
+        metadata = _payment_intent_value(intent, "metadata", {}) or {}
+        if (
+            str(metadata.get("purchase_type", "")) != "lead_purchase"
+            or str(metadata.get("lead_id", "")) != str(attempt.lead_id)
+            or str(metadata.get("artisan_id", "")) != str(attempt.artisan_id)
+            or str(metadata.get("attempt_id", "")) != str(attempt.id)
+        ):
+            raise ValueError("Les métadonnées du PaymentIntent sont incohérentes.")
+        attempt.stripe_payment_intent_id = intent_id
+
+    status = _payment_attempt_status(attempt, intent)
+    if status == "succeeded":
+        attempt.status = "awaiting_webhook"
+    elif status == "canceled":
+        _clear_lead_payment_lock(attempt)
+    elif status not in {
+        "requires_payment_method",
+        "requires_confirmation",
+        "requires_action",
+        "processing",
+        "requires_capture",
+    }:
+        raise ValueError("Statut PaymentIntent non pris en charge.")
+
+    db.session.commit()
+    return intent
+
+
+def _payment_intent_response(attempt):
+    if attempt.status == "succeeded":
+        return jsonify({
+            "status": "succeeded",
+            "request_key": attempt.request_key,
+        }), 200
+    if attempt.status == "awaiting_webhook":
+        return jsonify({
+            "status": "awaiting_webhook",
+            "request_key": attempt.request_key,
+        }), 202
+    if attempt.status in {"canceled", "refunded", "refund_pending"}:
+        return jsonify({"error": "Cette tentative de paiement n'est plus active."}), 409
+
+    try:
+        intent = _create_or_retrieve_attempt_intent(attempt)
+    except ValueError as exc:
+        db.session.rollback()
+        logger.error(
+            "PaymentIntent incohérent pour lead=%s artisan=%s: %s",
+            attempt.lead_id,
+            attempt.artisan_id,
+            exc,
+        )
+        return jsonify({"error": "Le paiement ne peut pas être préparé."}), 502
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Erreur Stripe PaymentIntent lead=%s artisan=%s",
+            attempt.lead_id,
+            attempt.artisan_id,
+        )
+        return jsonify({"error": "Erreur lors de la création du paiement Stripe."}), 502
+
+    if attempt.status == "awaiting_webhook":
+        return jsonify({
+            "status": "awaiting_webhook",
+            "request_key": attempt.request_key,
+        }), 202
+    if attempt.status == "canceled":
+        return jsonify({"error": "Cette tentative de paiement a été annulée."}), 409
+
+    return jsonify({
+        "client_secret": _payment_intent_value(intent, "client_secret"),
+        "publishable_key": os.environ.get("STRIPE_PUBLISHABLE_KEY", ""),
+        "request_key": attempt.request_key,
+        "status": attempt.status,
+    })
+
+
+def _cancel_expired_lead_payment(lead, attempt):
+    if not attempt:
+        result = Lead.query.filter(
+            Lead.id == lead.id,
+            Lead.purchase_pending_request_key
+            == lead.purchase_pending_request_key,
+            Lead.purchase_pending_expires_at <= datetime.utcnow(),
+        ).update(
+            {
+                "purchase_pending_artisan_id": None,
+                "purchase_pending_request_key": None,
+                "purchase_pending_expires_at": None,
+            },
+            synchronize_session=False,
+        )
+        db.session.commit()
+        return result == 1
+
+    try:
+        intent = _create_or_retrieve_attempt_intent(attempt)
+        status = _payment_intent_value(intent, "status", "")
+        if status in {"succeeded", "processing", "requires_capture"}:
+            attempt.status = (
+                "awaiting_webhook" if status == "succeeded" else status
+            )
+            lead.purchase_pending_expires_at = (
+                datetime.utcnow()
+                + timedelta(minutes=LEAD_PAYMENT_RESERVATION_MINUTES)
+            )
+            db.session.commit()
+            return False
+        if status != "canceled":
+            intent = stripe.PaymentIntent.cancel(
+                attempt.stripe_payment_intent_id,
+                idempotency_key=(
+                    "lead-purchase-cancel:"
+                    + attempt.stripe_payment_intent_id
+                ),
+            )
+            if _payment_intent_value(intent, "status") != "canceled":
+                db.session.rollback()
+                return False
+        attempt.status = "canceled"
+        _clear_lead_payment_lock(attempt)
+        db.session.commit()
+        return True
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Impossible d'annuler la tentative expirée du lead %s",
+            lead.id,
+        )
+        return False
+
+
 @app.route("/api/create-payment-intent", methods=["POST"])
 @require_artisan
 def create_payment_intent():
-    artisan = db.session.get(Artisan, request.artisan_id)
+    if not app.config.get("LEAD_PAYMENTS_ENABLED", False):
+        return jsonify({"error": "Les achats de leads sont désactivés."}), 503
     if not stripe.api_key:
         return jsonify({"error": "Stripe n'est pas configuré."}), 503
 
+    artisan = db.session.get(Artisan, request.artisan_id)
     data = request.get_json(silent=True) or {}
+    if "amount" in data or "currency" in data:
+        return jsonify({
+            "error": "Le montant et la devise sont déterminés par le serveur."
+        }), 400
+
     try:
         lead_id = int(data.get("lead_id"))
     except (TypeError, ValueError):
         return jsonify({"error": "lead_id invalide."}), 400
+    if lead_id < 1:
+        return jsonify({"error": "lead_id invalide."}), 400
 
-    lead = db.session.get(Lead, lead_id)
+    try:
+        request_key = str(uuid.UUID(str(data.get("request_key", ""))))
+    except (ValueError, TypeError, AttributeError):
+        return jsonify({"error": "request_key doit être un UUID valide."}), 400
+
+    try:
+        attempt = LeadPaymentAttempt.query.filter_by(
+            request_key=request_key,
+        ).first()
+        if attempt:
+            if attempt.lead_id != lead_id or attempt.artisan_id != artisan.id:
+                return jsonify({"error": "Cette clé de paiement est déjà utilisée."}), 409
+            if attempt.status in {"canceled", "refunded", "refund_pending"}:
+                return jsonify({"error": "Cette tentative de paiement n'est plus active."}), 409
+            return _payment_intent_response(attempt)
+
+        lead = db.session.get(Lead, lead_id)
+    except OperationalError as exc:
+        db.session.rollback()
+        message = str(exc).lower()
+        if "locked" not in message and "deadlock" not in message:
+            raise
+        logger.info("Lecture concurrente du lead %s reportée.", lead_id)
+        return jsonify({"error": "Ce lead est déjà réservé ou acheté."}), 409
     if not lead:
         return jsonify({"error": "Lead introuvable."}), 404
-    if lead.statut != "disponible":
+    if (
+        lead.statut != "disponible"
+        or lead.artisan_id is not None
+        or lead.stripe_payment_id is not None
+    ):
         return jsonify({"error": "Ce lead n'est plus disponible."}), 409
+    if lead.demande_type not in {"generale", "directe"}:
+        return jsonify({"error": "Le type de demande ne permet pas un achat."}), 409
+    if (
+        lead.demande_type == "directe"
+        and lead.direct_artisan_id != artisan.id
+    ):
+        return jsonify({"error": "Cette demande est réservée à l'artisan ciblé."}), 403
 
     if (
         artisan.latitude is not None
@@ -2135,20 +3263,187 @@ def create_payment_intent():
         if distance > (artisan.rayon or 30):
             return jsonify({"error": "Ce lead est hors de votre rayon."}), 403
 
+    now = datetime.utcnow()
+    if lead.purchase_pending_request_key:
+        try:
+            pending_attempt = LeadPaymentAttempt.query.filter_by(
+                request_key=lead.purchase_pending_request_key,
+            ).first()
+        except OperationalError as exc:
+            db.session.rollback()
+            message = str(exc).lower()
+            if "locked" not in message and "deadlock" not in message:
+                raise
+            logger.info("Lecture concurrente de la tentative du lead %s reportée.", lead_id)
+            return jsonify({"error": "Ce lead est déjà réservé ou acheté."}), 409
+        if (
+            lead.purchase_pending_expires_at
+            and lead.purchase_pending_expires_at > now
+        ):
+            if lead.purchase_pending_artisan_id != artisan.id:
+                return jsonify({"error": "Un paiement pour ce lead est déjà en cours."}), 409
+            if not pending_attempt:
+                return jsonify({"error": "La réservation du lead doit être réconciliée."}), 409
+            return _payment_intent_response(pending_attempt)
+        if not _cancel_expired_lead_payment(lead, pending_attempt):
+            return jsonify({
+                "error": "Le paiement précédent est encore en cours de vérification."
+            }), 409
+        db.session.expire_all()
+        lead = db.session.get(Lead, lead_id)
+
+    request_key_filter = Lead.purchase_pending_request_key.is_(None)
     try:
-        intent = stripe.PaymentIntent.create(
-            amount=1000,
-            currency="eur",
-            metadata={"lead_id": str(lead.id), "artisan_id": str(artisan.id)},
-            description=f"BâtiSwift — achat lead #{lead.id}",
+        result = Lead.query.filter(
+            Lead.id == lead_id,
+            Lead.statut == "disponible",
+            Lead.artisan_id.is_(None),
+            Lead.stripe_payment_id.is_(None),
+            Lead.purchase_pending_artisan_id.is_(None),
+            request_key_filter,
+            or_(
+                Lead.demande_type == "generale",
+                and_(
+                    Lead.demande_type == "directe",
+                    Lead.direct_artisan_id == artisan.id,
+                ),
+            ),
+        ).update(
+            {
+                "purchase_pending_artisan_id": artisan.id,
+                "purchase_pending_request_key": request_key,
+                "purchase_pending_expires_at": now
+                + timedelta(minutes=LEAD_PAYMENT_RESERVATION_MINUTES),
+            },
+            synchronize_session=False,
         )
+    except OperationalError as exc:
+        db.session.rollback()
+        message = str(exc).lower()
+        if "locked" not in message and "deadlock" not in message:
+            raise
+        logger.info("Réservation concurrente du lead %s refusée.", lead_id)
+        return jsonify({"error": "Ce lead est déjà réservé ou acheté."}), 409
+    if result != 1:
+        db.session.rollback()
+        db.session.expire_all()
+        existing_attempt = LeadPaymentAttempt.query.filter_by(
+            request_key=request_key,
+            lead_id=lead_id,
+            artisan_id=artisan.id,
+        ).first()
+        if existing_attempt:
+            return _payment_intent_response(existing_attempt)
+        return jsonify({"error": "Ce lead est déjà réservé ou acheté."}), 409
+
+    attempt = LeadPaymentAttempt(
+        lead_id=lead_id,
+        artisan_id=artisan.id,
+        request_key=request_key,
+        stripe_idempotency_key="lead-purchase:" + request_key,
+        amount_cents=LEAD_PRICE_CENTS,
+        currency=LEAD_CURRENCY,
+        status="creating",
+    )
+    db.session.add(attempt)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        existing_attempt = LeadPaymentAttempt.query.filter_by(
+            request_key=request_key,
+        ).first()
+        if (
+            existing_attempt
+            and existing_attempt.lead_id == lead_id
+            and existing_attempt.artisan_id == artisan.id
+        ):
+            return _payment_intent_response(existing_attempt)
+        return jsonify({"error": "Cette tentative de paiement existe déjà."}), 409
+
+    return _payment_intent_response(attempt)
+
+
+@app.route("/api/artisan/lead-purchases/<string:request_key>", methods=["GET"])
+@require_artisan
+def artisan_lead_purchase_status(request_key):
+    attempt = LeadPaymentAttempt.query.filter_by(
+        request_key=request_key,
+        artisan_id=request.artisan_id,
+    ).first()
+    if not attempt:
+        return jsonify({"error": "Tentative de paiement introuvable."}), 404
+
+    lead = db.session.get(Lead, attempt.lead_id)
+    return jsonify({
+        "request_key": attempt.request_key,
+        "status": attempt.status,
+        "lead_status": lead.statut if lead else None,
+        "purchased": bool(
+            lead
+            and lead.statut == "acheté"
+            and lead.artisan_id == request.artisan_id
+            and lead.stripe_payment_id == attempt.stripe_payment_intent_id
+        ),
+    })
+
+
+@app.route(
+    "/api/artisan/lead-purchases/<string:request_key>/cancel",
+    methods=["POST"],
+)
+@require_artisan
+def cancel_artisan_lead_purchase(request_key):
+    attempt = LeadPaymentAttempt.query.filter_by(
+        request_key=request_key,
+        artisan_id=request.artisan_id,
+    ).first()
+    if not attempt:
+        return jsonify({"error": "Tentative de paiement introuvable."}), 404
+    if attempt.status == "canceled":
+        return jsonify({"status": "canceled"})
+    if attempt.status in {"succeeded", "awaiting_webhook", "refund_pending"}:
         return jsonify({
-            "client_secret": intent.client_secret,
-            "publishable_key": os.environ.get("STRIPE_PUBLISHABLE_KEY", ""),
-        })
-    except Exception as exc:
-        logger.exception("Erreur Stripe PaymentIntent: %s", exc)
-        return jsonify({"error": "Erreur lors de la création du paiement Stripe."}), 502
+            "error": "Le paiement est en cours de confirmation et ne peut pas être annulé ici."
+        }), 409
+    if not attempt.stripe_payment_intent_id:
+        return jsonify({"error": "Le paiement est encore en préparation."}), 409
+
+    try:
+        intent = stripe.PaymentIntent.retrieve(
+            attempt.stripe_payment_intent_id,
+        )
+        status = _payment_intent_value(intent, "status", "")
+        if status in {"succeeded", "processing", "requires_capture"}:
+            attempt.status = (
+                "awaiting_webhook" if status == "succeeded" else status
+            )
+            db.session.commit()
+            return jsonify({
+                "error": "Le paiement est en cours de confirmation."
+            }), 409
+        if status != "canceled":
+            intent = stripe.PaymentIntent.cancel(
+                attempt.stripe_payment_intent_id,
+                idempotency_key=(
+                    "lead-purchase-cancel:"
+                    + attempt.stripe_payment_intent_id
+                ),
+            )
+            if _payment_intent_value(intent, "status") != "canceled":
+                return jsonify({"error": "Stripe n'a pas annulé le paiement."}), 502
+        attempt.status = "canceled"
+        _clear_lead_payment_lock(attempt)
+        db.session.commit()
+        return jsonify({"status": "canceled"})
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Erreur d'annulation du paiement lead=%s artisan=%s",
+            attempt.lead_id,
+            attempt.artisan_id,
+        )
+        return jsonify({"error": "Impossible d'annuler le paiement Stripe."}), 502
 
 # ============================================================
 # STRIPE — ABONNEMENT
@@ -2470,6 +3765,286 @@ def stripe_status():
 # ============================================================
 # WEBHOOK STRIPE
 # ============================================================
+def _refund_lead_payment(attempt, payment_intent_id, reason):
+    if attempt:
+        attempt.status = "refund_pending"
+        attempt.failure_code = reason[:100]
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            logger.exception(
+                "Impossible d'enregistrer le remboursement du PaymentIntent %s",
+                payment_intent_id,
+            )
+            return False
+
+    try:
+        refund = stripe.Refund.create(
+            payment_intent=payment_intent_id,
+            idempotency_key="lead-purchase-refund:" + payment_intent_id,
+        )
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Échec du remboursement du PaymentIntent %s (%s)",
+            payment_intent_id,
+            reason,
+        )
+        return False
+
+    if attempt:
+        attempt.refund_id = _payment_intent_value(refund, "id")
+        attempt.status = (
+            "refunded"
+            if _payment_intent_value(refund, "status") == "succeeded"
+            else "refund_pending"
+        )
+        if attempt.status == "refunded":
+            _clear_lead_payment_lock(attempt)
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            logger.exception(
+                "Remboursement Stripe créé mais statut non enregistré pour %s",
+                payment_intent_id,
+            )
+            return False
+    logger.error(
+        "PaymentIntent %s remboursé ou en remboursement (%s)",
+        payment_intent_id,
+        reason,
+    )
+    return True
+
+
+def _handle_lead_payment_intent_event(event_type, intent):
+    payment_intent_id = _payment_intent_value(intent, "id")
+    if not payment_intent_id:
+        logger.error("Webhook PaymentIntent sans identifiant.")
+        return False
+
+    metadata = _payment_intent_value(intent, "metadata", {}) or {}
+    attempt = LeadPaymentAttempt.query.filter_by(
+        stripe_payment_intent_id=payment_intent_id,
+    ).first()
+    if not attempt:
+        attempt_id = metadata.get("attempt_id")
+        try:
+            attempt_id = int(attempt_id)
+        except (TypeError, ValueError):
+            attempt_id = None
+        if attempt_id:
+            attempt = db.session.get(LeadPaymentAttempt, attempt_id)
+            if (
+                attempt
+                and attempt.stripe_payment_intent_id is None
+                and str(metadata.get("lead_id", "")) == str(attempt.lead_id)
+                and str(metadata.get("artisan_id", "")) == str(attempt.artisan_id)
+                and str(metadata.get("purchase_type", "")) == "lead_purchase"
+            ):
+                attempt.stripe_payment_intent_id = payment_intent_id
+                try:
+                    db.session.commit()
+                except IntegrityError:
+                    db.session.rollback()
+                    attempt = LeadPaymentAttempt.query.filter_by(
+                        stripe_payment_intent_id=payment_intent_id,
+                    ).first()
+                except Exception:
+                    db.session.rollback()
+                    logger.exception(
+                        "Impossible de rattacher le PaymentIntent %s à sa tentative",
+                        payment_intent_id,
+                    )
+                    return False
+
+    if not attempt:
+        if (
+            event_type == "payment_intent.succeeded"
+            and metadata.get("purchase_type") == "lead_purchase"
+        ):
+            return _refund_lead_payment(
+                None,
+                payment_intent_id,
+                "unmatched_payment_intent",
+            )
+        return True
+
+    if not _intent_matches_attempt(intent, attempt):
+        if event_type == "payment_intent.succeeded":
+            return _refund_lead_payment(
+                attempt,
+                payment_intent_id,
+                "payment_intent_mismatch",
+            )
+        logger.error(
+            "Webhook PaymentIntent incohérent pour la tentative %s",
+            attempt.id,
+        )
+        return True
+
+    if event_type != "payment_intent.succeeded":
+        if attempt.status in {
+            "succeeded",
+            "awaiting_webhook",
+            "refund_pending",
+            "refunded",
+            "canceled",
+        }:
+            return True
+        status = _payment_intent_value(intent, "status", "")
+        if event_type == "payment_intent.payment_failed":
+            attempt.status = "requires_payment_method"
+            error = _payment_intent_value(intent, "last_payment_error", {}) or {}
+            attempt.failure_code = str(error.get("code") or "payment_failed")[:100]
+        elif event_type == "payment_intent.canceled" and status == "canceled":
+            attempt.status = "canceled"
+            _clear_lead_payment_lock(attempt)
+        elif event_type == "payment_intent.processing" and status == "processing":
+            attempt.status = "processing"
+        else:
+            return True
+        db.session.commit()
+        return True
+
+    if attempt.status in {"refunded", "refund_pending"}:
+        return _refund_lead_payment(
+            attempt,
+            payment_intent_id,
+            attempt.failure_code or "payment_requires_refund",
+        )
+
+    if (
+        _payment_intent_value(intent, "status") != "succeeded"
+        or _payment_intent_value(intent, "amount_received")
+        != attempt.amount_cents
+    ):
+        return _refund_lead_payment(
+            attempt,
+            payment_intent_id,
+            "payment_status_or_amount_mismatch",
+        )
+
+    lead = db.session.get(Lead, attempt.lead_id)
+    artisan = db.session.get(Artisan, attempt.artisan_id)
+    if not lead or not artisan or artisan.role != "artisan" or not artisan.confirmed:
+        return _refund_lead_payment(
+            attempt,
+            payment_intent_id,
+            "lead_or_artisan_unavailable",
+        )
+    if (
+        lead.demande_type not in {"generale", "directe"}
+        or (
+            lead.demande_type == "directe"
+            and lead.direct_artisan_id != attempt.artisan_id
+        )
+    ):
+        return _refund_lead_payment(
+            attempt,
+            payment_intent_id,
+            "lead_target_mismatch",
+        )
+
+    if (
+        lead.statut == "acheté"
+        and lead.artisan_id == attempt.artisan_id
+        and lead.stripe_payment_id == payment_intent_id
+    ):
+        attempt.status = "succeeded"
+        db.session.commit()
+        return True
+
+    result = Lead.query.filter(
+        Lead.id == attempt.lead_id,
+        Lead.statut == "disponible",
+        Lead.artisan_id.is_(None),
+        Lead.stripe_payment_id.is_(None),
+        Lead.purchase_pending_artisan_id == attempt.artisan_id,
+        Lead.purchase_pending_request_key == attempt.request_key,
+        or_(
+            Lead.demande_type == "generale",
+            and_(
+                Lead.demande_type == "directe",
+                Lead.direct_artisan_id == attempt.artisan_id,
+            ),
+        ),
+    ).update(
+        {
+            "statut": "acheté",
+            "artisan_id": attempt.artisan_id,
+            "stripe_payment_id": payment_intent_id,
+            "purchased_at": datetime.now(timezone.utc).replace(tzinfo=None),
+            "purchase_pending_artisan_id": None,
+            "purchase_pending_request_key": None,
+            "purchase_pending_expires_at": None,
+        },
+        synchronize_session=False,
+    )
+    if result != 1:
+        db.session.rollback()
+        return _refund_lead_payment(
+            attempt,
+            payment_intent_id,
+            "lead_already_purchased_or_not_reserved",
+        )
+
+    attempt.status = "succeeded"
+    attempt.failure_code = None
+    db.session.commit()
+
+    lead = db.session.get(Lead, attempt.lead_id)
+    artisan = db.session.get(Artisan, attempt.artisan_id)
+    try:
+        log_lead_access(artisan.id, lead.id)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Achat attribué, mais journal d'accès non enregistré lead=%s artisan=%s",
+            lead.id,
+            artisan.id,
+        )
+
+    # Envoyer notification d'achat via le nouveau système (évite les doublons)
+    send_notification_to_artisan(
+        artisan, 
+        'lead_purchased', 
+        lead,
+        event_id=payment_intent_id  # Utiliser le PaymentIntent ID comme event_id pour éviter les doublons
+    )
+    
+    return True
+
+
+def _handle_lead_refund_event(charge):
+    payment_intent = _payment_intent_value(charge, "payment_intent")
+    payment_intent_id = (
+        payment_intent
+        if isinstance(payment_intent, str)
+        else _payment_intent_value(payment_intent, "id")
+    )
+    if not payment_intent_id:
+        return True
+    attempt = LeadPaymentAttempt.query.filter_by(
+        stripe_payment_intent_id=payment_intent_id,
+    ).first()
+    if not attempt or attempt.status not in {"refund_pending", "refunded"}:
+        return True
+    amount_refunded = _payment_intent_value(charge, "amount_refunded", 0) or 0
+    attempt.status = (
+        "refunded"
+        if amount_refunded >= attempt.amount_cents
+        else "refund_pending"
+    )
+    if attempt.status == "refunded":
+        _clear_lead_payment_lock(attempt)
+    db.session.commit()
+    return True
+
+
 @app.route("/api/webhook/stripe", methods=["POST"])
 def stripe_webhook():
     payload = request.data
@@ -2500,84 +4075,17 @@ def stripe_webhook():
     obj = event["data"]["object"]
 
     try:
-        if event_type == "payment_intent.succeeded":
-            intent = obj
-            metadata = intent.get("metadata", {})
-            lead_id = metadata.get("lead_id")
-            artisan_id = metadata.get("artisan_id")
+        if event_type in {
+            "payment_intent.succeeded",
+            "payment_intent.payment_failed",
+            "payment_intent.canceled",
+            "payment_intent.processing",
+        }:
+            if not _handle_lead_payment_intent_event(event_type, obj):
+                return jsonify({"error": "Le traitement du paiement doit être réessayé."}), 500
 
-            if lead_id and artisan_id:
-                lead_id_int = int(lead_id)
-                artisan_id_int = int(artisan_id)
-
-                # 1. Si ce paiement a déjà été traité (retry Stripe), on ignore.
-                deja_traite = Lead.query.filter_by(
-                    stripe_payment_id=intent["id"]
-                ).first()
-                if deja_traite:
-                    logger.info(
-                        "Webhook %s déjà traité (lead %s). Ignoré.",
-                        intent["id"], deja_traite.id,
-                    )
-                    return jsonify({"received": True})
-
-                # 2. Transition ATOMIQUE : un seul artisan peut gagner.
-                result = (
-                    Lead.query
-                    .filter_by(id=lead_id_int, statut="disponible")
-                    .update({
-                        "statut": "acheté",
-                        "artisan_id": artisan_id_int,
-                        "stripe_payment_id": intent["id"],
-                    })
-                )
-                db.session.commit()
-
-                # 3. Si result == 0, un autre artisan a gagné la course.
-                if result == 0:
-                    logger.error(
-                        "Course perdue sur lead %s. Paiement %s (artisan %s) "
-                        "à rembourser d'urgence.",
-                        lead_id_int, intent["id"], artisan_id_int,
-                    )
-                    return jsonify({"received": True})
-
-                # 4. On est le gagnant : notifications.
-                lead = db.session.get(Lead, lead_id_int)
-                artisan = db.session.get(Artisan, artisan_id_int)
-
-                if not lead or not artisan:
-                    logger.error(
-                        "Lead %s ou artisan %s introuvable après attribution.",
-                        lead_id_int, artisan_id_int,
-                    )
-                    return jsonify({"received": True})
-
-                # Traçabilité : on note l'achat comme un accès aux
-                # coordonnées du lead (Option C : consultation + achat).
-                try:
-                    log_lead_access(artisan_id_int, lead_id_int)
-                    db.session.commit()
-                except Exception as exc:
-                    db.session.rollback()
-                    logger.warning(
-                        "Impossible de tracer l'achat artisan=%s lead=%s : %s",
-                        artisan_id_int, lead_id_int, exc,
-                    )
-
-                message = (
-                    f"✅ *BâtiSwift* — Lead acheté !\n\n"
-                    f"👤 Client : {lead.client_nom}\n"
-                    f"📞 Tél : {lead.client_telephone}\n"
-                    f"📍 Ville : {lead.client_ville}\n"
-                    f"🔧 Travaux : {lead.type_travaux}\n"
-                    f"📝 {(lead.description or '')[:200]}"
-                )
-                if getattr(artisan, "notif_whatsapp", True):
-                    send_whatsapp(artisan.telephone, message)
-                send_lead_purchased_email(artisan, lead)
-                if getattr(artisan, "notif_sms", True):
-                    send_sms(artisan.telephone, f"✅ BâtiSwift: Lead acheté ! Client: {lead.client_nom} - {lead.client_telephone}")
+        elif event_type == "charge.refunded":
+            _handle_lead_refund_event(obj)
 
         elif event_type == "checkout.session.completed":
             session = obj
@@ -3390,6 +4898,124 @@ def reset_password():
     })
 
 # ============================================================
+# NOTIFICATIONS — API ENDPOINTS
+# ============================================================
+
+@app.route("/api/artisan/notifications", methods=["GET"])
+@require_artisan
+def get_artisan_notifications():
+    """Récupère l'historique des notifications d'un artisan."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+    
+    # Récupérer les notifications destinées à cet artisan
+    notifications = Notification.query.filter_by(
+        destinataire_type='artisan',
+        destinataire_id=artisan.id
+    ).order_by(Notification.created_at.desc()).all()
+    
+    return jsonify({
+        "success": True,
+        "notifications": [n.to_dict() for n in notifications],
+        "total": len(notifications)
+    })
+
+@app.route("/api/artisan/notifications/<int:notification_id>", methods=["GET"])
+@require_artisan
+def get_artisan_notification(notification_id):
+    """Récupère une notification spécifique."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+    
+    notification = Notification.query.filter_by(
+        id=notification_id,
+        destinataire_type='artisan',
+        destinataire_id=artisan.id
+    ).first()
+    
+    if not notification:
+        return jsonify({"error": "Notification introuvable."}), 404
+    
+    return jsonify({"success": True, "notification": notification.to_dict()})
+
+@app.route("/api/artisan/notifications/mark-read/<int:notification_id>", methods=["POST"])
+@require_artisan
+def mark_notification_read(notification_id):
+    """Marque une notification comme lue (statut = 'read')."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+    
+    notification = Notification.query.filter_by(
+        id=notification_id,
+        destinataire_type='artisan',
+        destinataire_id=artisan.id
+    ).first()
+    
+    if not notification:
+        return jsonify({"error": "Notification introuvable."}), 404
+    
+    if notification.statut == "sent":
+        notification.statut = "read"
+        notification.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.session.commit()
+    elif notification.statut != "read":
+        return jsonify({
+            "error": "Seules les notifications envoyées peuvent être marquées comme lues."
+        }), 409
+    
+    return jsonify({"success": True, "notification": notification.to_dict()})
+
+@app.route("/api/artisan/notification-count", methods=["GET"])
+@require_artisan
+def get_unread_notification_count():
+    """Récupère le nombre de notifications non lues."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+    
+    count = Notification.query.filter_by(
+        destinataire_type='artisan',
+        destinataire_id=artisan.id,
+        statut='sent'  # Les notifications 'sent' sont considérées comme non lues
+    ).count()
+    
+    return jsonify({"success": True, "unread_count": count})
+
+
+@app.route("/api/leads/<int:lead_id>/notifications", methods=["GET"])
+@require_artisan
+def get_lead_notifications(lead_id):
+    """Récupère l'historique des notifications pour un lead spécifique."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+    
+    lead = db.session.get(Lead, lead_id)
+    if not lead:
+        return jsonify({"error": "Lead introuvable."}), 404
+    
+    # Vérifier que l'artisan a accès à ce lead
+    if lead.artisan_id != artisan.id and lead.direct_artisan_id != artisan.id:
+        return jsonify({"error": "Accès refusé."}), 403
+    
+    # Récupérer toutes les notifications liées à ce lead
+    notifications = Notification.query.filter_by(
+        lead_id=lead_id,
+        destinataire_type="artisan",
+        destinataire_id=artisan.id,
+    ).order_by(Notification.created_at.desc()).all()
+    
+    return jsonify({
+        "success": True,
+        "lead_id": lead_id,
+        "notifications": [n.to_dict() for n in notifications],
+        "total": len(notifications)
+    })
+
+# ============================================================
 # RELANCES
 # ============================================================
 def check_relances():
@@ -3400,10 +5026,16 @@ def check_relances():
         leads = Lead.query.filter_by(statut="acheté").all()
         now = datetime.now(timezone.utc)
 
+        # Relances clients (48h après envoi de devis)
         for lead in leads:
             if not lead.devis_envoye_at or lead.relance_client_envoyee:
                 continue
-            if lead.statut_lead in ("signe", "perdu"):
+            if (lead.statut_lead or "").casefold() in {
+                "signe",
+                "gagné",
+                "terminé",
+                "perdu",
+            }:
                 continue
 
             devis_date = lead.devis_envoye_at
@@ -3421,12 +5053,23 @@ def check_relances():
                 continue
 
             try:
+                titre = "📧 Relance devis"
                 message = (
                     f"Bonjour, concernant le devis envoyé par {artisan.nom_entreprise or artisan.nom} pour vos travaux "
                     f"({lead.type_travaux}), avez-vous des questions ou souhaitez-vous valider ? "
                     "N'hésitez pas à nous répondre."
                 )
-                sent = send_whatsapp(lead.client_telephone, message) or send_sms(lead.client_telephone, message)
+                sent = send_notification_to_client(
+                    artisan,
+                    "relance_client",
+                    lead,
+                    event_id=(
+                        f"relance-client:{lead.id}:"
+                        f"{lead.devis_envoye_at.isoformat()}"
+                    ),
+                    titre=titre,
+                    message=message,
+                )
                 if sent:
                     lead.relance_client_envoyee = True
                     db.session.commit()
@@ -3435,38 +5078,54 @@ def check_relances():
                 db.session.rollback()
                 logger.exception("Erreur relance client 48h pour lead %s: %s", lead.id, exc)
 
+        # Relances artisans (J+4 et J+7)
         for lead in leads:
             if not lead.date_creation:
                 continue
 
-            creation = lead.date_creation
+            creation = lead.purchased_at or lead.date_creation
             if creation.tzinfo is None:
                 creation = creation.replace(tzinfo=timezone.utc)
 
             days_since = (now - creation).days
             tags = lead.get_tags() or []
+            if (lead.statut_lead or "").casefold() in {
+                "signe",
+                "gagné",
+                "terminé",
+                "perdu",
+            }:
+                continue
 
             if days_since >= 4 and "relance_4j" not in tags:
                 artisan = db.session.get(Artisan, lead.artisan_id) if lead.artisan_id else None
                 if artisan:
-                    send_relance_email(artisan, lead, "devis envoyé", 4)
-                    if getattr(artisan, "notif_sms", True):
-                        send_sms(artisan.telephone, f"📧 BâtiSwift: Pensez à relancer votre client {lead.client_nom} pour le devis envoyé il y a 4 jours.")
-                    tags.append("relance_4j")
-                    lead.set_tags(tags)
-                    db.session.commit()
-                    logger.info("Relance J+4 envoyée pour lead %s", lead.id)
+                    sent = send_notification_to_artisan(
+                        artisan,
+                        'relance_artisan',
+                        lead,
+                        event_id=f"relance_4j_{lead.id}"
+                    )
+                    if sent:
+                        tags.append("relance_4j")
+                        lead.set_tags(tags)
+                        db.session.commit()
+                        logger.info("Relance J+4 envoyée pour lead %s", lead.id)
 
             elif days_since >= 7 and "relance_4j" in tags and "relance_7j" not in tags:
                 artisan = db.session.get(Artisan, lead.artisan_id) if lead.artisan_id else None
                 if artisan:
-                    send_relance_email(artisan, lead, "devis envoyé", 7)
-                    if getattr(artisan, "notif_sms", True):
-                        send_sms(artisan.telephone, f"📧 BâtiSwift: Dernière relance pour {lead.client_nom} - devis envoyé il y a 7 jours.")
-                    tags.append("relance_7j")
-                    lead.set_tags(tags)
-                    db.session.commit()
-                    logger.info("Relance J+7 envoyée pour lead %s", lead.id)
+                    sent = send_notification_to_artisan(
+                        artisan,
+                        'relance_artisan',
+                        lead,
+                        event_id=f"relance_7j_{lead.id}"
+                    )
+                    if sent:
+                        tags.append("relance_7j")
+                        lead.set_tags(tags)
+                        db.session.commit()
+                        logger.info("Relance J+7 envoyée pour lead %s", lead.id)
 
 # ============================================================
 # PLANIFICATEUR

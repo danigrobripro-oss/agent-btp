@@ -6,6 +6,7 @@ from flask_sqlalchemy import SQLAlchemy
 from datetime import datetime
 from werkzeug.security import generate_password_hash, check_password_hash
 import json
+import hashlib
 
 db = SQLAlchemy()
 
@@ -64,6 +65,7 @@ class Artisan(db.Model):
 
     # ─── CHAMPS POUR LES PARAMÈTRES ──────────────────────────
     nom_entreprise   = db.Column(db.String(100), nullable=True)
+    profil_public    = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     adresse          = db.Column(db.String(200), nullable=True)
     siret            = db.Column(db.String(20), nullable=True)
     tva_number       = db.Column(db.String(20), nullable=True)
@@ -114,6 +116,7 @@ class Artisan(db.Model):
             'date_inscription': self.date_inscription.isoformat(),
             'confirmed':        self.confirmed,
             'nom_entreprise':   self.nom_entreprise,
+            'profil_public':    bool(self.profil_public),
             'adresse':          self.adresse,
             'siret':            self.siret,
             'tva_number':       self.tva_number,
@@ -163,6 +166,9 @@ class Lead(db.Model):
         db.Index('idx_lead_ville', 'client_ville'),
         db.Index('idx_lead_date', 'date_creation'),
         db.Index('idx_lead_artisan', 'artisan_id'),
+        db.Index('idx_lead_direct_artisan', 'direct_artisan_id'),
+        db.Index('idx_lead_purchase_pending', 'purchase_pending_artisan_id'),
+        db.Index('uq_lead_submission_key', 'submission_key', unique=True),
         db.Index('idx_lead_type', 'type_travaux'),
     )
 
@@ -178,6 +184,34 @@ class Lead(db.Model):
     urgence           = db.Column(db.String(20), default='normale')
     statut            = db.Column(db.String(20), default='disponible')
     artisan_id        = db.Column(db.Integer, db.ForeignKey('artisans.id'), nullable=True)
+    direct_artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey('artisans.id', ondelete='SET NULL'),
+        nullable=True,
+    )
+    demande_type      = db.Column(
+        db.String(20),
+        nullable=False,
+        default='generale',
+        server_default='generale',
+    )
+    consentement_coordonnees = db.Column(
+        db.Boolean,
+        nullable=False,
+        default=False,
+        server_default=db.false(),
+    )
+    consentement_at   = db.Column(db.DateTime, nullable=True)
+    consentement_version = db.Column(db.String(40), nullable=True)
+    submission_key    = db.Column(db.String(36), nullable=True)
+    purchase_pending_artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey('artisans.id', ondelete='SET NULL'),
+        nullable=True,
+    )
+    purchase_pending_request_key = db.Column(db.String(36), nullable=True)
+    purchase_pending_expires_at = db.Column(db.DateTime, nullable=True)
+    purchased_at = db.Column(db.DateTime, nullable=True)
     date_creation     = db.Column(db.DateTime, default=datetime.utcnow)
     photos            = db.Column(db.Text, default='[]')
     tags              = db.Column(db.Text, default='[]')
@@ -219,6 +253,7 @@ class Lead(db.Model):
             'client_ville':   self.client_ville,
             'description':    self.description,
             'type_travaux':   self.type_travaux,
+            'demande_type':   self.demande_type or 'generale',
             'urgence':        self.urgence,
             'statut':         self.statut,
             'date_creation':  self.date_creation.isoformat(),
@@ -231,6 +266,54 @@ class Lead(db.Model):
             base['client_nom']       = self.client_nom
             base['client_telephone'] = self.client_telephone
         return base
+
+
+class LeadPaymentAttempt(db.Model):
+    """Audit and idempotency record for the existing Stripe lead-purchase flow."""
+
+    __tablename__ = 'lead_payment_attempts'
+
+    __table_args__ = (
+        db.UniqueConstraint('request_key', name='uq_lead_payment_request_key'),
+        db.UniqueConstraint(
+            'stripe_payment_intent_id',
+            name='uq_lead_payment_intent_id',
+        ),
+        db.UniqueConstraint(
+            'stripe_idempotency_key',
+            name='uq_lead_payment_idempotency_key',
+        ),
+        db.Index('idx_lead_payment_attempt_lead', 'lead_id'),
+        db.Index('idx_lead_payment_attempt_artisan', 'artisan_id'),
+        db.Index('idx_lead_payment_attempt_status', 'status'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    lead_id = db.Column(
+        db.Integer,
+        db.ForeignKey('leads.id', ondelete='RESTRICT'),
+        nullable=False,
+    )
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey('artisans.id', ondelete='RESTRICT'),
+        nullable=False,
+    )
+    request_key = db.Column(db.String(36), nullable=False)
+    stripe_idempotency_key = db.Column(db.String(200), nullable=False)
+    stripe_payment_intent_id = db.Column(db.String(200), nullable=True)
+    amount_cents = db.Column(db.Integer, nullable=False)
+    currency = db.Column(db.String(3), nullable=False, default='eur')
+    status = db.Column(db.String(32), nullable=False, default='creating')
+    failure_code = db.Column(db.String(100), nullable=True)
+    refund_id = db.Column(db.String(200), nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+    )
 
 
 # ─── TABLE AVIS (NOUVEAU) ─────────────────────────────────────
@@ -296,6 +379,117 @@ class LeadAccessLog(db.Model):
         }
 
 
+# ─── TABLE NOTIFICATIONS (LOT 5) ────────────────────────
+class Notification(db.Model):
+    """Table de suivi des notifications envoyées.
+    
+    Permet de :
+    - Éviter les doublons (même événement + même destinataire)
+    - Assurer la traçabilité (qui a reçu quoi, quand, par quel canal)
+    - Gérer les relances (ne pas relancer si notification récente existe)
+    - Diagnostiquer les problèmes (statut d'envoi, erreurs)
+    
+    Types de notifications :
+    - new_lead : Nouveau lead disponible (demande générale)
+    - direct_request : Nouvelle demande directe
+    - lead_purchased : Lead acheté
+    - status_change : Changement de statut d'un lead
+    - relance_artisan : Relance à l'artisan (J+4, J+7)
+    - relance_client : Relance au client (48h après devis)
+    - avis_request : Demande d'avis
+    - payment_pending : Paiement en attente
+    - payment_failed : Échec de paiement
+    """
+    __tablename__ = 'notifications'
+
+    __table_args__ = (
+        db.Index('idx_notification_destinataire', 'destinataire_type', 'destinataire_id'),
+        db.Index('idx_notification_lead', 'lead_id'),
+        db.Index('idx_notification_type', 'type'),
+        db.Index('idx_notification_canal', 'canal'),
+        db.Index('idx_notification_statut', 'statut'),
+        db.Index('idx_notification_created', 'created_at'),
+        db.Index(
+            'uq_notification_idempotency_key',
+            'idempotency_key',
+            unique=True,
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    
+    # Qui reçoit la notification
+    destinataire_type = db.Column(db.String(20), nullable=False)  # 'artisan' ou 'client'
+    destinataire_id = db.Column(db.Integer, nullable=False)  # ID de l'artisan ou client
+    
+    # Quelle est la notification
+    type = db.Column(db.String(50), nullable=False)  # Voir la docstring ci-dessus
+    titre = db.Column(db.String(200), nullable=True)
+    message = db.Column(db.Text, nullable=True)
+    
+    # Contexte
+    lead_id = db.Column(db.Integer, db.ForeignKey('leads.id'), nullable=True)
+    artisan_id = db.Column(db.Integer, db.ForeignKey('artisans.id'), nullable=True)
+    
+    # Canal d'envoi
+    canal = db.Column(db.String(20), nullable=True)  # 'email', 'whatsapp', 'sms'
+    
+    # Statut d'envoi
+    statut = db.Column(db.String(20), nullable=False, default='pending')  # 'pending', 'sent', 'failed', 'skipped'
+    error_message = db.Column(db.Text, nullable=True)
+    
+    # Métadonnées pour éviter les doublons
+    event_id = db.Column(db.String(100), nullable=True)  # ID de l'événement source (ex: PaymentIntent ID)
+    idempotency_key = db.Column(db.String(64), nullable=True)
+    attempt_count = db.Column(db.Integer, default=0)  # Nombre de tentatives
+    
+    # Timestamps
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    sent_at = db.Column(db.DateTime, nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'destinataire_type': self.destinataire_type,
+            'destinataire_id': self.destinataire_id,
+            'type': self.type,
+            'titre': self.titre,
+            'message': self.message,
+            'lead_id': self.lead_id,
+            'artisan_id': self.artisan_id,
+            'canal': self.canal,
+            'statut': self.statut,
+            'error_message': self.error_message,
+            'event_id': self.event_id,
+            'attempt_count': self.attempt_count,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'sent_at': self.sent_at.isoformat() if self.sent_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+    @classmethod
+    def create_unique_key(
+        cls,
+        destinataire_type,
+        destinataire_id,
+        notification_type,
+        lead_id=None,
+        event_id=None,
+        canal=None,
+    ):
+        """Génère une clé unique pour identifier une notification et éviter les doublons."""
+        parts = [
+            str(destinataire_type),
+            str(destinataire_id),
+            str(notification_type),
+            str(lead_id) if lead_id is not None else '',
+            str(event_id or ''),
+            str(canal or ''),
+        ]
+        return hashlib.sha256('|'.join(parts).encode()).hexdigest()
+
+
 # ─── TABLE SOUSCRIPTIONS MODULES IA (BÂTISWIFT AI) ───────────
 class ArtisanAISubscription(db.Model):
     """Abonnement individuel d'un artisan à un module BâtiSwift AI.
@@ -347,6 +541,217 @@ class ArtisanAISubscription(db.Model):
         }
 
 
+def migrate_public_profile_column(engine):
+    """Adds the opt-in column to an existing artisans table without changing its rows."""
+    if engine.dialect.name not in ("postgresql", "sqlite"):
+        return
+
+    from sqlalchemy import inspect, text
+    from sqlalchemy.exc import OperationalError
+
+    inspector = inspect(engine)
+    if not inspector.has_table("artisans"):
+        return
+
+    columns = {
+        column["name"] for column in inspector.get_columns("artisans")
+    }
+    if "profil_public" in columns:
+        return
+
+    preparer = engine.dialect.identifier_preparer
+    table_name = preparer.quote("artisans")
+    column_name = preparer.quote("profil_public")
+    default_value = "FALSE" if engine.dialect.name == "postgresql" else "0"
+    if engine.dialect.name == "postgresql":
+        statement = (
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS "
+            f"{column_name} BOOLEAN NOT NULL DEFAULT {default_value}"
+        )
+        with engine.begin() as connection:
+            connection.execute(text(statement))
+        return
+
+    try:
+        with engine.begin() as connection:
+            connection.execute(text(
+                f"ALTER TABLE {table_name} ADD COLUMN "
+                f"{column_name} BOOLEAN NOT NULL DEFAULT {default_value}"
+            ))
+    except OperationalError:
+        if "profil_public" not in {
+            column["name"] for column in inspect(engine).get_columns("artisans")
+        }:
+            raise
+
+
+def migrate_direct_request_columns(engine):
+    """Adds direct-request metadata to existing leads without rewriting rows."""
+    if engine.dialect.name not in ("postgresql", "sqlite"):
+        return
+
+    from sqlalchemy import inspect, text
+    from sqlalchemy.exc import OperationalError
+
+    inspector = inspect(engine)
+    if not inspector.has_table("leads"):
+        return
+
+    preparer = engine.dialect.identifier_preparer
+    table_name = preparer.quote("leads")
+    column_definitions = {
+        "direct_artisan_id": (
+            "INTEGER REFERENCES artisans(id) ON DELETE SET NULL"
+        ),
+        "demande_type": "VARCHAR(20) NOT NULL DEFAULT 'generale'",
+        "consentement_coordonnees": (
+            "BOOLEAN NOT NULL DEFAULT "
+            + ("FALSE" if engine.dialect.name == "postgresql" else "0")
+        ),
+        "consentement_at": "TIMESTAMP",
+        "consentement_version": "VARCHAR(40)",
+        "submission_key": "VARCHAR(36)",
+    }
+
+    for column_name, definition in column_definitions.items():
+        existing_columns = {
+            column["name"] for column in inspect(engine).get_columns("leads")
+        }
+        if column_name in existing_columns:
+            continue
+
+        quoted_column = preparer.quote(column_name)
+        if engine.dialect.name == "postgresql":
+            statement = (
+                f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS "
+                f"{quoted_column} {definition}"
+            )
+            with engine.begin() as connection:
+                connection.execute(text(statement))
+            continue
+
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(
+                    f"ALTER TABLE {table_name} ADD COLUMN "
+                    f"{quoted_column} {definition}"
+                ))
+        except OperationalError:
+            refreshed_columns = {
+                column["name"] for column in inspect(engine).get_columns("leads")
+            }
+            if column_name not in refreshed_columns:
+                raise
+
+    with engine.begin() as connection:
+        connection.execute(text(
+            f"CREATE INDEX IF NOT EXISTS "
+            f"{preparer.quote('idx_lead_direct_artisan')} "
+            f"ON {table_name} ({preparer.quote('direct_artisan_id')})"
+        ))
+        connection.execute(text(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS "
+            f"{preparer.quote('uq_lead_submission_key')} "
+            f"ON {table_name} ({preparer.quote('submission_key')})"
+        ))
+
+
+def migrate_lead_purchase_columns(engine):
+    """Adds temporary purchase-lock columns to existing leads without rewriting rows."""
+    if engine.dialect.name not in ("postgresql", "sqlite"):
+        return
+
+    from sqlalchemy import inspect, text
+    from sqlalchemy.exc import OperationalError
+
+    inspector = inspect(engine)
+    if not inspector.has_table("leads"):
+        return
+
+    preparer = engine.dialect.identifier_preparer
+    table_name = preparer.quote("leads")
+    column_definitions = {
+        "purchase_pending_artisan_id": (
+            "INTEGER REFERENCES artisans(id) ON DELETE SET NULL"
+        ),
+        "purchase_pending_request_key": "VARCHAR(36)",
+        "purchase_pending_expires_at": "TIMESTAMP",
+        "purchased_at": "TIMESTAMP",
+    }
+
+    for column_name, definition in column_definitions.items():
+        existing_columns = {
+            column["name"] for column in inspect(engine).get_columns("leads")
+        }
+        if column_name in existing_columns:
+            continue
+
+        quoted_column = preparer.quote(column_name)
+        statement = (
+            f"ALTER TABLE {table_name} ADD COLUMN "
+            f"{'IF NOT EXISTS ' if engine.dialect.name == 'postgresql' else ''}"
+            f"{quoted_column} {definition}"
+        )
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(statement))
+        except OperationalError:
+            refreshed_columns = {
+                column["name"] for column in inspect(engine).get_columns("leads")
+            }
+            if column_name not in refreshed_columns:
+                raise
+
+    with engine.begin() as connection:
+        connection.execute(text(
+            f"CREATE INDEX IF NOT EXISTS "
+            f"{preparer.quote('idx_lead_purchase_pending')} "
+            f"ON {table_name} ({preparer.quote('purchase_pending_artisan_id')})"
+        ))
+
+
+def migrate_notification_idempotency_column(engine):
+    """Adds an idempotency key to existing notification tables without data loss."""
+    if engine.dialect.name not in ("postgresql", "sqlite"):
+        return
+
+    from sqlalchemy import inspect, text
+    from sqlalchemy.exc import OperationalError
+
+    if not inspect(engine).has_table("notifications"):
+        return
+
+    preparer = engine.dialect.identifier_preparer
+    table_name = preparer.quote("notifications")
+    column_name = preparer.quote("idempotency_key")
+    columns = {
+        column["name"] for column in inspect(engine).get_columns("notifications")
+    }
+    if "idempotency_key" not in columns:
+        statement = (
+            f"ALTER TABLE {table_name} ADD COLUMN "
+            f"{'IF NOT EXISTS ' if engine.dialect.name == 'postgresql' else ''}"
+            f"{column_name} VARCHAR(64)"
+        )
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(statement))
+        except OperationalError:
+            refreshed = {
+                column["name"]
+                for column in inspect(engine).get_columns("notifications")
+            }
+            if "idempotency_key" not in refreshed:
+                raise
+
+    with engine.begin() as connection:
+        connection.execute(text(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS "
+            f"{preparer.quote('uq_notification_idempotency_key')} "
+            f"ON {table_name} ({column_name})"
+        ))
+
+
 def init_db(app):
     """Initialise SQLAlchemy, crée les tables manquantes
     et ajoute automatiquement les colonnes manquantes.
@@ -362,13 +767,18 @@ def init_db(app):
 
         engine = db.engine
 
+        migrate_public_profile_column(engine)
+        migrate_direct_request_columns(engine)
+        migrate_lead_purchase_columns(engine)
+        migrate_notification_idempotency_column(engine)
+
         # Cette synchronisation automatique est destinée à PostgreSQL.
         if engine.dialect.name != "postgresql":
             print(
-                f"ℹ️ Synchronisation automatique des colonnes ignorée "
-                f"(base détectée : {engine.dialect.name})."
+                f"[INFO] Synchronisation automatique des colonnes ignoree "
+                f"(base detectee : {engine.dialect.name})."
             )
-            print("✅ Base de données initialisée.")
+            print("[OK] Base de donnees initialisee.")
             return
 
         from sqlalchemy import inspect, text
@@ -413,7 +823,7 @@ def init_db(app):
                     )
 
                     print(
-                        f"🔧 Ajout automatique de la colonne "
+                        f"[AJOUT] Ajout automatique de la colonne "
                         f"{table_name}.{column.name} ({column_type})..."
                     )
 
@@ -422,19 +832,19 @@ def init_db(app):
                             connection.execute(text(sql))
 
                         print(
-                            f"   ✅ {table_name}.{column.name} ajoutée."
+                            f"   [OK] {table_name}.{column.name} ajoutee."
                         )
 
                     except Exception as column_error:
                         print(
-                            f"   ⚠️ Impossible d'ajouter "
+                            f"   [ERREUR] Impossible d'ajouter "
                             f"{table_name}.{column.name} : "
                             f"{column_error}"
                         )
 
             except Exception as table_error:
                 print(
-                    f"⚠️ Impossible de vérifier la table "
+                    f"[ERREUR] Impossible de verifier la table "
                     f"{table_name} : {table_error}"
                 )
 
@@ -486,23 +896,23 @@ def init_db(app):
                     )
 
                     print(
-                        f"🔧 Création de l'index manquant "
+                        f"[AJOUT] Creation de l'index manquant "
                         f"{table_name}.{index.name}..."
                     )
 
                     try:
                         with engine.begin() as connection:
                             connection.execute(text(sql))
-                        print(f"   ✅ Index {index.name} créé.")
+                        print(f"   [OK] Index {index.name} cree.")
                     except Exception as index_error:
                         print(
-                            f"   ⚠️ Impossible de créer "
+                            f"   [ERREUR] Impossible de creer "
                             f"{index.name} : {index_error}"
                         )
 
             except Exception as table_error:
                 print(
-                    f"⚠️ Impossible de vérifier les index de "
+                    f"[ERREUR] Impossible de verifier les index de "
                     f"{table_name} : {table_error}"
                 )
-        print("✅ Base de données initialisée et schéma vérifié.")
+        print("[OK] Base de donnees initialisee et schema verifie.")
