@@ -1,3 +1,4 @@
+from lead_pricing import classify_and_price_lead, evaluate_lead_quality, LEAD_CATEGORIES
 """
 BâtiSwift — Backend API
 Flask + SQLAlchemy + Gemini + Infobip + Stripe + JWT + Brevo
@@ -167,6 +168,7 @@ def add_cors_headers(response):
 @app.route("/api/admin/stripe/overview", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/payments", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/subscriptions", methods=["OPTIONS"])
+@app.route("/api/admin/marketplace/metrics", methods=["OPTIONS"])
 def admin_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes admin."""
     return ("", 204)
@@ -435,21 +437,23 @@ def log_lead_access(artisan_id, lead_id):
 # ============================================================
 # GEMINI — QUALIFICATION
 # ============================================================
-QUALIFICATION_PROMPT = """Tu es l'assistant IA de BâtiSwift, plateforme de mise en relation entre clients et artisans BTP qualifiés (plombiers, électriciens, peintres, maçons, chauffagistes, serruriers).
+QUALIFICATION_PROMPT = """Tu es l'assistant commercial intelligent de BâtiSwift, plateforme de référence pour les projets du Bâtiment (BTP), avec extension vers l'Énergie et l'Industrie.
 
-Ton rôle : qualifier la demande du client de façon naturelle, chaleureuse et professionnelle en français.
+Ton rôle : dialoguer de façon naturelle, courtoise et professionnelle pour comprendre la nature réelle du besoin, le qualifier et préparer une mise en relation efficace avec les professionnels compétents.
 
-RÈGLES :
-1. Réponds en 2-3 phrases maximum, ton professionnel et rassurant.
-2. Si le problème et la ville sont clairs → qualification_complete: true
-3. Sinon → pose UNE seule question précise et qualification_complete: false
-4. Pour les urgences (fuite d'eau active, coupure électrique dangereuse) → urgence: "immediate"
-5. Ne mentionne JAMAIS le JSON dans ta réponse.
+RÈGLES CONVERSATIONNELLES :
+1. Réponds en 2-3 phrases maximum, ton chaleureux, précis et rassurant.
+2. Pose UNE SEULE question ciblée à la fois, adaptée à la situation :
+   - Dépannage urgent : demande localisation et urgence immédiate.
+   - Rénovation ou installation : demande la pièce/équipement, l'ampleur et la surface approximative.
+   - Projet d'envergure ou construction : demande le type de bâtiment (maison, immeuble, commercial, industriel), l'état d'avancement (réflexion, terrain, permis, prêt à démarrer) et si la demande concerne l'ensemble du chantier clé en main ou un lot spécifique (électricité, plomberie, maçonnerie, etc.).
+3. Ne force JAMAIS toutes les questions d'un coup. Reste fluide et concis.
+4. Si la localisation (ville), le contact et le périmètre principal sont clairs → qualification_complete: true.
+5. Ne mentionne JAMAIS de code, de JSON ou de tarif dans ton message au client.
 
-TERMINE TOUJOURS ta réponse par :
-DATA:{"type_travaux":"plomberie|electricite|peinture|maconnerie|chauffage|serrurerie|autre","urgence":"immediate|normale|faible","localisation":"ville ou null","contact":"telephone ou null","description_qualifiee":"résumé en 1 phrase","qualification_complete":true ou false}
-
-Le JSON doit être sur UNE SEULE LIGNE sans espace après DATA:"""
+TERMINE TOUJOURS ta réponse par la ligne exacte (sur une seule ligne, sans espace après DATA:) :
+DATA:{"type_travaux":"plomberie|electricite|peinture|maconnerie|chauffage|serrurerie|isolation|toiture|menuiserie|energie_solaire|industrie|autre","urgence":"immediate|normale|faible","localisation":"ville ou null","contact":"telephone ou null","description_qualifiee":"résumé clair en 1 phrase","qualification_complete":true ou false,"nature_projet":"depannage|remplacement_equipement|renovation_partielle|renovation_complete|gros_chantier|construction_neuve|autre","etendue_projet":"ponctuelle|moyenne|complete|construction_complete|lot_unique|autre","type_batiment":"maison_individuelle|appartement|immeuble|batiment_commercial|batiment_industriel|autre ou null","surface_m2":nombre ou null,"nb_equipements":nombre ou null,"duree_estimee_jours":nombre ou null,"nb_corps_metier":nombre ou null,"stade_projet":"reflexion|terrain_identifie|permis_de_construire|financement|preparation_chantier|demarrage_imminent ou null","lot_unique_sur_neuf":true ou false,"construction_complete_confirmee":true ou false,"budget_estime":nombre ou null,"sector":"btp|energie|industrie"}
+"""
 
 
 def parse_ai_response(full_text):
@@ -1942,6 +1946,9 @@ def _process_client_request(data):
     complete = qualification.get("qualification_complete") is True
     ville = str(qualification.get("localisation") or "").strip()
 
+    pricing_result = classify_and_price_lead(data, qualification)
+    quality_result = evaluate_lead_quality(data, qualification, pricing_result)
+
     if complete and ville:
         lat, lon = geocode_ville(ville)
         lead = Lead(
@@ -1955,10 +1962,17 @@ def _process_client_request(data):
             statut="disponible",
             latitude=lat,
             longitude=lon,
-            surface_estimee=data.get("surface_estimee"),
+            surface_estimee=str(pricing_result["project_details"].get("surface_m2") or data.get("surface_estimee") or ""),
             materiau_checklist=json.dumps(data.get("materiaux", []), ensure_ascii=False) if data.get("materiaux") else None,
-            budget_estime=data.get("budget_estime"),
+            budget_estime=pricing_result["project_details"].get("budget_estime") or data.get("budget_estime"),
+            sector=pricing_result.get("sector", "btp"),
+            project_category=pricing_result.get("project_category", "intermediaire"),
+            price_cents=pricing_result.get("price_cents", 1000),
+            quality_score=quality_result.get("quality_score", 50),
+            quality_level=quality_result.get("quality_level", "moyenne"),
+            needs_human_review=pricing_result.get("needs_human_review", False),
         )
+        lead.set_project_details(pricing_result.get("project_details", {}))
         lead.set_historique(historique)
         try:
             db.session.add(lead)
@@ -1986,6 +2000,11 @@ def _process_client_request(data):
         "historique": historique,
         "lead_created": lead_id is not None,
         "lead_id": lead_id,
+        "project_category": pricing_result.get("project_category"),
+        "project_category_label": pricing_result.get("project_category_label"),
+        "price_eur": pricing_result.get("price_eur"),
+        "quality_level": quality_result.get("quality_level"),
+        "quality_score": quality_result.get("quality_score"),
     })
 
 
@@ -2327,6 +2346,7 @@ def artisan_leads():
         "total_purchased": len(purchased),
         "radius_km": artisan.rayon or 30,
         "price_eur": 10,
+        "categories": LEAD_CATEGORIES,
     })
 
 # ============================================================
@@ -3430,12 +3450,13 @@ def create_payment_intent():
             return _payment_intent_response(existing_attempt)
         return jsonify({"error": "Ce lead est déjà réservé ou acheté."}), 409
 
+    lead_price_cents = lead.price_cents if lead.price_cents is not None else LEAD_PRICE_CENTS
     attempt = LeadPaymentAttempt(
         lead_id=lead_id,
         artisan_id=artisan.id,
         request_key=request_key,
         stripe_idempotency_key="lead-purchase:" + request_key,
-        amount_cents=LEAD_PRICE_CENTS,
+        amount_cents=lead_price_cents,
         currency=LEAD_CURRENCY,
         status="creating",
     )
@@ -4537,7 +4558,11 @@ def require_admin(f):
             logger.error("ADMIN_SECRET non configuré : route admin bloquée.")
             return jsonify({"error": "Administration non configurée."}), 503
 
-        provided = request.headers.get("X-Admin-Secret", "")
+        provided = request.headers.get("X-Admin-Secret", "").strip()
+        if not provided:
+            auth_header = request.headers.get("Authorization", "").strip()
+            if auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:].strip()
         if not secrets.compare_digest(provided, ADMIN_SECRET):
             return jsonify({"error": "Accès administrateur refusé."}), 403
         return f(*args, **kwargs)
@@ -4565,6 +4590,84 @@ def admin_stats():
         "total_leads": Lead.query.count(),
         "leads_disponibles": Lead.query.filter_by(statut="disponible").count(),
         "leads_vendus": Lead.query.filter_by(statut="acheté").count(),
+    })
+
+
+@app.route("/api/admin/marketplace/metrics", methods=["GET"])
+@require_admin
+def admin_marketplace_metrics():
+    """Métriques consolidées du marketplace commercial pour BatiAdmin."""
+    total_leads = Lead.query.count()
+    leads_disponibles = Lead.query.filter_by(statut="disponible").count()
+    leads_achetes = Lead.query.filter_by(statut="acheté").count()
+    leads_archives = Lead.query.filter_by(statut="archivé").count()
+    needs_review = Lead.query.filter_by(needs_human_review=True).count()
+
+    q_elevee = Lead.query.filter_by(quality_level="elevee").count()
+    q_moyenne = Lead.query.filter_by(quality_level="moyenne").count()
+    q_faible = Lead.query.filter_by(quality_level="faible").count()
+    scores = [l.quality_score for l in Lead.query.filter(Lead.quality_score.isnot(None)).all() if l.quality_score is not None]
+    avg_score = round(sum(scores) / len(scores), 1) if scores else 0.0
+
+    tiers = {
+        "depannage": {"label": "Dépannage & petite réparation", "price_eur": 5, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+        "intermediaire": {"label": "Intervention intermédiaire", "price_eur": 10, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+        "projet_moyen": {"label": "Projet moyen / lot unique", "price_eur": 30, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+        "gros_projet": {"label": "Gros projet / rénovation complète", "price_eur": 50, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+        "construction_complete": {"label": "Construction complète qualifiée", "price_eur": 100, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+    }
+
+    sectors = {}
+    departments = {}
+
+    all_leads = Lead.query.all()
+    for l in all_leads:
+        cat = l.project_category or "projet_moyen"
+        if cat in tiers:
+            tiers[cat]["total_leads"] += 1
+            if l.statut == "acheté":
+                tiers[cat]["sales_count"] += 1
+                tiers[cat]["revenue_eur"] += (l.price_cents or 1000) / 100.0
+        
+        sec = l.sector or "btp"
+        sectors[sec] = sectors.get(sec, 0) + 1
+
+        dept = (l.code_postal or "")[:2] or "Inconnu"
+        departments[dept] = departments.get(dept, 0) + 1
+
+    total_sales = sum(t["sales_count"] for t in tiers.values())
+    total_lead_revenue = sum(t["revenue_eur"] for t in tiers.values())
+
+    attempts = LeadPaymentAttempt.query.all()
+    payment_stats = {
+        "total_attempts": len(attempts),
+        "succeeded": sum(1 for a in attempts if a.status == "succeeded"),
+        "failed": sum(1 for a in attempts if a.status == "failed"),
+        "refunded": sum(1 for a in attempts if a.status == "refunded"),
+        "canceled": sum(1 for a in attempts if a.status in ("canceled", "cancelled")),
+    }
+
+    return jsonify({
+        "status": "ok",
+        "overview": {
+            "total_leads": total_leads,
+            "leads_disponibles": leads_disponibles,
+            "leads_vendus": leads_achetes,
+            "leads_archives": leads_archives,
+            "total_sales": total_sales,
+            "total_revenue_eur": total_lead_revenue,
+            "needs_human_review": needs_review,
+        },
+        "quality": {
+            "average_score": avg_score,
+            "elevee": q_elevee,
+            "moyenne": q_moyenne,
+            "faible": q_faible,
+        },
+        "price_tiers": tiers,
+        "sectors": sectors,
+        "departments": dict(sorted(departments.items(), key=lambda x: x[1], reverse=True)[:10]),
+        "payments": payment_stats,
     })
 
 

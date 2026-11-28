@@ -218,6 +218,15 @@ class Lead(db.Model):
     historique        = db.Column(db.Text, default='[]')
     stripe_payment_id = db.Column(db.String(200), nullable=True)
 
+    # ─── NOUVELLE CLASSIFICATION & TARIFICATION DYNAMIQUE (5 NIVEAUX) ───
+    sector                   = db.Column(db.String(30), default='btp')
+    project_category         = db.Column(db.String(40), default='intermediaire')
+    price_cents              = db.Column(db.Integer, default=1000)
+    quality_score            = db.Column(db.Integer, default=50)
+    quality_level            = db.Column(db.String(20), default='moyenne')
+    project_details_json     = db.Column(db.Text, default='{}')
+    needs_human_review       = db.Column(db.Boolean, default=False)
+
     # Champs BTP supplémentaires
     surface_estimee   = db.Column(db.String(50), nullable=True)
     materiau_checklist = db.Column(db.Text, nullable=True)
@@ -231,6 +240,15 @@ class Lead(db.Model):
     relance_client_envoyee  = db.Column(db.Boolean, default=False)
 
     # --- Helpers ---
+    def get_project_details(self) -> dict:
+        try:
+            return json.loads(self.project_details_json or '{}')
+        except Exception:
+            return {}
+
+    def set_project_details(self, data: dict):
+        self.project_details_json = json.dumps(data or {}, ensure_ascii=False)
+
     def get_photos(self)     -> list: return self._parse(self.photos)
     def get_tags(self)       -> list: return self._parse(self.tags)
     def get_historique(self) -> list: return self._parse(self.historique)
@@ -261,6 +279,14 @@ class Lead(db.Model):
             'tags':           self.get_tags(),
             'surface_estimee': self.surface_estimee,
             'budget_estime':  self.budget_estime,
+            'sector':         self.sector or 'btp',
+            'project_category': self.project_category or 'intermediaire',
+            'price_cents':    self.price_cents or 1000,
+            'price_eur':      (self.price_cents or 1000) // 100,
+            'quality_score':  self.quality_score if self.quality_score is not None else 50,
+            'quality_level':  self.quality_level or 'moyenne',
+            'project_details': self.get_project_details(),
+            'needs_human_review': bool(self.needs_human_review),
         }
         if include_contact:
             base['client_nom']       = self.client_nom
@@ -752,6 +778,55 @@ def migrate_notification_idempotency_column(engine):
         ))
 
 
+
+
+def migrate_lead_pricing_columns(engine):
+    """Adds classification and dynamic pricing columns to existing leads table without data loss."""
+    if engine.dialect.name not in ("postgresql", "sqlite"):
+        return
+
+    from sqlalchemy import inspect, text
+    from sqlalchemy.exc import OperationalError
+
+    inspector = inspect(engine)
+    if not inspector.has_table("leads"):
+        return
+
+    preparer = engine.dialect.identifier_preparer
+    table_name = preparer.quote("leads")
+    column_definitions = {
+        "sector": "VARCHAR(30) NOT NULL DEFAULT 'btp'",
+        "project_category": "VARCHAR(40) NOT NULL DEFAULT 'intermediaire'",
+        "price_cents": "INTEGER NOT NULL DEFAULT 1000",
+        "quality_score": "INTEGER NOT NULL DEFAULT 50",
+        "quality_level": "VARCHAR(20) NOT NULL DEFAULT 'moyenne'",
+        "project_details_json": "TEXT DEFAULT '{}'",
+        "needs_human_review": "BOOLEAN NOT NULL DEFAULT " + ("FALSE" if engine.dialect.name == "postgresql" else "0"),
+    }
+
+    for column_name, definition in column_definitions.items():
+        existing_columns = {
+            column["name"] for column in inspect(engine).get_columns("leads")
+        }
+        if column_name in existing_columns:
+            continue
+
+        quoted_column = preparer.quote(column_name)
+        statement = (
+            f"ALTER TABLE {table_name} ADD COLUMN "
+            f"{'IF NOT EXISTS ' if engine.dialect.name == 'postgresql' else ''}"
+            f"{quoted_column} {definition}"
+        )
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(statement))
+        except OperationalError:
+            refreshed_columns = {
+                column["name"] for column in inspect(engine).get_columns("leads")
+            }
+            if column_name not in refreshed_columns:
+                raise
+
 def init_db(app):
     """Initialise SQLAlchemy, crée les tables manquantes
     et ajoute automatiquement les colonnes manquantes.
@@ -771,6 +846,7 @@ def init_db(app):
         migrate_direct_request_columns(engine)
         migrate_lead_purchase_columns(engine)
         migrate_notification_idempotency_column(engine)
+        migrate_lead_pricing_columns(engine)
 
         # Cette synchronisation automatique est destinée à PostgreSQL.
         if engine.dialect.name != "postgresql":
