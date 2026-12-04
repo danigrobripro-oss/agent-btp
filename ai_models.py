@@ -171,3 +171,29 @@ class AIFollowUpLog(db.Model):
     def to_dict(self):
         return {"id": self.id, "followup_id": self.followup_id, "canal": self.canal, "message": self.message,
                 "resultat": self.resultat, "created_at": self.created_at.isoformat()}
+
+
+class AIUsageEvent(db.Model):
+    """Mesures de requêtes IA sans prompts, documents ni secrets."""
+
+    __tablename__ = "ai_usage_events"
+    __table_args__ = (
+        db.Index("idx_ai_usage_provider_created", "provider", "created_at"),
+        db.Index("idx_ai_usage_task_created", "task", "created_at"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    provider = db.Column(db.String(40), nullable=False)
+    model = db.Column(db.String(120), nullable=False)
+    task = db.Column(db.String(120), nullable=False)
+    status = db.Column(db.String(20), nullable=False)
+    input_tokens = db.Column(db.BigInteger, nullable=True)
+    output_tokens = db.Column(db.BigInteger, nullable=True)
+    total_tokens = db.Column(db.BigInteger, nullable=True)
+    error_type = db.Column(db.String(80), nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)

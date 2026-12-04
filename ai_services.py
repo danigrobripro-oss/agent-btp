@@ -1,9 +1,6 @@
-"""
-BâtiSwift AI — ai_services.py
-Appels Gemini (multimodal) pour les cinq modules + prompts. Réutilise les variables d'environnement
-GEMINI_API_KEY et GEMINI_MODEL déjà utilisées par agent.py (aucune nouvelle clé).
-Les documents fournis par l'utilisateur sont des DONNÉES NON FIABLES : les prompts l'indiquent et les réponses
-sont validées côté serveur avant tout enregistrement.
+"""Provider-independent entry points for model calls and AI usage accounting.
+
+Providers are attempted in configured order; user documents remain untrusted input.
 """
 import logging
 import os
@@ -11,31 +8,64 @@ import time
 from collections import defaultdict, deque
 
 from ai_utils import extract_json
+from ai_providers import ProviderNotConfigured, create_providers
 
 logger = logging.getLogger("batiswift.ai")
 
-_model = None
+_providers = None
+_usage_sink = None
 
 
 class AIUnavailable(RuntimeError):
     """Service IA non configuré ou en échec (message affichable, sans détail interne)."""
 
 
-def _get_model():
-    global _model
-    if _model is not None:
-        return _model
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise AIUnavailable("Le service d'analyse IA n'est pas configuré (GEMINI_API_KEY manquante).")
+def _get_providers():
+    global _providers
+    if _providers is None:
+        _providers = create_providers()
+    return _providers
+
+
+def set_usage_sink(sink):
+    """Set the persistence callback used when calls happen outside an HTTP request."""
+    global _usage_sink
+    _usage_sink = sink
+
+
+def _record_usage(provider, model, status, input_tokens=None, output_tokens=None,
+                  total_tokens=None, error_type=None):
     try:
-        import google.generativeai as genai
-        genai.configure(api_key=key)
-        _model = genai.GenerativeModel(os.environ.get("GEMINI_MODEL", "gemini-3.6-flash"))
-    except Exception:
-        logger.exception("Initialisation Gemini impossible")
-        raise AIUnavailable("Le service d'analyse IA est indisponible.")
-    return _model
+        from flask import g, has_request_context, request
+        in_request = has_request_context()
+        artisan_id = getattr(request, "artisan_id", None) if in_request else None
+        event = {
+            "provider": (provider or "unknown")[:40],
+            "model": (model or "unknown")[:120],
+            "task": (
+                (request.endpoint or request.path or "unknown")
+                if in_request else "background"
+            )[:120],
+            "artisan_id": artisan_id if isinstance(artisan_id, int) else None,
+            "status": status,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "error_type": (error_type or "")[:80] or None,
+        }
+        if in_request:
+            events = getattr(g, "ai_usage_events", None)
+            if events is None:
+                events = []
+                g.ai_usage_events = events
+            events.append(event)
+        elif _usage_sink is not None:
+            try:
+                _usage_sink(event)
+            except Exception:
+                logger.exception("Échec d'enregistrement de la télémétrie IA hors requête.")
+    except RuntimeError:
+        return
 
 
 # Quota simple par artisan et par processus (protège le coût des appels IA).
@@ -55,16 +85,68 @@ def check_quota(artisan_id):
 
 
 def _call(parts, want_json):
-    model = _get_model()
     try:
-        cfg = {"response_mime_type": "application/json"} if want_json else None
-        resp = model.generate_content(parts, generation_config=cfg) if cfg else model.generate_content(parts)
-        return (resp.text or "").strip()
-    except AIUnavailable:
-        raise
+        providers = _get_providers()
+    except ProviderNotConfigured as exc:
+        _record_usage(
+            "provider_chain",
+            "unknown",
+            "failed",
+            error_type=type(exc).__name__,
+        )
+        raise AIUnavailable(str(exc)) from exc
     except Exception as exc:
-        logger.warning("Appel Gemini en échec : %s", type(exc).__name__)
-        raise AIUnavailable("L'analyse n'a pas pu être réalisée (service IA ou format de fichier non pris en charge). Réessayez.")
+        logger.exception("Initialisation du fournisseur IA impossible.")
+        _record_usage(
+            "provider_chain",
+            "unknown",
+            "failed",
+            error_type=type(exc).__name__,
+        )
+        raise AIUnavailable("Le fournisseur IA est indisponible.") from exc
+
+    last_error = None
+    for provider in providers:
+        try:
+            response = provider.generate(parts, want_json)
+        except Exception as exc:
+            logger.warning("Appel IA en échec (%s): %s", provider.provider, type(exc).__name__)
+            _record_usage(
+                provider.provider,
+                provider.model,
+                "failed",
+                error_type=type(exc).__name__,
+            )
+            last_error = exc
+            continue
+        text = response.text.strip()
+        if not text or (want_json and extract_json(text) is None):
+            error_type = "EmptyResponse" if not text else "InvalidStructuredResponse"
+            logger.warning("Réponse IA inexploitable (%s).", provider.provider)
+            _record_usage(
+                response.provider,
+                response.model,
+                "failed",
+                response.input_tokens,
+                response.output_tokens,
+                response.total_tokens,
+                error_type=error_type,
+            )
+            last_error = ValueError(error_type)
+            continue
+        _record_usage(
+            response.provider,
+            response.model,
+            "succeeded",
+            response.input_tokens,
+            response.output_tokens,
+            response.total_tokens,
+        )
+        return text
+
+    raise AIUnavailable(
+        "L'analyse n'a pas pu être réalisée (fournisseurs IA indisponibles ou format non pris en charge). Réessayez."
+    ) from last_error
 
 
 def run_json(prompt, files=()):

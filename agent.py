@@ -1,3 +1,4 @@
+from lead_pricing import classify_and_price_lead, evaluate_lead_quality, LEAD_CATEGORIES
 """
 BâtiSwift — Backend API
 Flask + SQLAlchemy + Gemini + Infobip + Stripe + JWT + Brevo
@@ -22,15 +23,15 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
 
 import requests
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
-from flask import Flask, request, jsonify, redirect
+from sqlalchemy.orm import Session as SQLAlchemySession
+from flask import Flask, g, request, jsonify, redirect
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
-import google.generativeai as genai
 import stripe
 import jwt
 
@@ -49,6 +50,11 @@ from database import (
     init_db,
 )
 from ai_routes import init_ai_blueprint, ai_bp
+from ai_models import AIUsageEvent
+from ai_providers import provider_configurations, selected_provider_names
+from ai_services import AIUnavailable, run_text, set_usage_sink
+import pro_models  # noqa: F401 (enregistre la table des préférences avant init_db)
+from pro_routes import register_pro_routes
 
 load_dotenv()
 
@@ -61,6 +67,58 @@ logger = logging.getLogger("batiswift")
 # ============================================================
 # APP CONFIG
 # ============================================================
+IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
+
+
+def validate_production_config(environ=None):
+    """Refuse production startup with development keys or an ephemeral database."""
+    env = os.environ if environ is None else environ
+    if env.get("FLASK_ENV", "").strip().lower() != "production":
+        return
+    if env.get("IS_TEST_MODE", "false").strip().lower() == "true":
+        return
+
+    problems = []
+    secrets_to_check = ("SECRET_KEY", "JWT_SECRET", "ADMIN_SECRET")
+    for name in secrets_to_check:
+        value = env.get(name, "").strip()
+        if (
+            len(value) < 32
+            or value.lower().startswith(("changez-", "dev-", "votre-", "your-"))
+        ):
+            problems.append(f"{name} must contain at least 32 characters")
+    present_secrets = [env.get(name, "").strip() for name in secrets_to_check]
+    if all(present_secrets) and len(set(present_secrets)) != len(present_secrets):
+        problems.append("SECRET_KEY, JWT_SECRET and ADMIN_SECRET must be distinct")
+
+    database_url = env.get("DATABASE_URL", "").strip().lower()
+    if not database_url.startswith(("postgres://", "postgresql://", "postgresql+")):
+        problems.append("DATABASE_URL must reference a PostgreSQL database")
+
+    payments_enabled = env.get("LEAD_PAYMENTS_ENABLED", "false").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    payment_price_configured = any(
+        env.get(name, "").strip()
+        for name in ("STRIPE_SUBSCRIPTION_PRICE_ID", "STRIPE_PRICE_BATISWIFT_PRO")
+    )
+    if payments_enabled or payment_price_configured:
+        for name in (
+            "STRIPE_SECRET_KEY",
+            "STRIPE_PUBLISHABLE_KEY",
+            "STRIPE_WEBHOOK_SECRET",
+        ):
+            if not env.get(name, "").strip():
+                problems.append(f"{name} is required when lead payments are enabled")
+
+    if problems:
+        raise RuntimeError(
+            "Invalid production configuration: " + "; ".join(problems)
+        )
+
+
+validate_production_config()
+
 app = Flask(__name__)
 
 app.config.update(
@@ -72,7 +130,10 @@ app.config.update(
         in {"1", "true", "yes", "on"}
     ),
     LEAD_PAYMENTS_ENABLED=(
-        os.environ.get("LEAD_PAYMENTS_ENABLED", "false").strip().lower()
+        os.environ.get(
+            "LEAD_PAYMENTS_ENABLED",
+            "true" if IS_TEST_MODE else "false",
+        ).strip().lower()
         in {"1", "true", "yes", "on"}
     ),
 )
@@ -155,6 +216,35 @@ def add_cors_headers(response):
     return response
 
 
+@app.after_request
+def persist_ai_usage_events(response):
+    events = getattr(g, "ai_usage_events", None)
+    if not events:
+        return response
+    _persist_ai_usage_events(events)
+    return response
+
+
+def _persist_ai_usage_events(events):
+    session = SQLAlchemySession(bind=db.engine)
+    try:
+        session.add_all(AIUsageEvent(**event) for event in events)
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("Échec d'enregistrement de la télémétrie IA.")
+    finally:
+        session.close()
+
+
+def _persist_background_ai_usage_event(event):
+    with app.app_context():
+        _persist_ai_usage_events([event])
+
+
+set_usage_sink(_persist_background_ai_usage_event)
+
+
 @app.route("/api/admin/stats", methods=["OPTIONS"])
 @app.route("/api/admin/leads", methods=["OPTIONS"])
 @app.route("/api/admin/artisans", methods=["OPTIONS"])
@@ -162,18 +252,20 @@ def add_cors_headers(response):
 @app.route("/api/admin/stripe/overview", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/payments", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/subscriptions", methods=["OPTIONS"])
+@app.route("/api/admin/marketplace/metrics", methods=["OPTIONS"])
+@app.route("/api/admin/ai/usage", methods=["OPTIONS"])
 def admin_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes admin."""
     return ("", 204)
 
 
+@app.route("/api/artisan/dashboard-stats", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/connect", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/connect/refresh", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/status", methods=["OPTIONS"])
 def stripe_preflight():
-    """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe."""
+    """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe et artisan."""
     return ("", 204)
-IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
 
 # ============================================================
@@ -326,15 +418,16 @@ def require_pro(f):
 # ============================================================
 # SERVICES EXTERNES
 # ============================================================
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-    gemini_model = genai.GenerativeModel(os.environ.get("GEMINI_MODEL", "gemini-3.6-flash"))
-else:
-    gemini_model = None
-    logger.warning("GEMINI_API_KEY non définie. L'agent IA ne fonctionnera pas.")
+AI_PROVIDER_NAMES = selected_provider_names()
+AI_PROVIDER_CONFIG = provider_configurations()
+for _provider_name in AI_PROVIDER_NAMES:
+    if not AI_PROVIDER_CONFIG.get(_provider_name, {}).get("configured", False):
+        logger.warning("Fournisseur IA sélectionné mais non configuré : %s.", _provider_name)
 
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
+if IS_TEST_MODE and stripe.api_key and stripe.api_key.startswith("sk_live_"):
+    logger.critical("SÉCURITÉ : Clé Stripe LIVE détectée en mode test ! Clé désactivée pour protéger les fonds réels.")
+    stripe.api_key = ""
 LEAD_PRICE_CENTS = 1000
 LEAD_CURRENCY = "eur"
 LEAD_PAYMENT_RESERVATION_MINUTES = 15
@@ -390,6 +483,16 @@ def haversine(lat1, lon1, lat2, lon2):
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+register_pro_routes(
+    app,
+    require_artisan,
+    geocode_ville,
+    haversine,
+    stripe,
+    FRONTEND_URL,
+)
+
+
 def artisan_can_access_lead_contact(artisan, lead):
     """Contrôle d'accès centralisé aux coordonnées privées d'un lead."""
     if not artisan or not lead:
@@ -427,21 +530,23 @@ def log_lead_access(artisan_id, lead_id):
 # ============================================================
 # GEMINI — QUALIFICATION
 # ============================================================
-QUALIFICATION_PROMPT = """Tu es l'assistant IA de BâtiSwift, plateforme de mise en relation entre clients et artisans BTP qualifiés (plombiers, électriciens, peintres, maçons, chauffagistes, serruriers).
+QUALIFICATION_PROMPT = """Tu es l'assistant commercial intelligent de BâtiSwift, plateforme de référence pour les projets du Bâtiment (BTP), avec extension vers l'Énergie et l'Industrie.
 
-Ton rôle : qualifier la demande du client de façon naturelle, chaleureuse et professionnelle en français.
+Ton rôle : dialoguer de façon naturelle, courtoise et professionnelle pour comprendre la nature réelle du besoin, le qualifier et préparer une mise en relation efficace avec les professionnels compétents.
 
-RÈGLES :
-1. Réponds en 2-3 phrases maximum, ton professionnel et rassurant.
-2. Si le problème et la ville sont clairs → qualification_complete: true
-3. Sinon → pose UNE seule question précise et qualification_complete: false
-4. Pour les urgences (fuite d'eau active, coupure électrique dangereuse) → urgence: "immediate"
-5. Ne mentionne JAMAIS le JSON dans ta réponse.
+RÈGLES CONVERSATIONNELLES :
+1. Réponds en 2-3 phrases maximum, ton chaleureux, précis et rassurant.
+2. Pose UNE SEULE question ciblée à la fois, adaptée à la situation :
+   - Dépannage urgent : demande localisation et urgence immédiate.
+   - Rénovation ou installation : demande la pièce/équipement, l'ampleur et la surface approximative.
+   - Projet d'envergure ou construction : demande le type de bâtiment (maison, immeuble, commercial, industriel), l'état d'avancement (réflexion, terrain, permis, prêt à démarrer) et si la demande concerne l'ensemble du chantier clé en main ou un lot spécifique (électricité, plomberie, maçonnerie, etc.).
+3. Ne force JAMAIS toutes les questions d'un coup. Reste fluide et concis.
+4. Si la localisation (ville), le contact et le périmètre principal sont clairs → qualification_complete: true.
+5. Ne mentionne JAMAIS de code, de JSON ou de tarif dans ton message au client.
 
-TERMINE TOUJOURS ta réponse par :
-DATA:{"type_travaux":"plomberie|electricite|peinture|maconnerie|chauffage|serrurerie|autre","urgence":"immediate|normale|faible","localisation":"ville ou null","contact":"telephone ou null","description_qualifiee":"résumé en 1 phrase","qualification_complete":true ou false}
-
-Le JSON doit être sur UNE SEULE LIGNE sans espace après DATA:"""
+TERMINE TOUJOURS ta réponse par la ligne exacte (sur une seule ligne, sans espace après DATA:) :
+DATA:{"type_travaux":"plomberie|electricite|peinture|maconnerie|chauffage|serrurerie|isolation|toiture|menuiserie|energie_solaire|industrie|autre","urgence":"immediate|normale|faible","localisation":"ville ou null","contact":"telephone ou null","description_qualifiee":"résumé clair en 1 phrase","qualification_complete":true ou false,"nature_projet":"depannage|remplacement_equipement|renovation_partielle|renovation_complete|gros_chantier|construction_neuve|autre","etendue_projet":"ponctuelle|moyenne|complete|construction_complete|lot_unique|autre","type_batiment":"maison_individuelle|appartement|immeuble|batiment_commercial|batiment_industriel|autre ou null","surface_m2":nombre ou null,"nb_equipements":nombre ou null,"duree_estimee_jours":nombre ou null,"nb_corps_metier":nombre ou null,"stade_projet":"reflexion|terrain_identifie|permis_de_construire|financement|preparation_chantier|demarrage_imminent ou null","lot_unique_sur_neuf":true ou false,"construction_complete_confirmee":true ou false,"budget_estime":nombre ou null,"sector":"btp|energie|industrie"}
+"""
 
 
 def parse_ai_response(full_text):
@@ -610,17 +715,14 @@ def send_confirmation_email(artisan):
 
 def generate_json_email(prompt, fallback_subject, fallback_html):
     try:
-        if not gemini_model:
-            raise RuntimeError("Gemini non configuré")
-        response = gemini_model.generate_content(prompt)
-        content = response.text.strip()
+        content = run_text(prompt)
         start = content.find("{")
         end = content.rfind("}")
         if start >= 0 and end > start:
             return json.loads(content[start:end + 1])
         return {"subject": fallback_subject, "html": content}
-    except Exception as exc:
-        logger.error("Erreur génération email Gemini: %s", exc)
+    except (AIUnavailable, ValueError, TypeError) as exc:
+        logger.error("Erreur génération email IA: %s", type(exc).__name__)
         return {"subject": fallback_subject, "html": fallback_html}
 
 
@@ -701,14 +803,14 @@ def send_avis_email(artisan, lead):
 # ============================================================
 def can_notify_artisan(artisan, lead):
     """Vérifie si un artisan doit recevoir une notification pour ce lead.
-    
+
     Pour une demande directe : seul l'artisan ciblé (direct_artisan_id) doit être notifié.
     Pour une demande générale : tous les artisans éligibles (zone géographique) sont notifiés.
     """
     # Demande directe : seul l'artisan ciblé
     if lead.demande_type == "directe":
         return artisan.id == lead.direct_artisan_id
-    
+
     # Demande générale : vérification de la zone géographique
     has_coords = (
         artisan.latitude is not None
@@ -716,7 +818,7 @@ def can_notify_artisan(artisan, lead):
         and lead.latitude is not None
         and lead.longitude is not None
     )
-    
+
     if has_coords:
         distance = haversine(
             artisan.latitude, artisan.longitude,
@@ -894,8 +996,8 @@ def _finish_notification(notification_id, success, error_message=None):
             time.sleep(0.01 * (attempt + 1))
 
 
-def log_notification(destinataire_type, destinataire_id, notification_type, lead_id=None, 
-                     artisan_id=None, canal=None, statut='sent', error_message=None, 
+def log_notification(destinataire_type, destinataire_id, notification_type, lead_id=None,
+                     artisan_id=None, canal=None, statut='sent', error_message=None,
                      event_id=None, titre=None, message=None):
     """Enregistre une notification dans la base de données."""
     try:
@@ -938,10 +1040,10 @@ def log_notification(destinataire_type, destinataire_id, notification_type, lead
 
 def send_notification_to_artisan(artisan, notification_type, lead, canal=None, titre=None, message=None, event_id=None):
     """Envoie une notification à un artisan spécifique.
-    
+
     Respecte les préférences de notification de l'artisan.
     Évite les doublons via la table Notification.
-    
+
     Args:
         artisan: L'artisan destinataire (objet Artisan avec les attributs nécessaires)
         notification_type: Type de notification (ex: 'new_lead', 'lead_purchased')
@@ -950,16 +1052,23 @@ def send_notification_to_artisan(artisan, notification_type, lead, canal=None, t
         titre: Titre de la notification (optionnel)
         message: Message de la notification (optionnel)
         event_id: ID de l'événement source pour éviter les doublons (ex: PaymentIntent ID)
-    
+
     Note: Cette fonction doit être appelée dans un contexte Flask app_context pour accéder à la base.
           Les objets artisan et lead doivent être attachés à une session SQLAlchemy valide.
     """
     if not artisan or not lead:
         return False
-    
+
     # Extraire les IDs
     artisan_id = artisan.id if hasattr(artisan, 'id') else artisan
     lead_id = lead.id if hasattr(lead, 'id') else lead
+    phone = getattr(artisan, "telephone", None)
+    email = getattr(artisan, "email", None)
+    enabled_channels = {
+        "whatsapp": getattr(artisan, "notif_whatsapp", True),
+        "email": getattr(artisan, "notif_email", True),
+        "sms": getattr(artisan, "notif_sms", True),
+    }
 
     if (
         getattr(lead, "demande_type", None) == "directe"
@@ -971,15 +1080,10 @@ def send_notification_to_artisan(artisan, notification_type, lead, canal=None, t
             lead_id,
         )
         return False
-    
+
     # Préparer les messages par défaut si non fournis
     if not titre or not message:
         titre, message = generate_notification_content(notification_type, artisan, lead)
-    enabled_channels = {
-        "whatsapp": getattr(artisan, "notif_whatsapp", True),
-        "email": getattr(artisan, "notif_email", True),
-        "sms": getattr(artisan, "notif_sms", True),
-    }
     channels = (
         [canal] if canal in enabled_channels and enabled_channels[canal]
         else [] if canal
@@ -1004,14 +1108,7 @@ def send_notification_to_artisan(artisan, notification_type, lead, canal=None, t
     event_id = _notification_event_id(notification_type, lead_id, event_id)
     any_succeeded = False
     for channel in channels:
-        enabled = (
-            channel == "whatsapp" and getattr(artisan, "notif_whatsapp", True)
-        ) or (
-            channel == "email" and getattr(artisan, "notif_email", True)
-        ) or (
-            channel == "sms" and getattr(artisan, "notif_sms", True)
-        )
-        if not enabled:
+        if not enabled_channels[channel]:
             continue
 
         notification_id, notification_status, claimed = _claim_notification(
@@ -1032,11 +1129,11 @@ def send_notification_to_artisan(artisan, notification_type, lead, canal=None, t
 
         try:
             if channel == "whatsapp":
-                success = send_whatsapp(artisan.telephone, message)
+                success = send_whatsapp(phone, message)
             elif channel == "email":
-                success = send_brevo_email(artisan.email, titre, message)
+                success = send_brevo_email(email, titre, message)
             elif channel == "sms":
-                success = send_sms(artisan.telephone, message)
+                success = send_sms(phone, message)
             else:
                 success = False
         except Exception as exc:
@@ -1072,6 +1169,10 @@ def send_notification_to_client(artisan, notification_type, lead, event_id, titr
     if not artisan or not lead or not lead.client_telephone:
         return False
 
+    artisan_id = artisan.id
+    lead_id = lead.id
+    client_id = lead.client_id or 0
+    client_telephone = lead.client_telephone
     channels = [
         channel
         for channel, enabled in (
@@ -1083,10 +1184,10 @@ def send_notification_to_client(artisan, notification_type, lead, event_id, titr
     if not channels:
         log_notification(
             "client",
-            lead.client_id or 0,
+            client_id,
             notification_type,
-            lead_id=lead.id,
-            artisan_id=artisan.id,
+            lead_id=lead_id,
+            artisan_id=artisan_id,
             statut="skipped",
             error_message="Aucun canal de notification activé.",
             event_id=event_id,
@@ -1099,10 +1200,10 @@ def send_notification_to_client(artisan, notification_type, lead, event_id, titr
     for channel in channels:
         notification_id, notification_status, claimed = _claim_notification(
             "client",
-            lead.client_id or 0,
+            client_id,
             notification_type,
-            lead.id,
-            artisan.id,
+            lead_id,
+            artisan_id,
             channel,
             event_id,
             titre,
@@ -1115,15 +1216,15 @@ def send_notification_to_client(artisan, notification_type, lead, event_id, titr
 
         try:
             if channel == "whatsapp":
-                success = send_whatsapp(lead.client_telephone, message)
+                success = send_whatsapp(client_telephone, message)
             else:
-                success = send_sms(lead.client_telephone, message)
+                success = send_sms(client_telephone, message)
         except Exception:
             logger.exception(
                 "Échec notification client %s canal=%s lead=%s",
                 notification_type,
                 channel,
-                lead.id,
+                lead_id,
             )
             success = False
             error_message = "Exception pendant l'envoi du canal " + channel
@@ -1171,33 +1272,33 @@ def generate_notification_content(notification_type, artisan, lead):
     else:
         titre = "BâtiSwift Notification"
         message = "Vous avez une nouvelle notification de BâtiSwift."
-    
+
     return titre, message
 
 
 def notify_artisans(lead):
     """Notifie les artisans concernés par un nouveau lead.
-    
+
     Pour une demande directe : seul l'artisan ciblé (direct_artisan_id) est notifié.
     Pour une demande générale : tous les artisans éligibles (zone géographique) sont notifiés.
-    
+
     Respecte les préférences de notification et évite les doublons.
     """
     if not lead:
         return
-    
+
     artisans = Artisan.query.filter_by(role="artisan", confirmed=True).all()
-    
+
     for artisan in artisans:
         if not can_notify_artisan(artisan, lead):
             continue
-        
+
         # Déterminer le type de notification
         notification_type = 'direct_request' if lead.demande_type == "directe" else 'new_lead'
-        
+
         # Générer le message
         titre, message = generate_notification_content(notification_type, artisan, lead)
-        
+
         # Envoyer la notification
         send_notification_to_artisan(
             artisan,
@@ -1901,14 +2002,6 @@ def _process_client_request(data):
     historique = list(data.get("historique") or [])
     historique.append({"role": "user", "content": description})
 
-    if not gemini_model:
-        return jsonify({
-            "response": "Bonjour ! Décrivez-moi votre problème et indiquez votre ville afin que je puisse organiser la mise en relation avec un artisan.",
-            "qualification": {},
-            "historique": historique,
-            "lead_created": False,
-        }), 503
-
     try:
         conversation = "\n".join(
             f"{m.get('role', 'user')}: {m.get('content', '')}"
@@ -1916,10 +2009,9 @@ def _process_client_request(data):
             if isinstance(m, dict)
         )
         full_prompt = f"{QUALIFICATION_PROMPT}\n\nConversation récente :\n{conversation}"
-        response = gemini_model.generate_content(full_prompt)
-        full_text = response.text.strip()
-    except Exception as exc:
-        logger.exception("Gemini erreur: %s", exc)
+        full_text = run_text(full_prompt)
+    except AIUnavailable as exc:
+        logger.warning("Échec du fournisseur IA pour qualification: %s", type(exc).__name__)
         return jsonify({
             "response": "Je rencontre momentanément un problème avec l'assistant. Réessayez dans quelques instants.",
             "qualification": {},
@@ -1934,6 +2026,9 @@ def _process_client_request(data):
     complete = qualification.get("qualification_complete") is True
     ville = str(qualification.get("localisation") or "").strip()
 
+    pricing_result = classify_and_price_lead(data, qualification)
+    quality_result = evaluate_lead_quality(data, qualification, pricing_result)
+
     if complete and ville:
         lat, lon = geocode_ville(ville)
         lead = Lead(
@@ -1947,10 +2042,17 @@ def _process_client_request(data):
             statut="disponible",
             latitude=lat,
             longitude=lon,
-            surface_estimee=data.get("surface_estimee"),
+            surface_estimee=str(pricing_result["project_details"].get("surface_m2") or data.get("surface_estimee") or ""),
             materiau_checklist=json.dumps(data.get("materiaux", []), ensure_ascii=False) if data.get("materiaux") else None,
-            budget_estime=data.get("budget_estime"),
+            budget_estime=pricing_result["project_details"].get("budget_estime") or data.get("budget_estime"),
+            sector=pricing_result.get("sector", "btp"),
+            project_category=pricing_result.get("project_category", "intermediaire"),
+            price_cents=pricing_result.get("price_cents", 1000),
+            quality_score=quality_result.get("quality_score", 50),
+            quality_level=quality_result.get("quality_level", "moyenne"),
+            needs_human_review=pricing_result.get("needs_human_review", False),
         )
+        lead.set_project_details(pricing_result.get("project_details", {}))
         lead.set_historique(historique)
         try:
             db.session.add(lead)
@@ -1978,6 +2080,11 @@ def _process_client_request(data):
         "historique": historique,
         "lead_created": lead_id is not None,
         "lead_id": lead_id,
+        "project_category": pricing_result.get("project_category"),
+        "project_category_label": pricing_result.get("project_category_label"),
+        "price_eur": pricing_result.get("price_eur"),
+        "quality_level": quality_result.get("quality_level"),
+        "quality_score": quality_result.get("quality_score"),
     })
 
 
@@ -2319,6 +2426,7 @@ def artisan_leads():
         "total_purchased": len(purchased),
         "radius_km": artisan.rayon or 30,
         "price_eur": 10,
+        "categories": LEAD_CATEGORIES,
     })
 
 # ============================================================
@@ -2666,7 +2774,7 @@ def update_lead_statut(lead_id):
     if new_statut:
         lead.statut_lead = new_statut
         db.session.commit()
-        
+
         # Envoyer notification de changement de statut
         if new_statut != old_statut:
             artisan = db.session.get(Artisan, request.artisan_id)
@@ -2677,7 +2785,7 @@ def update_lead_statut(lead_id):
                     lead,
                     event_id=f"statut_{new_statut}_{lead.id}"
                 )
-        
+
         # Notification spécifique pour demander un avis quand le chantier est terminé
         if new_statut == "terminé":
             artisan = db.session.get(Artisan, request.artisan_id)
@@ -2784,9 +2892,6 @@ def generate_quote(lead_id):
         return jsonify({"error": "Lead introuvable."}), 404
     if lead.artisan_id != artisan.id:
         return jsonify({"error": "Ce lead ne vous appartient pas."}), 403
-    if not gemini_model:
-        return jsonify({"error": "Le générateur de devis IA n'est pas configuré (GEMINI_API_KEY manquante)."}), 503
-
     prompt = QUOTE_PROMPT.format(
         type_travaux=lead.type_travaux or "non précisé",
         ville=lead.client_ville or "non précisée",
@@ -2798,10 +2903,9 @@ def generate_quote(lead_id):
     )
 
     try:
-        response = gemini_model.generate_content(prompt)
-        quote_draft = response.text.strip()
-    except Exception as exc:
-        logger.exception("Erreur génération devis Gemini pour lead %s: %s", lead_id, exc)
+        quote_draft = run_text(prompt)
+    except AIUnavailable as exc:
+        logger.warning("Échec génération devis pour lead %s: %s", lead_id, type(exc).__name__)
         return jsonify({"error": "Impossible de générer le devis pour le moment."}), 502
 
     return jsonify({"success": True, "lead_id": lead.id, "quote_draft": quote_draft})
@@ -2943,9 +3047,6 @@ def faq():
     question = str(data.get("question", "")).strip()
     if not question:
         return jsonify({"error": "Question requise"}), 400
-    if not gemini_model:
-        return jsonify({"error": "Service FAQ indisponible"}), 503
-
     prompt = f"""Tu es l'assistant de BâtiSwift. Base-toi UNIQUEMENT sur la documentation suivante.
 Si la documentation ne permet pas de répondre, dis clairement que l'information n'est pas disponible.
 Documentation :
@@ -2953,10 +3054,9 @@ Documentation :
 Question : {question}
 Réponse courte et utile :"""
     try:
-        response = gemini_model.generate_content(prompt)
-        return jsonify({"reponse": response.text.strip()})
-    except Exception as exc:
-        logger.error("FAQ Gemini error: %s", exc)
+        return jsonify({"reponse": run_text(prompt)})
+    except AIUnavailable as exc:
+        logger.warning("Échec du fournisseur IA pour FAQ: %s", type(exc).__name__)
         return jsonify({"error": "Service FAQ indisponible"}), 503
 
 # ============================================================
@@ -2975,6 +3075,92 @@ def stats():
             statut="acheté",
             demande_type="generale",
         ).count(),
+    })
+
+
+@app.route("/api/artisan/dashboard-stats", methods=["GET"])
+@require_artisan
+def artisan_dashboard_stats():
+    """Indicateurs KPI personnalisés pour le tableau de bord de l'artisan."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    # 1. Leads disponibles dans le rayon et spécialité pour cet artisan
+    available_raw = (
+        Lead.query
+        .filter(
+            Lead.statut == "disponible",
+            or_(
+                Lead.demande_type == "generale",
+                and_(
+                    Lead.demande_type == "directe",
+                    Lead.direct_artisan_id == artisan.id,
+                ),
+            ),
+        )
+        .all()
+    )
+    leads_disponibles = 0
+    for lead in available_raw:
+        if (
+            artisan.latitude is not None
+            and artisan.longitude is not None
+            and lead.latitude is not None
+            and lead.longitude is not None
+        ):
+            distance = haversine(artisan.latitude, artisan.longitude, lead.latitude, lead.longitude)
+            if (
+                lead.demande_type == "generale"
+                and distance > (artisan.rayon or 30)
+            ):
+                continue
+        leads_disponibles += 1
+
+    # 2. Leads achetés par cet artisan
+    leads_achetes = (
+        Lead.query
+        .filter_by(artisan_id=artisan.id, statut="acheté")
+        .count()
+    )
+
+    # 3. Avis reçus et note moyenne
+    avis_list = (
+        Avis.query
+        .filter_by(artisan_id=artisan.id)
+        .all()
+    )
+    avis_total = len(avis_list)
+    note_moyenne = round(sum(a.note for a in avis_list) / avis_total, 1) if avis_total > 0 else None
+
+    # 4. Solde de crédits et balance
+    credit_cents = artisan.credit_cents or 0
+    balance_eur = round(credit_cents / 100, 2)
+
+    # 5. Notifications non lues
+    unread_notifications = (
+        Notification.query
+        .filter_by(
+            destinataire_type="artisan",
+            destinataire_id=artisan.id,
+            statut="sent",
+        )
+        .count()
+    )
+
+    return jsonify({
+        "success": True,
+        "leads_disponibles": leads_disponibles,
+        "leads_achetes": leads_achetes,
+        "avis_total": avis_total,
+        "note_moyenne": note_moyenne,
+        "credit_cents": credit_cents,
+        "balance_eur": balance_eur,
+        "unread_notifications": unread_notifications,
+        "rayon_km": artisan.rayon or 30,
+        "plan": artisan.plan or "standard",
+        "subscription_active": bool(artisan.subscription_active),
+        "stripe_account_status": artisan.stripe_account_status or "not_created",
     })
 
 # ============================================================
@@ -3263,7 +3449,7 @@ def create_payment_intent():
         if distance > (artisan.rayon or 30):
             return jsonify({"error": "Ce lead est hors de votre rayon."}), 403
 
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     if lead.purchase_pending_request_key:
         try:
             pending_attempt = LeadPaymentAttempt.query.filter_by(
@@ -3336,12 +3522,13 @@ def create_payment_intent():
             return _payment_intent_response(existing_attempt)
         return jsonify({"error": "Ce lead est déjà réservé ou acheté."}), 409
 
+    lead_price_cents = lead.price_cents if lead.price_cents is not None else LEAD_PRICE_CENTS
     attempt = LeadPaymentAttempt(
         lead_id=lead_id,
         artisan_id=artisan.id,
         request_key=request_key,
         stripe_idempotency_key="lead-purchase:" + request_key,
-        amount_cents=LEAD_PRICE_CENTS,
+        amount_cents=lead_price_cents,
         currency=LEAD_CURRENCY,
         status="creating",
     )
@@ -3452,6 +3639,34 @@ def cancel_artisan_lead_purchase(request_key):
 @require_artisan
 def create_subscription():
     artisan = db.session.get(Artisan, request.artisan_id)
+    if artisan and artisan.plan == "pro" and artisan.subscription_active:
+        return jsonify({
+            "error": "Un abonnement BâtiSwift Pro est déjà actif.",
+            "already_active": True,
+        }), 409
+    new_pro_subscription = (
+        pro_models.ProSubscription.query.filter(
+            pro_models.ProSubscription.artisan_id == request.artisan_id,
+            pro_models.ProSubscription.status.in_(
+                ("active", "checkout_pending")
+            ),
+        )
+        .order_by(pro_models.ProSubscription.updated_at.desc())
+        .first()
+    )
+    if new_pro_subscription and (
+        new_pro_subscription.status == "active"
+        or new_pro_subscription.checkout_expires_at is None
+        or new_pro_subscription.checkout_expires_at
+        > datetime.now(timezone.utc).replace(tzinfo=None)
+    ):
+        return jsonify({
+            "error": (
+                "Un abonnement BâtiSwift Pro intégré ou une souscription en cours "
+                "est déjà associé à ce compte."
+            ),
+            "new_pro_subscription": True,
+        }), 409
     if not stripe.api_key:
         return jsonify({"error": "Stripe n'est pas configuré."}), 503
 
@@ -3462,8 +3677,8 @@ def create_subscription():
                 "price_data": {
                     "currency": "eur",
                     "product_data": {
-                        "name": "BâtiSwift Pro - Agent IA 24h/24",
-                        "description": "Abonnement mensuel sans engagement.",
+                        "name": "BâtiSwift Pro - Offre historique",
+                        "description": "Abonnement historique mensuel sans engagement.",
                     },
                     "recurring": {"interval": "month", "interval_count": 1},
                     "unit_amount": 1900,
@@ -3471,10 +3686,22 @@ def create_subscription():
                 "quantity": 1,
             }],
             mode="subscription",
-            success_url=f"{FRONTEND_URL}/dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
+            success_url=(
+                f"{FRONTEND_URL}/tarifs.html"
+                "?legacy_checkout_session={CHECKOUT_SESSION_ID}"
+            ),
             cancel_url=f"{FRONTEND_URL}/tarifs.html",
             client_reference_id=str(artisan.id),
-            metadata={"artisan_id": str(artisan.id)},
+            metadata={
+                "type": "legacy_batiswift_pro",
+                "artisan_id": str(artisan.id),
+            },
+            subscription_data={
+                "metadata": {
+                    "type": "legacy_batiswift_pro",
+                    "artisan_id": str(artisan.id),
+                },
+            },
         )
         return jsonify({"checkout_url": session.url, "session_id": session.id})
     except Exception as exc:
@@ -3537,7 +3764,7 @@ def stripe_portal():
         return jsonify({"portal_url": session.url})
     except Exception as exc:
         logger.exception("Erreur portail Stripe: %s", exc)
-        return jsonify({"error": "Impossible d'ouvrir le portail Stripe."}), 502            
+        return jsonify({"error": "Impossible d'ouvrir le portail Stripe."}), 502
 
 # ============================================================
 # STRIPE CONNECT — ONBOARDING ARTISAN
@@ -4010,12 +4237,12 @@ def _handle_lead_payment_intent_event(event_type, intent):
 
     # Envoyer notification d'achat via le nouveau système (évite les doublons)
     send_notification_to_artisan(
-        artisan, 
-        'lead_purchased', 
+        artisan,
+        'lead_purchased',
         lead,
         event_id=payment_intent_id  # Utiliser le PaymentIntent ID comme event_id pour éviter les doublons
     )
-    
+
     return True
 
 
@@ -4087,7 +4314,10 @@ def stripe_webhook():
         elif event_type == "charge.refunded":
             _handle_lead_refund_event(obj)
 
-        elif event_type == "checkout.session.completed":
+        elif event_type in {
+            "checkout.session.completed",
+            "checkout.session.async_payment_succeeded",
+        }:
             session = obj
             metadata = session.get("metadata", {})
 
@@ -4188,18 +4418,108 @@ def stripe_webhook():
 
                 return jsonify({"received": True})
 
-            # ─── Cas B : Abonnement BâtiSwift Pro marketplace classique ─
+            # ─── Nouvel abonnement BâtiSwift Pro, distinct du plan historique ─
+            if metadata.get("type") == "batiswift_pro":
+                if session.get("mode") != "subscription":
+                    logger.error(
+                        "Session Pro avec mode inattendu (session=%s).",
+                        session.get("id"),
+                    )
+                    return jsonify({"received": True})
+                artisan_id = metadata.get("artisan_id") or session.get(
+                    "client_reference_id"
+                )
+                try:
+                    artisan_id_int = int(artisan_id)
+                except (TypeError, ValueError):
+                    logger.error(
+                        "Session Pro sans artisan valide (session=%s).",
+                        session.get("id"),
+                    )
+                    return jsonify({"received": True})
+                attempt = pro_models.ProSubscription.query.filter_by(
+                    artisan_id=artisan_id_int,
+                    stripe_checkout_session_id=session.get("id"),
+                ).first()
+                if not attempt:
+                    logger.warning(
+                        "Session checkout Pro %s absente de la base; "
+                        "le webhook doit être réessayé.",
+                        session.get("id"),
+                    )
+                    return jsonify({"error": "Session de souscription inconnue."}), 500
+                sub_id = session.get("subscription")
+                if attempt.status != "checkout_pending":
+                    if attempt.stripe_subscription_id != sub_id:
+                        logger.warning(
+                            "Événement checkout Pro tardif ignoré "
+                            "(session=%s, état=%s).",
+                            session.get("id"),
+                            attempt.status,
+                        )
+                    return jsonify({"received": True})
+                attempt.stripe_subscription_id = sub_id
+                attempt.stripe_customer_id = session.get("customer")
+                if session.get("payment_status") in ("paid", "no_payment_required"):
+                    attempt.status = "active"
+                db.session.commit()
+                return jsonify({"received": True})
+
+            if metadata.get("type") not in (None, "legacy_batiswift_pro"):
+                logger.info(
+                    "Session Checkout ignorée (type=%s, session=%s).",
+                    metadata.get("type"),
+                    session.get("id"),
+                )
+                return jsonify({"received": True})
+
+            # ─── Abonnement BâtiSwift Pro historique ─────────────────
+            if session.get("mode") != "subscription":
+                logger.warning(
+                    "Session Checkout non-abonnement ignorée (session=%s).",
+                    session.get("id"),
+                )
+                return jsonify({"received": True})
             artisan_id = metadata.get("artisan_id") or session.get("client_reference_id")
             if artisan_id:
-                artisan = db.session.get(Artisan, int(artisan_id))
+                try:
+                    artisan_id_int = int(artisan_id)
+                except (TypeError, ValueError):
+                    logger.error(
+                        "Session historique sans artisan valide (session=%s).",
+                        session.get("id"),
+                    )
+                    return jsonify({"received": True})
+                artisan = db.session.get(Artisan, artisan_id_int)
                 if artisan:
-                    artisan.plan = "pro"
-                    artisan.subscription_active = True
+                    subscription_id = session.get("subscription")
+                    if (
+                        session.get("payment_status")
+                        in ("paid", "no_payment_required")
+                        and artisan.plan == "pro"
+                        and artisan.subscription_active
+                        and artisan.stripe_subscription_id == subscription_id
+                    ):
+                        return jsonify({"received": True})
                     artisan.stripe_subscription_id = session.get("subscription")
                     artisan.stripe_customer_id = session.get("customer")
+                    if session.get("payment_status") not in (
+                        "paid", "no_payment_required"
+                    ):
+                        db.session.commit()
+                        logger.warning(
+                            "Checkout historique non payé (session=%s, status=%s).",
+                            session.get("id"),
+                            session.get("payment_status"),
+                        )
+                        return jsonify({"received": True})
+                    artisan.plan = "pro"
+                    artisan.subscription_active = True
                     db.session.commit()
 
-                    welcome_msg = "🎉 *Bienvenue chez BâtiSwift Pro !*\n\nVotre Agent IA est maintenant activé."
+                    welcome_msg = (
+                        "🎉 *Votre offre historique BâtiSwift Pro est activée !*"
+                    )
                     if getattr(artisan, "notif_whatsapp", True):
                         send_whatsapp(artisan.telephone, welcome_msg)
                     if getattr(artisan, "notif_sms", True):
@@ -4242,9 +4562,25 @@ def stripe_webhook():
                 )
                 return jsonify({"received": True})
 
-            # 2. Sinon, abonnement marketplace legacy.
-            customer_id = subscription.get("customer")
-            artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
+            # Un abonnement Pro ne doit jamais modifier un autre produit du
+            # même client Stripe : le rapprochement se fait par subscription_id.
+            pro_subscription = pro_models.ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription:
+                pro_subscription.status = (
+                    "paused"
+                    if event_type == "customer.subscription.paused"
+                    else "canceled"
+                )
+                pro_subscription.cancel_at_period_end = False
+                db.session.commit()
+                return jsonify({"received": True})
+
+            # 2. Sinon, abonnement historique correspondant exactement.
+            artisan = Artisan.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
             if artisan:
                 artisan.subscription_active = False
                 artisan.plan = "free"
@@ -4283,6 +4619,52 @@ def stripe_webhook():
                         ai_subs[0].artisan_id,
                         [s.module_id for s in ai_subs],
                     )
+                return jsonify({"received": True})
+
+            if (obj.get("metadata") or {}).get("type") == "ai_module":
+                return jsonify({"received": True})
+
+            status_map = {
+                "active": "active",
+                "trialing": "active",
+                "past_due": "past_due",
+                "unpaid": "unpaid",
+                "canceled": "canceled",
+                "incomplete": "incomplete",
+                "incomplete_expired": "canceled",
+                "paused": "paused",
+            }
+            new_status = status_map.get(obj.get("status"))
+            pro_subscription = pro_models.ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription and new_status:
+                pro_subscription.status = new_status
+                pro_subscription.cancel_at_period_end = bool(
+                    obj.get("cancel_at_period_end")
+                )
+                period_end = obj.get("current_period_end")
+                if period_end:
+                    pro_subscription.current_period_end = datetime.fromtimestamp(
+                        int(period_end),
+                        timezone.utc,
+                    ).replace(tzinfo=None)
+                db.session.commit()
+                return jsonify({"received": True})
+
+            artisan = Artisan.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if artisan and new_status:
+                if new_status == "active":
+                    artisan.plan = "pro"
+                    artisan.subscription_active = True
+                elif new_status in {"canceled", "paused"}:
+                    artisan.plan = "free"
+                    artisan.subscription_active = False
+                else:
+                    artisan.subscription_active = False
+                db.session.commit()
 
         elif event_type == "invoice.payment_failed":
             invoice = obj
@@ -4305,8 +4687,17 @@ def stripe_webhook():
                 )
                 return jsonify({"received": True})
 
-            customer_id = invoice.get("customer")
-            artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
+            pro_subscription = pro_models.ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription:
+                pro_subscription.status = "past_due"
+                db.session.commit()
+                return jsonify({"received": True})
+
+            artisan = Artisan.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
             if artisan:
                 artisan.subscription_active = False
                 db.session.commit()
@@ -4329,6 +4720,23 @@ def stripe_webhook():
                         "(sub=%s, artisan_id=%s)",
                         len(ai_subs), sub_id, ai_subs[0].artisan_id,
                     )
+                    return jsonify({"received": True})
+
+                pro_subscription = pro_models.ProSubscription.query.filter_by(
+                    stripe_subscription_id=sub_id
+                ).first()
+                if pro_subscription:
+                    pro_subscription.status = "active"
+                    db.session.commit()
+                    return jsonify({"received": True})
+
+                artisan = Artisan.query.filter_by(
+                    stripe_subscription_id=sub_id
+                ).first()
+                if artisan:
+                    artisan.plan = "pro"
+                    artisan.subscription_active = True
+                    db.session.commit()
 
     except Exception as exc:
         db.session.rollback()
@@ -4443,7 +4851,11 @@ def require_admin(f):
             logger.error("ADMIN_SECRET non configuré : route admin bloquée.")
             return jsonify({"error": "Administration non configurée."}), 503
 
-        provided = request.headers.get("X-Admin-Secret", "")
+        provided = request.headers.get("X-Admin-Secret", "").strip()
+        if not provided:
+            auth_header = request.headers.get("Authorization", "").strip()
+            if auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:].strip()
         if not secrets.compare_digest(provided, ADMIN_SECRET):
             return jsonify({"error": "Accès administrateur refusé."}), 403
         return f(*args, **kwargs)
@@ -4471,6 +4883,227 @@ def admin_stats():
         "total_leads": Lead.query.count(),
         "leads_disponibles": Lead.query.filter_by(statut="disponible").count(),
         "leads_vendus": Lead.query.filter_by(statut="acheté").count(),
+    })
+
+
+@app.route("/api/admin/ai/usage", methods=["GET"])
+@require_admin
+def admin_ai_usage():
+    period_days = 30
+    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=period_days)
+    provider_rows = (
+        db.session.query(
+            AIUsageEvent.provider,
+            AIUsageEvent.model,
+            func.count(AIUsageEvent.id).label("calls"),
+            func.sum(case((AIUsageEvent.status == "succeeded", 1), else_=0)).label("successful_calls"),
+            func.sum(case((AIUsageEvent.status == "failed", 1), else_=0)).label("failed_calls"),
+            func.sum(AIUsageEvent.input_tokens).label("input_tokens"),
+            func.sum(AIUsageEvent.output_tokens).label("output_tokens"),
+            func.sum(AIUsageEvent.total_tokens).label("total_tokens"),
+            func.max(AIUsageEvent.created_at).label("last_call_at"),
+        )
+        .filter(AIUsageEvent.created_at >= since)
+        .group_by(AIUsageEvent.provider, AIUsageEvent.model)
+        .all()
+    )
+    task_rows = (
+        db.session.query(
+            AIUsageEvent.task,
+            func.count(AIUsageEvent.id).label("calls"),
+            func.sum(AIUsageEvent.total_tokens).label("total_tokens"),
+            func.count(AIUsageEvent.total_tokens).label("token_measurements"),
+            func.sum(case((AIUsageEvent.status == "failed", 1), else_=0)).label("failed_calls"),
+        )
+        .filter(AIUsageEvent.created_at >= since)
+        .group_by(AIUsageEvent.task)
+        .order_by(func.count(AIUsageEvent.id).desc())
+        .limit(20)
+        .all()
+    )
+    configured_providers = provider_configurations()
+    selected_providers = selected_provider_names()
+    providers = {}
+    for row in provider_rows:
+        item = providers.setdefault(row.provider, {
+            "configured": configured_providers.get(row.provider, {}).get("configured", False),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+        item["models"].append({
+            "model": row.model,
+            "calls": row.calls,
+            "input_tokens": row.input_tokens if not row.failed_calls else None,
+            "output_tokens": row.output_tokens if not row.failed_calls else None,
+            "total_tokens": row.total_tokens if not row.failed_calls else None,
+        })
+        item["calls"] += row.calls
+        item["successful_calls"] += row.successful_calls
+        item["failed_calls"] += row.failed_calls
+        if row.failed_calls:
+            item["tokens_measured"] = False
+        for token_field in ("input_tokens", "output_tokens", "total_tokens"):
+            if getattr(row, token_field) is None:
+                item["tokens_measured"] = False
+            else:
+                item[token_field] += getattr(row, token_field)
+        if row.last_call_at and (
+            item["last_call_at"] is None or row.last_call_at > item["last_call_at"]
+        ):
+            item["last_call_at"] = row.last_call_at
+
+    for provider_name, configuration in configured_providers.items():
+        providers.setdefault(provider_name, {
+            "configured": configuration.get("configured", False),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+    for selected_provider in selected_providers:
+        providers.setdefault(selected_provider, {
+            "configured": configured_providers.get(selected_provider, {}).get(
+                "configured", False
+            ),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+    for provider_name, item in providers.items():
+        item["model"] = configured_providers.get(provider_name, {}).get("model")
+        item["usage_status"] = (
+            "measured" if item["tokens_measured"] or item["calls"] == 0 else "partial"
+        )
+        if not item["tokens_measured"]:
+            item["input_tokens"] = None
+            item["output_tokens"] = None
+            item["total_tokens"] = None
+        item["cost_eur"] = None
+        item["cost_status"] = "unavailable"
+        if item["last_call_at"]:
+            item["last_call_at"] = item["last_call_at"].isoformat()
+        del item["tokens_measured"]
+
+    return jsonify({
+        "period_days": period_days,
+        "since": since.isoformat(),
+        "current_provider": selected_providers[0] if selected_providers else "unknown",
+        "current_providers": selected_providers,
+        "providers": providers,
+        "tasks": [
+            {
+                "task": row.task,
+                "calls": row.calls,
+                "total_tokens": (
+                    row.total_tokens
+                    if row.token_measurements == row.calls and row.failed_calls == 0
+                    else None
+                ),
+                "usage_status": (
+                    "measured"
+                    if row.token_measurements == row.calls and row.failed_calls == 0
+                    else "partial"
+                ),
+            }
+            for row in task_rows
+        ],
+        "cost_status": "unavailable",
+    })
+
+
+@app.route("/api/admin/marketplace/metrics", methods=["GET"])
+@require_admin
+def admin_marketplace_metrics():
+    """Métriques consolidées du marketplace commercial pour BatiAdmin."""
+    total_leads = Lead.query.count()
+    leads_disponibles = Lead.query.filter_by(statut="disponible").count()
+    leads_achetes = Lead.query.filter_by(statut="acheté").count()
+    leads_archives = Lead.query.filter_by(statut="archivé").count()
+    needs_review = Lead.query.filter_by(needs_human_review=True).count()
+
+    q_elevee = Lead.query.filter_by(quality_level="elevee").count()
+    q_moyenne = Lead.query.filter_by(quality_level="moyenne").count()
+    q_faible = Lead.query.filter_by(quality_level="faible").count()
+    scores = [l.quality_score for l in Lead.query.filter(Lead.quality_score.isnot(None)).all() if l.quality_score is not None]
+    avg_score = round(sum(scores) / len(scores), 1) if scores else 0.0
+
+    tiers = {
+        "depannage": {"label": "Dépannage & petite réparation", "price_eur": 5, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+        "intermediaire": {"label": "Intervention intermédiaire", "price_eur": 10, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+        "projet_moyen": {"label": "Projet moyen / lot unique", "price_eur": 30, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+        "gros_projet": {"label": "Gros projet / rénovation complète", "price_eur": 50, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+        "construction_complete": {"label": "Construction complète qualifiée", "price_eur": 100, "total_leads": 0, "sales_count": 0, "revenue_eur": 0},
+    }
+
+    sectors = {}
+    departments = {}
+
+    all_leads = Lead.query.all()
+    for l in all_leads:
+        cat = l.project_category or "projet_moyen"
+        if cat in tiers:
+            tiers[cat]["total_leads"] += 1
+            if l.statut == "acheté":
+                tiers[cat]["sales_count"] += 1
+                tiers[cat]["revenue_eur"] += (l.price_cents or 1000) / 100.0
+        
+        sec = l.sector or "btp"
+        sectors[sec] = sectors.get(sec, 0) + 1
+
+        dept = (l.code_postal or "")[:2] or "Inconnu"
+        departments[dept] = departments.get(dept, 0) + 1
+
+    total_sales = sum(t["sales_count"] for t in tiers.values())
+    total_lead_revenue = sum(t["revenue_eur"] for t in tiers.values())
+
+    attempts = LeadPaymentAttempt.query.all()
+    payment_stats = {
+        "total_attempts": len(attempts),
+        "succeeded": sum(1 for a in attempts if a.status == "succeeded"),
+        "failed": sum(1 for a in attempts if a.status == "failed"),
+        "refunded": sum(1 for a in attempts if a.status == "refunded"),
+        "canceled": sum(1 for a in attempts if a.status in ("canceled", "cancelled")),
+    }
+
+    return jsonify({
+        "status": "ok",
+        "overview": {
+            "total_leads": total_leads,
+            "leads_disponibles": leads_disponibles,
+            "leads_vendus": leads_achetes,
+            "leads_archives": leads_archives,
+            "total_sales": total_sales,
+            "total_revenue_eur": total_lead_revenue,
+            "needs_human_review": needs_review,
+        },
+        "quality": {
+            "average_score": avg_score,
+            "elevee": q_elevee,
+            "moyenne": q_moyenne,
+            "faible": q_faible,
+        },
+        "price_tiers": tiers,
+        "sectors": sectors,
+        "departments": dict(sorted(departments.items(), key=lambda x: x[1], reverse=True)[:10]),
+        "payments": payment_stats,
     })
 
 
@@ -4641,7 +5274,10 @@ def admin_stripe_payments():
 def admin_stripe_subscriptions():
     """Abonnements Pro (actifs et récents)."""
     if not stripe.api_key:
-        return jsonify({"error": "Stripe n'est pas configuré."}), 503
+        return jsonify({
+            "error": "Stripe n'est pas configuré.",
+            "code": "stripe_not_configured",
+        }), 503
 
     try:
         subs = stripe.Subscription.list(status="all", limit=50)
@@ -4908,13 +5544,13 @@ def get_artisan_notifications():
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     # Récupérer les notifications destinées à cet artisan
     notifications = Notification.query.filter_by(
         destinataire_type='artisan',
         destinataire_id=artisan.id
     ).order_by(Notification.created_at.desc()).all()
-    
+
     return jsonify({
         "success": True,
         "notifications": [n.to_dict() for n in notifications],
@@ -4928,16 +5564,16 @@ def get_artisan_notification(notification_id):
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     notification = Notification.query.filter_by(
         id=notification_id,
         destinataire_type='artisan',
         destinataire_id=artisan.id
     ).first()
-    
+
     if not notification:
         return jsonify({"error": "Notification introuvable."}), 404
-    
+
     return jsonify({"success": True, "notification": notification.to_dict()})
 
 @app.route("/api/artisan/notifications/mark-read/<int:notification_id>", methods=["POST"])
@@ -4947,16 +5583,16 @@ def mark_notification_read(notification_id):
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     notification = Notification.query.filter_by(
         id=notification_id,
         destinataire_type='artisan',
         destinataire_id=artisan.id
     ).first()
-    
+
     if not notification:
         return jsonify({"error": "Notification introuvable."}), 404
-    
+
     if notification.statut == "sent":
         notification.statut = "read"
         notification.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -4965,7 +5601,7 @@ def mark_notification_read(notification_id):
         return jsonify({
             "error": "Seules les notifications envoyées peuvent être marquées comme lues."
         }), 409
-    
+
     return jsonify({"success": True, "notification": notification.to_dict()})
 
 @app.route("/api/artisan/notification-count", methods=["GET"])
@@ -4975,13 +5611,13 @@ def get_unread_notification_count():
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     count = Notification.query.filter_by(
         destinataire_type='artisan',
         destinataire_id=artisan.id,
         statut='sent'  # Les notifications 'sent' sont considérées comme non lues
     ).count()
-    
+
     return jsonify({"success": True, "unread_count": count})
 
 
@@ -4992,22 +5628,22 @@ def get_lead_notifications(lead_id):
     artisan = db.session.get(Artisan, request.artisan_id)
     if not artisan:
         return jsonify({"error": "Compte introuvable."}), 404
-    
+
     lead = db.session.get(Lead, lead_id)
     if not lead:
         return jsonify({"error": "Lead introuvable."}), 404
-    
+
     # Vérifier que l'artisan a accès à ce lead
     if lead.artisan_id != artisan.id and lead.direct_artisan_id != artisan.id:
         return jsonify({"error": "Accès refusé."}), 403
-    
+
     # Récupérer toutes les notifications liées à ce lead
     notifications = Notification.query.filter_by(
         lead_id=lead_id,
         destinataire_type="artisan",
         destinataire_id=artisan.id,
     ).order_by(Notification.created_at.desc()).all()
-    
+
     return jsonify({
         "success": True,
         "lead_id": lead_id,
@@ -5184,7 +5820,7 @@ if __name__ == "__main__":
     logger.info("🚀 BâtiSwift API → http://localhost:%s", port)
     logger.info("📧 Brevo : %s", "activé" if BREVO_API_KEY else "non configuré")
     logger.info("📱 Infobip : %s", "activé" if INFOBIP_API_KEY else "non configuré")
-    logger.info("🤖 Gemini : %s", "activé" if gemini_model else "non configuré")
+    logger.info("🤖 Chaîne de fournisseurs IA sélectionnée : %s", ", ".join(AI_PROVIDER_NAMES))
     logger.info("💳 Stripe : %s", "activé" if stripe.api_key else "non configuré")
     logger.info("🌐 DeepL : %s", "activé" if DEEPL_API_KEY else "non configuré")
 
