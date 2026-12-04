@@ -280,11 +280,12 @@ class LeadPricingIntegrationTests(unittest.TestCase):
             lead_id = lead.id
 
         req_key = str(uuid.uuid4())
-        resp = self.client.post(
-            "/api/create-payment-intent",
-            headers=self.headers,
-            json={"lead_id": lead_id, "request_key": req_key},
-        )
+        with patch.object(agent.stripe, "api_key", "sk_test_mock"):
+            resp = self.client.post(
+                "/api/create-payment-intent",
+                headers=self.headers,
+                json={"lead_id": lead_id, "request_key": req_key},
+            )
         self.assertEqual(resp.status_code, 200, resp.get_json())
         data = resp.get_json()
         self.assertTrue(data["client_secret"].startswith("pi_dyn_test_secret_"))

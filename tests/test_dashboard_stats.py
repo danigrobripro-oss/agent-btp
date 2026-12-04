@@ -3,7 +3,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-os.environ["DATABASE_URL"] = "sqlite://"
+os.environ["DATABASE_URL"] = (
+    "sqlite:///file:batiswift_agent_tests?mode=memory&cache=shared&uri=true"
+)
 os.environ["IS_TEST_MODE"] = "true"
 
 import agent

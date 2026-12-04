@@ -1,0 +1,303 @@
+"""Données BâtiSwift Pro distinctes des données commerciales marketplace."""
+
+import json
+from datetime import datetime, timezone
+
+from database import db
+
+
+def _utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class MarketplaceSearchPreference(db.Model):
+    __tablename__ = "pro_marketplace_search_preferences"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "artisan_id",
+            "name",
+            name="uq_pro_search_preference_artisan_name",
+        ),
+        db.Index("idx_pro_search_preference_artisan", "artisan_id"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name = db.Column(db.String(100), nullable=False)
+    criteria_json = db.Column(db.Text, nullable=False, default="{}")
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def to_dict(self):
+        import json
+
+        return {
+            "id": self.id,
+            "name": self.name,
+            "criteria": json.loads(self.criteria_json),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+class ProConversation(db.Model):
+    __tablename__ = "pro_agent_conversations"
+    __table_args__ = (
+        db.Index(
+            "idx_pro_conversation_artisan_updated",
+            "artisan_id",
+            "updated_at",
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    title = db.Column(db.String(100), nullable=False, default="Nouvelle conversation")
+    messages_json = db.Column(db.Text, nullable=False, default="[]")
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def messages(self):
+        messages = json.loads(self.messages_json)
+        if not isinstance(messages, list):
+            raise ValueError("L'historique de conversation stocké est invalide.")
+        return messages
+
+    def to_dict(self, include_messages=False):
+        result = {
+            "id": self.id,
+            "title": self.title,
+            "message_count": len(self.messages()),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+        if include_messages:
+            result["messages"] = self.messages()
+        return result
+
+
+class ProAgentSettings(db.Model):
+    __tablename__ = "pro_agent_settings"
+
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    autonomy_level = db.Column(
+        db.String(20),
+        nullable=False,
+        default="supervised",
+    )
+    sector = db.Column(
+        db.String(30),
+        nullable=False,
+        default="btp",
+    )
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def to_dict(self):
+        return {
+            "autonomy_level": self.autonomy_level,
+            "sector": self.sector or "btp",
+            "human_confirmation_required": True,
+            "autonomous_execution_enabled": False,
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+class ProAgentTask(db.Model):
+    """Persistent multi-skill task plan and results for a Pro conversation."""
+
+    __tablename__ = "pro_agent_tasks"
+    __table_args__ = (
+        db.Index(
+            "idx_pro_agent_task_artisan_conversation",
+            "artisan_id",
+            "conversation_id",
+            "created_at",
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    conversation_id = db.Column(
+        db.Integer,
+        db.ForeignKey("pro_agent_conversations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    title = db.Column(db.String(160), nullable=True)
+    input_text = db.Column(db.Text, nullable=False)
+    skills_json = db.Column(db.Text, nullable=False, default="[]")
+    results_json = db.Column(db.Text, nullable=False, default="[]")
+    status = db.Column(db.String(20), nullable=False, default="planned")
+    priority = db.Column(db.String(20), nullable=False, default="normal")
+    due_date = db.Column(db.String(10), nullable=True)
+    history_json = db.Column(db.Text, nullable=False, default="[]")
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def skills(self):
+        skills = json.loads(self.skills_json)
+        if not isinstance(skills, list) or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not isinstance(item.get("operation"), str)
+            for item in skills
+        ):
+            raise ValueError("Le plan de compétences stocké est invalide.")
+        return skills
+
+    def results(self):
+        results = json.loads(self.results_json)
+        if not isinstance(results, list) or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("skill_id"), str)
+            or not isinstance(item.get("summary"), str)
+            for item in results
+        ):
+            raise ValueError("Les résultats stockés sont invalides.")
+        return results
+
+    def history(self):
+        try:
+            items = json.loads(self.history_json or "[]")
+        except (TypeError, ValueError):
+            return []
+        return items if isinstance(items, list) else []
+
+    def to_dict(self):
+        fallback_title = " ".join((self.input_text or "").split())[:90] or f"Tâche #{self.id}"
+        return {
+            "id": self.id,
+            "conversation_id": self.conversation_id,
+            "title": self.title or fallback_title,
+            "input_text": self.input_text,
+            "skills": self.skills(),
+            "results": [
+                {**item, "task_id": self.id}
+                for item in self.results()
+            ],
+            "status": self.status,
+            "priority": self.priority or "normal",
+            "due_date": self.due_date,
+            "history": self.history(),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+class ProDocument(db.Model):
+    __tablename__ = "pro_agent_documents"
+    __table_args__ = (
+        db.Index(
+            "idx_pro_document_artisan_created",
+            "artisan_id",
+            "created_at",
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    conversation_id = db.Column(db.Integer, nullable=True)
+    task_id = db.Column(db.Integer, nullable=True)
+    chantier_id = db.Column(db.Integer, nullable=True)
+    title = db.Column(db.String(150), nullable=False)
+    filename = db.Column(db.String(150), nullable=False)
+    mime_type = db.Column(db.String(100), nullable=False)
+    byte_size = db.Column(db.Integer, nullable=False)
+    extraction_method = db.Column(db.String(20), nullable=False)
+    extracted_text = db.Column(db.Text, nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+
+    def to_dict(self, include_text=False):
+        result = {
+            "id": self.id,
+            "title": self.title,
+            "filename": self.filename,
+            "mime_type": self.mime_type,
+            "byte_size": self.byte_size,
+            "extraction_method": self.extraction_method,
+            "character_count": len(self.extracted_text),
+            "conversation_id": self.conversation_id,
+            "task_id": self.task_id,
+            "chantier_id": self.chantier_id,
+            "created_at": self.created_at.isoformat(),
+        }
+        if include_text:
+            result["extracted_text"] = self.extracted_text
+        return result
+
+
+class ProSubscription(db.Model):
+    """Abonnement du nouvel espace Pro, séparé du plan historique Artisan."""
+
+    __tablename__ = "pro_agent_subscriptions"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "stripe_checkout_session_id",
+            name="uq_pro_agent_checkout_session",
+        ),
+        db.UniqueConstraint(
+            "stripe_subscription_id",
+            name="uq_pro_agent_stripe_subscription",
+        ),
+        db.Index("idx_pro_agent_subscription_artisan_status", "artisan_id", "status"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    stripe_checkout_session_id = db.Column(db.String(255), nullable=False)
+    stripe_subscription_id = db.Column(db.String(255), nullable=True)
+    stripe_customer_id = db.Column(db.String(255), nullable=True)
+    status = db.Column(db.String(30), nullable=False, default="checkout_pending")
+    checkout_expires_at = db.Column(db.DateTime, nullable=True)
+    current_period_end = db.Column(db.DateTime, nullable=True)
+    cancel_at_period_end = db.Column(db.Boolean, nullable=False, default=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )

@@ -1,3 +1,21 @@
+# Secrets et configuration locale
+.env
+.env.*
+!.env.example
 
+# Environnements virtuels et caches Python
+.venv/
+venv/
+env/
 __pycache__/
 *.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Bases locales et journaux
+instance/
+*.db
+*.sqlite
+*.sqlite3
+*.log
