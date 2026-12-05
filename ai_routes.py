@@ -156,8 +156,10 @@ def require_ai_module(module_id: str):
 def init_ai_blueprint(require_artisan_func, services=None):
     """Initialise le Blueprint en injectant le décorateur require_artisan du backend.
     services : fonctions d'envoi existantes de agent.py {send_sms, send_whatsapp, send_email}."""
+    user_rate_limit = (services or {}).get("user_rate_limit", lambda _limit: lambda f: f)
 
     @ai_bp.route("/modules", methods=["GET"])
+    @user_rate_limit("60 per hour")
     @require_artisan_func
     def get_modules():
         """Retourne la liste des modules avec le statut d'activation pour l'artisan connecté."""
@@ -209,6 +211,7 @@ def init_ai_blueprint(require_artisan_func, services=None):
 
 
     @ai_bp.route("/me", methods=["GET"])
+    @user_rate_limit("60 per hour")
     @require_artisan_func
     def get_ai_profile():
         """Retourne l'état du profil IA de l'artisan et ses droits d'accès."""
@@ -230,6 +233,7 @@ def init_ai_blueprint(require_artisan_func, services=None):
 
 
     @ai_bp.route("/checkout-session", methods=["POST"])
+    @user_rate_limit("10 per hour")
     @require_artisan_func
     def create_checkout_session():
         """Crée une session Stripe Checkout pour un ou plusieurs modules IA.

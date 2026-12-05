@@ -91,13 +91,18 @@ if DATABASE_URL:
 # ============================================================
 # RATE LIMITING (protection des routes publiques)
 # ============================================================
+RATE_LIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
 limiter = Limiter(
     get_remote_address,
     app=app,
     default_limits=["200 per day", "50 per hour"],
-    storage_uri="memory://",
+    storage_uri=RATE_LIMIT_STORAGE_URI,
     strategy="fixed-window",
 )
+if RATE_LIMIT_STORAGE_URI.startswith("memory://"):
+    logger.warning(
+        "Rate-limit counters are process-local; they are not shared across workers or instances."
+    )
 
 @app.errorhandler(429)
 def rate_limit_exceeded(e):
@@ -174,6 +179,98 @@ def stripe_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe."""
     return ("", 204)
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
+
+
+def validate_production_config(environ=None):
+    """Reject known/default signing keys before serving a production app."""
+    env = os.environ if environ is None else environ
+    production_markers = (
+        env.get("APP_ENV", ""),
+        env.get("FLASK_ENV", ""),
+        env.get("ENVIRONMENT", ""),
+    )
+    is_production = any(
+        marker.strip().lower() in {"production", "prod"}
+        for marker in production_markers
+    ) or env.get("RENDER", "").strip().lower() in {"1", "true", "yes", "on"}
+    if not is_production:
+        return True
+
+    secret_key = env.get("SECRET_KEY", "")
+    jwt_secret = env.get("JWT_SECRET", "")
+    known_weak_values = {
+        "batiswift-dev-secret-change-in-prod",
+        "batiswift-jwt-secret-changez-en-prod",
+        "change-me-in-production",
+        "dev-secret-key-change-in-prod",
+        "dev-jwt-secret-change-in-prod",
+        "secret",
+        "changeme",
+    }
+
+    for name, value in (("SECRET_KEY", secret_key), ("JWT_SECRET", jwt_secret)):
+        if not value or len(value.encode("utf-8")) < 32:
+            raise RuntimeError(
+                f"{name} must be explicitly configured with at least 32 bytes in production."
+            )
+        if value.strip().lower() in known_weak_values:
+            raise RuntimeError(f"{name} uses a known development placeholder in production.")
+
+    if hmac.compare_digest(secret_key, jwt_secret):
+        raise RuntimeError("SECRET_KEY and JWT_SECRET must be different in production.")
+
+    try:
+        expiration_hours = int(env.get("JWT_EXPIRATION_HOURS", "720"))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("JWT_EXPIRATION_HOURS must be an integer.") from exc
+    if not 1 <= expiration_hours <= 720:
+        raise RuntimeError("JWT_EXPIRATION_HOURS must be between 1 and 720.")
+    return True
+
+
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 256
+
+
+def is_valid_password(password):
+    return (
+        isinstance(password, str)
+        and PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH
+        and bool(password.strip())
+    )
+
+
+validate_production_config()
+
+
+def _user_rate_limit_key():
+    """Stable user bucket for authenticated APIs; default limits still cover IPs."""
+    authorization = request.headers.get("Authorization", "")
+    if authorization.startswith("Bearer "):
+        try:
+            payload = jwt.decode(
+                authorization[7:].strip(), JWT_SECRET, algorithms=["HS256"]
+            )
+            subject = str(payload.get("sub", "")).strip()
+            if subject:
+                return f"user:{subject}"
+        except (jwt.InvalidTokenError, TypeError, ValueError):
+            pass
+    return f"anonymous:{get_remote_address()}"
+
+
+def _account_rate_limit_key():
+    """Use a normalized account identifier for unauthenticated auth endpoints."""
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return f"anonymous:{get_remote_address()}"
+    email = data.get("email", "")
+    if isinstance(email, str) and email.strip():
+        return f"account:{email.strip().lower()}"
+    token = data.get("token", "")
+    if isinstance(token, str) and token:
+        return "reset:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return f"anonymous:{get_remote_address()}"
 
 
 # ============================================================
@@ -304,6 +401,9 @@ ai_blueprint = init_ai_blueprint(require_artisan, services={
     "send_sms": lambda to, msg: send_sms(to, msg),
     "send_whatsapp": lambda to, msg: send_whatsapp(to, msg),
     "send_email": lambda to, subject, html_content: send_brevo_email(to, subject, html_content),
+    "user_rate_limit": lambda limit: limiter.limit(
+        limit, key_func=_user_rate_limit_key
+    ),
 })
 app.register_blueprint(ai_blueprint, url_prefix="/api/ai")
 
@@ -1219,6 +1319,7 @@ def health():
 # AUTHENTIFICATION
 # ============================================================
 @app.route("/api/artisan/register", methods=["POST"])
+@limiter.limit("5 per hour", key_func=_account_rate_limit_key)
 def artisan_register():
     data = request.get_json(silent=True) or {}
     required = ["nom", "email", "password", "telephone", "ville", "role"]
@@ -1250,9 +1351,9 @@ def artisan_register():
     if Artisan.query.filter_by(email=email).first():
         return jsonify({"error": "Un compte existe déjà avec cet e-mail. Connectez-vous."}), 409
 
-    password = str(data["password"])
-    if len(password) < 6:
-        return jsonify({"error": "Le mot de passe doit contenir au moins 6 caractères."}), 400
+    password = data["password"]
+    if not is_valid_password(password):
+        return jsonify({"error": "Le mot de passe doit contenir entre 12 et 256 caractères."}), 400
 
     country = str(data.get("country", "")).strip()
     registration_type = str(data.get("registration_type", "")).strip()
@@ -1536,6 +1637,7 @@ def resend_welcome():
 
 
 @app.route("/api/artisan/login", methods=["POST"])
+@limiter.limit("10 per 15 minutes", key_func=_account_rate_limit_key)
 def artisan_login():
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
@@ -1664,11 +1766,11 @@ def update_settings():
                 setattr(artisan, field, str(data[field]).strip())
 
         if data.get("password"):
-            password = str(data["password"])
+            password = data["password"]
 
-            if len(password) < 6:
+            if not is_valid_password(password):
                 return jsonify({
-                    "error": "Le mot de passe doit contenir au moins 6 caractères."
+                    "error": "Le mot de passe doit contenir entre 12 et 256 caractères."
                 }), 400
 
             artisan.set_password(password)
@@ -1784,11 +1886,11 @@ def update_profile():
             )
 
         if data.get("password"):
-            password = str(data["password"])
+            password = data["password"]
 
-            if len(password) < 6:
+            if not is_valid_password(password):
                 return jsonify({
-                    "error": "Le mot de passe doit contenir au moins 6 caractères."
+                    "error": "Le mot de passe doit contenir entre 12 et 256 caractères."
                 }), 400
 
             artisan.set_password(password)
@@ -1983,6 +2085,7 @@ def _process_client_request(data):
 
 @app.route("/api/client/request", methods=["POST"])
 @limiter.limit("10 per hour")
+@limiter.limit("10 per hour", key_func=_user_rate_limit_key)
 def client_request():
     data = request.get_json(silent=True) or {}
     # Associe la demande au compte connecté si un JWT valide est fourni.
@@ -2018,6 +2121,7 @@ def _matches_direct_request(lead, artisan_id, client_id, fields):
     methods=["POST"],
 )
 @limiter.limit("5 per hour")
+@limiter.limit("5 per hour", key_func=_user_rate_limit_key)
 def create_direct_artisan_request(artisan_id):
     if not app.config.get("DIRECT_REQUESTS_ENABLED", False):
         return jsonify({
@@ -2221,9 +2325,11 @@ def client_leads():
     account = db.session.get(Artisan, request.artisan_id)
     if not account:
         return jsonify({"error": "Compte introuvable."}), 404
+    if account.role != "client":
+        return jsonify({"error": "Cette fonctionnalité est réservée aux clients."}), 403
     leads = (Lead.query.filter_by(client_id=account.id)
              .order_by(Lead.date_creation.desc()).all())
-    return jsonify({"leads": [lead.to_dict() for lead in leads], "total": len(leads)})
+    return jsonify({"leads": [lead.to_client_dict() for lead in leads], "total": len(leads)})
 
 # ============================================================
 # LEADS
@@ -4677,6 +4783,7 @@ def admin_stripe_subscriptions():
 # ============================================================
 
 @app.route("/api/forgot-password", methods=["POST"])
+@limiter.limit("5 per hour", key_func=_account_rate_limit_key)
 def forgot_password():
     """Demande de réinitialisation du mot de passe."""
     data = request.get_json(silent=True) or {}
@@ -4822,21 +4929,22 @@ def forgot_password():
 
 
 @app.route("/api/reset-password", methods=["POST"])
+@limiter.limit("5 per hour", key_func=_account_rate_limit_key)
 def reset_password():
     """Réinitialise réellement le mot de passe à partir du token."""
     data = request.get_json(silent=True) or {}
 
     token = str(data.get("token", "")).strip()
-    new_password = str(data.get("password", ""))
+    new_password = data.get("password", "")
 
     if not token or not new_password:
         return jsonify({
             "error": "Token et mot de passe requis."
         }), 400
 
-    if len(new_password) < 6:
+    if not is_valid_password(new_password):
         return jsonify({
-            "error": "Le mot de passe doit contenir au moins 6 caractères."
+            "error": "Le mot de passe doit contenir entre 12 et 256 caractères."
         }), 400
 
     artisan = Artisan.query.filter_by(
