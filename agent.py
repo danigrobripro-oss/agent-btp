@@ -22,9 +22,9 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
 
 import requests
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
-from flask import Flask, request, jsonify, redirect
+from flask import Flask, g, request, jsonify, redirect
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -49,6 +49,11 @@ from database import (
     init_db,
 )
 from ai_routes import init_ai_blueprint, ai_bp
+from ai_models import AIUsageEvent
+from ai_services import AIUnavailable, run_json, run_text, set_usage_sink
+from ai_providers import provider_configurations, selected_provider_names
+from pro_routes import register_pro_routes
+from pro_models import ProSubscription
 
 load_dotenv()
 
@@ -160,6 +165,30 @@ def add_cors_headers(response):
     return response
 
 
+def _persist_ai_usage_events(events):
+    if not events:
+        return
+    try:
+        with db.engine.begin() as connection:
+            connection.execute(AIUsageEvent.__table__.insert(), events)
+    except SQLAlchemyError:
+        logger.exception("AI usage metrics could not be persisted.")
+
+
+@app.after_request
+def persist_ai_usage_events(response):
+    _persist_ai_usage_events(getattr(g, "ai_usage_events", None))
+    return response
+
+
+def _persist_background_ai_usage_event(event):
+    with app.app_context():
+        _persist_ai_usage_events([event])
+
+
+set_usage_sink(_persist_background_ai_usage_event)
+
+
 @app.route("/api/admin/stats", methods=["OPTIONS"])
 @app.route("/api/admin/leads", methods=["OPTIONS"])
 @app.route("/api/admin/artisans", methods=["OPTIONS"])
@@ -167,6 +196,7 @@ def add_cors_headers(response):
 @app.route("/api/admin/stripe/overview", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/payments", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/subscriptions", methods=["OPTIONS"])
+@app.route("/api/admin/ai/usage", methods=["OPTIONS"])
 def admin_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes admin."""
     return ("", 204)
@@ -216,6 +246,12 @@ def validate_production_config(environ=None):
         if value.strip().lower() in known_weak_values:
             raise RuntimeError(f"{name} uses a known development placeholder in production.")
 
+    admin_secret = env.get("ADMIN_SECRET", "")
+    if len(admin_secret.encode("utf-8")) < 32 or admin_secret.strip().lower() in known_weak_values:
+        raise RuntimeError("ADMIN_SECRET must be explicitly configured with at least 32 non-placeholder bytes in production.")
+    if any(hmac.compare_digest(admin_secret, value) for value in (secret_key, jwt_secret)):
+        raise RuntimeError("ADMIN_SECRET, SECRET_KEY and JWT_SECRET must be distinct in production.")
+
     if hmac.compare_digest(secret_key, jwt_secret):
         raise RuntimeError("SECRET_KEY and JWT_SECRET must be different in production.")
 
@@ -225,6 +261,15 @@ def validate_production_config(environ=None):
         raise RuntimeError("JWT_EXPIRATION_HOURS must be an integer.") from exc
     if not 1 <= expiration_hours <= 720:
         raise RuntimeError("JWT_EXPIRATION_HOURS must be between 1 and 720.")
+    database_url = env.get("DATABASE_URL", "").strip().lower()
+    if not database_url.startswith(("postgres://", "postgresql://", "postgresql+")):
+        raise RuntimeError("DATABASE_URL must reference PostgreSQL in production.")
+    payments_enabled = env.get("LEAD_PAYMENTS_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    paid_prices = any(env.get(name, "").strip() for name in ("STRIPE_PRICE_BATISWIFT_PRO", "STRIPE_SUBSCRIPTION_PRICE_ID"))
+    if payments_enabled or paid_prices:
+        for name in ("STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET"):
+            if not env.get(name, "").strip():
+                raise RuntimeError(f"{name} is required when Stripe payments are enabled.")
     return True
 
 
@@ -490,6 +535,20 @@ def haversine(lat1, lon1, lat2, lon2):
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+register_pro_routes(
+    app,
+    require_artisan,
+    geocode_ville,
+    haversine,
+    stripe,
+    FRONTEND_URL,
+    user_rate_limit=lambda limit: limiter.limit(
+        limit, key_func=_user_rate_limit_key
+    ),
+    lead_price_cents=LEAD_PRICE_CENTS,
+)
+
+
 def artisan_can_access_lead_contact(artisan, lead):
     """Contrôle d'accès centralisé aux coordonnées privées d'un lead."""
     if not artisan or not lead:
@@ -710,10 +769,9 @@ def send_confirmation_email(artisan):
 
 def generate_json_email(prompt, fallback_subject, fallback_html):
     try:
-        if not gemini_model:
+        if not selected_provider_names():
             raise RuntimeError("Gemini non configuré")
-        response = gemini_model.generate_content(prompt)
-        content = response.text.strip()
+        content = run_text(prompt)
         start = content.find("{")
         end = content.rfind("}")
         if start >= 0 and end > start:
@@ -2003,7 +2061,7 @@ def _process_client_request(data):
     historique = list(data.get("historique") or [])
     historique.append({"role": "user", "content": description})
 
-    if not gemini_model:
+    if not selected_provider_names():
         return jsonify({
             "response": "Bonjour ! Décrivez-moi votre problème et indiquez votre ville afin que je puisse organiser la mise en relation avec un artisan.",
             "qualification": {},
@@ -2018,8 +2076,7 @@ def _process_client_request(data):
             if isinstance(m, dict)
         )
         full_prompt = f"{QUALIFICATION_PROMPT}\n\nConversation récente :\n{conversation}"
-        response = gemini_model.generate_content(full_prompt)
-        full_text = response.text.strip()
+        full_text = run_text(full_prompt)
     except Exception as exc:
         logger.exception("Gemini erreur: %s", exc)
         return jsonify({
@@ -2890,7 +2947,7 @@ def generate_quote(lead_id):
         return jsonify({"error": "Lead introuvable."}), 404
     if lead.artisan_id != artisan.id:
         return jsonify({"error": "Ce lead ne vous appartient pas."}), 403
-    if not gemini_model:
+    if not selected_provider_names():
         return jsonify({"error": "Le générateur de devis IA n'est pas configuré (GEMINI_API_KEY manquante)."}), 503
 
     prompt = QUOTE_PROMPT.format(
@@ -2904,8 +2961,7 @@ def generate_quote(lead_id):
     )
 
     try:
-        response = gemini_model.generate_content(prompt)
-        quote_draft = response.text.strip()
+        quote_draft = run_text(prompt)
     except Exception as exc:
         logger.exception("Erreur génération devis Gemini pour lead %s: %s", lead_id, exc)
         return jsonify({"error": "Impossible de générer le devis pour le moment."}), 502
@@ -3049,7 +3105,7 @@ def faq():
     question = str(data.get("question", "")).strip()
     if not question:
         return jsonify({"error": "Question requise"}), 400
-    if not gemini_model:
+    if not selected_provider_names():
         return jsonify({"error": "Service FAQ indisponible"}), 503
 
     prompt = f"""Tu es l'assistant de BâtiSwift. Base-toi UNIQUEMENT sur la documentation suivante.
@@ -3059,8 +3115,7 @@ Documentation :
 Question : {question}
 Réponse courte et utile :"""
     try:
-        response = gemini_model.generate_content(prompt)
-        return jsonify({"reponse": response.text.strip()})
+        return jsonify({"reponse": run_text(prompt)})
     except Exception as exc:
         logger.error("FAQ Gemini error: %s", exc)
         return jsonify({"error": "Service FAQ indisponible"}), 503
@@ -3558,6 +3613,13 @@ def cancel_artisan_lead_purchase(request_key):
 @require_artisan
 def create_subscription():
     artisan = db.session.get(Artisan, request.artisan_id)
+    if artisan and artisan.plan == "pro" and artisan.subscription_active:
+        return jsonify({"error": "An existing subscription is already active.", "already_active": True}), 409
+    new_pro = ProSubscription.query.filter_by(
+        artisan_id=artisan.id, status="active"
+    ).first() if artisan else None
+    if new_pro:
+        return jsonify({"error": "The integrated Pro subscription is already active.", "new_pro_subscription": True}), 409
     if not stripe.api_key:
         return jsonify({"error": "Stripe n'est pas configuré."}), 503
 
@@ -4201,6 +4263,33 @@ def stripe_webhook():
             # Toute session explicitement marquée ai_module reste dans cette
             # branche, même si ses métadonnées sont incomplètes : elle ne doit
             # jamais être interprétée comme un abonnement marketplace.
+            if metadata.get("type") == "batiswift_pro":
+                if session.get("mode") != "subscription":
+                    return jsonify({"received": True})
+                try:
+                    artisan_id = int(metadata.get("artisan_id") or session.get("client_reference_id"))
+                except (TypeError, ValueError):
+                    return jsonify({"received": True})
+                checkout_id = session.get("id")
+                subscription = ProSubscription.query.filter_by(
+                    artisan_id=artisan_id,
+                    stripe_checkout_session_id=checkout_id,
+                ).with_for_update().first()
+                if not subscription:
+                    logger.error("Unknown Pro checkout session %s", checkout_id)
+                    return jsonify({"error": "Unknown subscription session."}), 500
+                stripe_subscription_id = session.get("subscription")
+                if subscription.status != "checkout_pending":
+                    if subscription.stripe_subscription_id != stripe_subscription_id:
+                        logger.warning("Ignoring stale Pro checkout webhook %s", checkout_id)
+                    return jsonify({"received": True})
+                subscription.stripe_subscription_id = stripe_subscription_id
+                subscription.stripe_customer_id = session.get("customer")
+                if session.get("payment_status") in ("paid", "no_payment_required"):
+                    subscription.status = "active"
+                db.session.commit()
+                return jsonify({"received": True})
+
             if metadata.get("type") == "ai_module":
                 artisan_id = (
                     metadata.get("artisan_id")
@@ -4315,6 +4404,15 @@ def stripe_webhook():
             subscription = obj
             sub_id = subscription.get("id")
 
+            pro_subscription = ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription:
+                pro_subscription.status = "canceled"
+                pro_subscription.cancel_at_period_end = bool(subscription.get("cancel_at_period_end"))
+                db.session.commit()
+                return jsonify({"received": True})
+
             # 1. Vérification si abonnement de modules IA.
             #    Un abonnement multi-lignes Stripe partage le même
             #    stripe_subscription_id : on doit donc mettre à jour
@@ -4351,13 +4449,28 @@ def stripe_webhook():
             # 2. Sinon, abonnement marketplace legacy.
             customer_id = subscription.get("customer")
             artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
-            if artisan:
+            if artisan and artisan.stripe_subscription_id == sub_id:
                 artisan.subscription_active = False
                 artisan.plan = "free"
                 db.session.commit()
 
         elif event_type == "customer.subscription.updated":
             sub_id = obj.get("id")
+            pro_subscription = ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription:
+                status_map = {
+                    "active": "active", "trialing": "active",
+                    "past_due": "past_due", "unpaid": "past_due",
+                    "canceled": "canceled", "incomplete_expired": "canceled",
+                }
+                mapped = status_map.get(obj.get("status"))
+                if mapped:
+                    pro_subscription.status = mapped
+                    pro_subscription.cancel_at_period_end = bool(obj.get("cancel_at_period_end"))
+                    db.session.commit()
+                return jsonify({"received": True})
             # Un abonnement multi-lignes partage le même sub_id :
             # on synchronise toutes les lignes IA associées.
             ai_subs = (
@@ -4394,6 +4507,14 @@ def stripe_webhook():
             invoice = obj
             sub_id = invoice.get("subscription")
 
+            pro_subscription = ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription:
+                pro_subscription.status = "past_due"
+                db.session.commit()
+                return jsonify({"received": True})
+
             # Multi-lignes IA : on passe toutes les lignes en past_due.
             ai_subs = (
                 ArtisanAISubscription.query
@@ -4413,7 +4534,7 @@ def stripe_webhook():
 
             customer_id = invoice.get("customer")
             artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
-            if artisan:
+            if artisan and artisan.stripe_subscription_id == sub_id:
                 artisan.subscription_active = False
                 db.session.commit()
 
@@ -4421,6 +4542,13 @@ def stripe_webhook():
             invoice = obj
             sub_id = invoice.get("subscription")
             if sub_id:
+                pro_subscription = ProSubscription.query.filter_by(
+                    stripe_subscription_id=sub_id
+                ).first()
+                if pro_subscription:
+                    pro_subscription.status = "active"
+                    db.session.commit()
+                    return jsonify({"received": True})
                 # Multi-lignes IA : on remet toutes les lignes en active.
                 ai_subs = ArtisanAISubscription.query.filter_by(
                     stripe_subscription_id=sub_id
