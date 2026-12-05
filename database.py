@@ -246,25 +246,45 @@ class Lead(db.Model):
         except Exception:
             return []
 
-    def to_dict(self, include_contact=False) -> dict:
-        base = {
-            'id':             self.id,
-            'client_id':      self.client_id,
-            'client_ville':   self.client_ville,
-            'description':    self.description,
-            'type_travaux':   self.type_travaux,
-            'demande_type':   self.demande_type or 'generale',
-            'urgence':        self.urgence,
-            'statut':         self.statut,
-            'date_creation':  self.date_creation.isoformat(),
-            'photos':         self.get_photos(),
-            'tags':           self.get_tags(),
-            'surface_estimee': self.surface_estimee,
-            'budget_estime':  self.budget_estime,
+    def to_public_preview(self) -> dict:
+        """Minimal marketplace fields safe to return before purchase."""
+        return {
+            'id': self.id,
+            'type_travaux': self.type_travaux,
+            'demande_type': self.demande_type or 'generale',
+            'urgence': self.urgence,
+            'statut': self.statut,
+            'date_creation': self.date_creation.isoformat() if self.date_creation else None,
         }
-        if include_contact:
-            base['client_nom']       = self.client_nom
-            base['client_telephone'] = self.client_telephone
+
+    def _detail_dict(self) -> dict:
+        return {
+            'id': self.id,
+            'client_ville': self.client_ville,
+            'description': self.description,
+            'type_travaux': self.type_travaux,
+            'demande_type': self.demande_type or 'generale',
+            'urgence': self.urgence,
+            'statut': self.statut,
+            'date_creation': self.date_creation.isoformat() if self.date_creation else None,
+            'photos': self.get_photos(),
+            'tags': self.get_tags(),
+            'surface_estimee': self.surface_estimee,
+            'budget_estime': self.budget_estime,
+        }
+
+    def to_client_dict(self) -> dict:
+        """Details for the authenticated client who owns this lead."""
+        return self._detail_dict()
+
+    def to_dict(self, include_contact=False) -> dict:
+        """Return a safe preview by default; full details require an explicit access check."""
+        if not include_contact:
+            return self.to_public_preview()
+
+        base = self._detail_dict()
+        base['client_nom'] = self.client_nom
+        base['client_telephone'] = self.client_telephone
         return base
 
 
