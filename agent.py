@@ -5831,6 +5831,8 @@ def stop_scheduler():
 
 
 RUN_SCHEDULER = os.environ.get("RUN_SCHEDULER", "false").lower() == "true"
+# Le scheduler doit tourner dans UN SEUL processus : avec plusieurs workers gunicorn,
+# activer RUN_SCHEDULER uniquement sur un service dedie (ou rester a 1 worker).
 if RUN_SCHEDULER and os.environ.get("WERKZEUG_RUN_MAIN", "true") == "true":
     start_scheduler()
 
@@ -5846,7 +5848,7 @@ if __name__ == "__main__":
     debug = os.environ.get("FLASK_ENV", "development") != "production"
     use_reloader = debug
 
-    if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+    if RUN_SCHEDULER and (not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
         start_scheduler()
 
     logger.info("🚀 BâtiSwift API → http://localhost:%s", port)

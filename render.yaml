@@ -3,7 +3,9 @@ services:
     name: agent-btp
     env: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn agent:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120
+    # 1 worker : le limiteur de requetes est en memoire tant que RATELIMIT_STORAGE_URI
+    # n'est pas configure (Redis), et RUN_SCHEDULER ne doit tourner que dans un processus.
+    startCommand: gunicorn agent:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
     envVars:
       - key: FLASK_ENV
         value: production
@@ -56,4 +58,18 @@ services:
       - key: INFOBIP_SENDER
         sync: false
       - key: DEEPL_API_KEY
+        sync: false
+      - key: DEEPL_BASE_URL
+        sync: false
+      - key: STRIPE_CONNECT_COUNTRY
+        value: FR
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: RATELIMIT_STORAGE_URI
+        sync: false
+      - key: RUN_SCHEDULER
+        value: "false"
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_SERVICE_ID
         sync: false
