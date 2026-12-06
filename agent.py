@@ -54,6 +54,7 @@ from ai_services import AIUnavailable, run_json, run_text, set_usage_sink
 from ai_providers import provider_configurations, selected_provider_names
 from pro_routes import register_pro_routes
 from pro_models import ProSubscription
+from lead_pricing import classify_and_price_lead, evaluate_lead_quality
 
 load_dotenv()
 
@@ -197,6 +198,7 @@ set_usage_sink(_persist_background_ai_usage_event)
 @app.route("/api/admin/stripe/payments", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/subscriptions", methods=["OPTIONS"])
 @app.route("/api/admin/ai/usage", methods=["OPTIONS"])
+@app.route("/api/admin/marketplace/metrics", methods=["OPTIONS"])
 def admin_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes admin."""
     return ("", 204)
@@ -205,6 +207,7 @@ def admin_preflight():
 @app.route("/api/artisan/stripe/connect", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/connect/refresh", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/status", methods=["OPTIONS"])
+@app.route("/api/artisan/dashboard-stats", methods=["OPTIONS"])
 def stripe_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe."""
     return ("", 204)
@@ -480,6 +483,9 @@ else:
     logger.warning("GEMINI_API_KEY non définie. L'agent IA ne fonctionnera pas.")
 
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
+# Prix par défaut (niveau « intermediaire ») pour les leads sans tarif
+# calculé ; le prix réel de chaque lead est stocké en base (Lead.price_cents)
+# et déterminé côté serveur par lead_pricing.py (grille 5/10/30/50 €).
 LEAD_PRICE_CENTS = 1000
 LEAD_CURRENCY = "eur"
 LEAD_PAYMENT_RESERVATION_MINUTES = 15
@@ -769,8 +775,6 @@ def send_confirmation_email(artisan):
 
 def generate_json_email(prompt, fallback_subject, fallback_html):
     try:
-        if not selected_provider_names():
-            raise RuntimeError("Gemini non configuré")
         content = run_text(prompt)
         start = content.find("{")
         end = content.rfind("}")
@@ -2093,6 +2097,10 @@ def _process_client_request(data):
     complete = qualification.get("qualification_complete") is True
     ville = str(qualification.get("localisation") or "").strip()
 
+    # Tarification déterministe côté serveur ; l'IA ne décide jamais du prix.
+    pricing_result = classify_and_price_lead(data, qualification)
+    quality_result = evaluate_lead_quality(data, qualification, pricing_result)
+
     if complete and ville:
         lat, lon = geocode_ville(ville)
         lead = Lead(
@@ -2109,7 +2117,14 @@ def _process_client_request(data):
             surface_estimee=data.get("surface_estimee"),
             materiau_checklist=json.dumps(data.get("materiaux", []), ensure_ascii=False) if data.get("materiaux") else None,
             budget_estime=data.get("budget_estime"),
+            sector=pricing_result.get("sector", "btp"),
+            project_category=pricing_result.get("project_category", "intermediaire"),
+            price_cents=pricing_result.get("price_cents", 1000),
+            quality_score=quality_result.get("quality_score", 50),
+            quality_level=quality_result.get("quality_level", "moyenne"),
+            needs_human_review=pricing_result.get("needs_human_review", False),
         )
+        lead.set_project_details(pricing_result.get("project_details", {}))
         lead.set_historique(historique)
         try:
             db.session.add(lead)
@@ -2137,6 +2152,11 @@ def _process_client_request(data):
         "historique": historique,
         "lead_created": lead_id is not None,
         "lead_id": lead_id,
+        "project_category": pricing_result.get("project_category"),
+        "project_category_label": pricing_result.get("project_category_label"),
+        "price_eur": pricing_result.get("price_eur"),
+        "quality_level": quality_result.get("quality_level"),
+        "quality_score": quality_result.get("quality_score"),
     })
 
 
@@ -2296,6 +2316,28 @@ def create_direct_artisan_request(artisan_id):
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     latitude, longitude = geocode_ville(client_ville)
+    # Tarification déterministe côté serveur, sans intervention de l'IA.
+    direct_pricing = classify_and_price_lead({
+        "description": description,
+        "type_travaux": type_travaux,
+        "urgence": urgence,
+        "nom": client_nom,
+        "telephone": client_telephone,
+        "ville": client_ville,
+    })
+    direct_quality = evaluate_lead_quality(
+        {"nom": client_nom, "telephone": client_telephone, "ville": client_ville},
+        {"localisation": client_ville, "qualification_complete": True},
+        direct_pricing,
+    )
+    direct_pricing_fields = {
+        "sector": direct_pricing.get("sector", "btp"),
+        "project_category": direct_pricing.get("project_category", "intermediaire"),
+        "price_cents": direct_pricing.get("price_cents", 1000),
+        "quality_score": direct_quality.get("quality_score", 50),
+        "quality_level": direct_quality.get("quality_level", "moyenne"),
+        "needs_human_review": direct_pricing.get("needs_human_review", False),
+    }
     lead = Lead(
         client_id=client_id,
         client_nom=client_nom,
@@ -2315,6 +2357,7 @@ def create_direct_artisan_request(artisan_id):
         consentement_version=DIRECT_REQUEST_CONSENT_VERSION,
         submission_key=submission_key,
         statut_lead="nouveau",
+        **direct_pricing_fields,
     )
     lead.set_historique([{
         "type": "demande_directe_creee",
@@ -3098,6 +3141,102 @@ Pour tout problème technique, contactez support@batiswift.fr.
 """
 
 
+@app.route("/api/artisan/dashboard-stats", methods=["GET"])
+@require_artisan
+def artisan_dashboard_stats():
+    """Indicateurs KPI du tableau de bord artisan (données isolées par artisan)."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    def _norm_label(value):
+        raw = str(value or "").strip().lower()
+        normalized = unicodedata.normalize("NFKD", raw)
+        return "".join(c for c in normalized if not unicodedata.combining(c))
+
+    now = datetime.utcnow()
+    specialite = _norm_label(artisan.specialite)
+    rayon_km = artisan.rayon or 30
+
+    candidates = Lead.query.filter(
+        Lead.statut == "disponible",
+        or_(
+            Lead.demande_type == "generale",
+            and_(
+                Lead.demande_type == "directe",
+                Lead.direct_artisan_id == artisan.id,
+            ),
+        ),
+        or_(
+            Lead.purchase_pending_artisan_id.is_(None),
+            Lead.purchase_pending_artisan_id == artisan.id,
+            Lead.purchase_pending_expires_at.is_(None),
+            Lead.purchase_pending_expires_at <= now,
+        ),
+    ).all()
+
+    leads_disponibles = 0
+    for lead in candidates:
+        if lead.demande_type == "directe":
+            leads_disponibles += 1
+            continue
+        has_geo = (
+            artisan.latitude is not None
+            and artisan.longitude is not None
+            and lead.latitude is not None
+            and lead.longitude is not None
+        )
+        if has_geo:
+            if haversine(artisan.latitude, artisan.longitude, lead.latitude, lead.longitude) <= rayon_km:
+                leads_disponibles += 1
+            continue
+        # Pas de géolocalisation fiable : la spécialité métier détermine
+        # la pertinence du lead au lieu du rayon géographique.
+        lead_trade = _norm_label(lead.type_travaux)
+        if not specialite or not lead_trade or lead_trade in specialite or specialite in lead_trade:
+            leads_disponibles += 1
+
+    leads_achetes = (
+        db.session.query(func.count(Lead.id))
+        .filter(Lead.artisan_id == artisan.id, Lead.statut == "achet\u00e9")
+        .scalar() or 0
+    )
+
+    avis_total, note_moyenne = db.session.query(
+        func.count(Avis.id),
+        func.avg(Avis.note),
+    ).filter(Avis.artisan_id == artisan.id).one()
+    avis_total = avis_total or 0
+    note_moyenne = round(float(note_moyenne), 1) if note_moyenne is not None else None
+
+    credit_cents = artisan.credit_cents or 0
+    unread_notifications = (
+        db.session.query(func.count(Notification.id))
+        .filter(
+            Notification.destinataire_type == "artisan",
+            Notification.destinataire_id == artisan.id,
+            Notification.statut == "sent",
+        )
+        .scalar() or 0
+    )
+
+    return jsonify({
+        "success": True,
+        "leads_disponibles": leads_disponibles,
+        "leads_achetes": leads_achetes,
+        "avis_total": avis_total,
+        "note_moyenne": note_moyenne,
+        "credit_cents": credit_cents,
+        "balance_eur": round(credit_cents / 100, 2),
+        "unread_notifications": unread_notifications,
+        "rayon_km": rayon_km,
+        "specialite": artisan.specialite or "",
+        "plan": artisan.plan or "standard",
+        "subscription_active": bool(artisan.subscription_active),
+        "stripe_account_status": artisan.stripe_account_status or "not_created",
+    })
+
+
 @app.route("/api/faq", methods=["POST"])
 @limiter.limit("30 per hour")
 def faq():
@@ -3502,7 +3641,7 @@ def create_payment_intent():
         artisan_id=artisan.id,
         request_key=request_key,
         stripe_idempotency_key="lead-purchase:" + request_key,
-        amount_cents=LEAD_PRICE_CENTS,
+        amount_cents=lead.effective_price_cents,
         currency=LEAD_CURRENCY,
         status="creating",
     )
@@ -4754,6 +4893,296 @@ def get_render_service_info():
 # ADMIN — STRIPE FINANCE (performances BâtiSwift)
 # ============================================================
 
+# ============================================================
+# ADMIN — MÉTRIQUES MARKETPLACE (BâtiAdmin)
+# ============================================================
+MARKETPLACE_TIERS = {
+    "depannage": {"label": "Dépannage & petite réparation", "price_eur": 5},
+    "intermediaire": {"label": "Intervention intermédiaire", "price_eur": 10},
+    "projet_moyen": {"label": "Projet moyen / lot unique", "price_eur": 30},
+    "gros_projet": {"label": "Gros projet / rénovation complète", "price_eur": 50},
+}
+
+
+@app.route("/api/admin/ai/usage", methods=["GET"])
+@require_admin
+def admin_ai_usage():
+    period_days = 30
+    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=period_days)
+    provider_rows = (
+        db.session.query(
+            AIUsageEvent.provider,
+            AIUsageEvent.model,
+            func.count(AIUsageEvent.id).label("calls"),
+            func.sum(case((AIUsageEvent.status == "succeeded", 1), else_=0)).label("successful_calls"),
+            func.sum(case((AIUsageEvent.status == "failed", 1), else_=0)).label("failed_calls"),
+            func.sum(AIUsageEvent.input_tokens).label("input_tokens"),
+            func.sum(AIUsageEvent.output_tokens).label("output_tokens"),
+            func.sum(AIUsageEvent.total_tokens).label("total_tokens"),
+            func.max(AIUsageEvent.created_at).label("last_call_at"),
+        )
+        .filter(AIUsageEvent.created_at >= since)
+        .group_by(AIUsageEvent.provider, AIUsageEvent.model)
+        .all()
+    )
+    task_rows = (
+        db.session.query(
+            AIUsageEvent.task,
+            func.count(AIUsageEvent.id).label("calls"),
+            func.sum(AIUsageEvent.total_tokens).label("total_tokens"),
+            func.count(AIUsageEvent.total_tokens).label("token_measurements"),
+            func.sum(case((AIUsageEvent.status == "failed", 1), else_=0)).label("failed_calls"),
+        )
+        .filter(AIUsageEvent.created_at >= since)
+        .group_by(AIUsageEvent.task)
+        .order_by(func.count(AIUsageEvent.id).desc())
+        .limit(20)
+        .all()
+    )
+    configured_providers = provider_configurations()
+    selected_providers = selected_provider_names()
+    providers = {}
+    for row in provider_rows:
+        item = providers.setdefault(row.provider, {
+            "configured": configured_providers.get(row.provider, {}).get("configured", False),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+        item["models"].append({
+            "model": row.model,
+            "calls": row.calls,
+            "input_tokens": row.input_tokens if not row.failed_calls else None,
+            "output_tokens": row.output_tokens if not row.failed_calls else None,
+            "total_tokens": row.total_tokens if not row.failed_calls else None,
+        })
+        item["calls"] += row.calls
+        item["successful_calls"] += row.successful_calls
+        item["failed_calls"] += row.failed_calls
+        if row.failed_calls:
+            item["tokens_measured"] = False
+        for token_field in ("input_tokens", "output_tokens", "total_tokens"):
+            if getattr(row, token_field) is None:
+                item["tokens_measured"] = False
+            else:
+                item[token_field] += getattr(row, token_field)
+        if row.last_call_at and (
+            item["last_call_at"] is None or row.last_call_at > item["last_call_at"]
+        ):
+            item["last_call_at"] = row.last_call_at
+
+    for provider_name, configuration in configured_providers.items():
+        providers.setdefault(provider_name, {
+            "configured": configuration.get("configured", False),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+    for selected_provider in selected_providers:
+        providers.setdefault(selected_provider, {
+            "configured": configured_providers.get(selected_provider, {}).get(
+                "configured", False
+            ),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+    for provider_name, item in providers.items():
+        item["model"] = configured_providers.get(provider_name, {}).get("model")
+        item["usage_status"] = (
+            "measured" if item["tokens_measured"] or item["calls"] == 0 else "partial"
+        )
+        if not item["tokens_measured"]:
+            item["input_tokens"] = None
+            item["output_tokens"] = None
+            item["total_tokens"] = None
+        item["cost_eur"] = None
+        item["cost_status"] = "unavailable"
+        if item["last_call_at"]:
+            item["last_call_at"] = item["last_call_at"].isoformat()
+        del item["tokens_measured"]
+
+    return jsonify({
+        "period_days": period_days,
+        "since": since.isoformat(),
+        "current_provider": selected_providers[0] if selected_providers else "unknown",
+        "current_providers": selected_providers,
+        "providers": providers,
+        "tasks": [
+            {
+                "task": row.task,
+                "calls": row.calls,
+                "total_tokens": (
+                    row.total_tokens
+                    if row.token_measurements == row.calls and row.failed_calls == 0
+                    else None
+                ),
+                "usage_status": (
+                    "measured"
+                    if row.token_measurements == row.calls and row.failed_calls == 0
+                    else "partial"
+                ),
+            }
+            for row in task_rows
+        ],
+        "cost_status": "unavailable",
+    })
+@app.route("/api/admin/marketplace/metrics", methods=["GET"])
+@require_admin
+def admin_marketplace_metrics():
+    """Métriques consolidées du marketplace pour BâtiAdmin.
+
+    Agrégations SQL pures (aucun chargement complet des leads en mémoire),
+    revenus nets déduits des remboursements, et grille limitée aux quatre
+    niveaux validés (5 / 10 / 30 / 50 €).
+    """
+    total_leads = db.session.query(func.count(Lead.id)).scalar() or 0
+
+    statut_rows = (
+        db.session.query(Lead.statut, func.count(Lead.id))
+        .group_by(Lead.statut)
+        .all()
+    )
+    by_statut = {statut: count for statut, count in statut_rows}
+
+    category_rows = (
+        db.session.query(Lead.project_category, func.count(Lead.id))
+        .group_by(Lead.project_category)
+        .all()
+    )
+    leads_by_category = {
+        (category or "intermediaire"): count for category, count in category_rows
+    }
+
+    sold_rows = (
+        db.session.query(
+            Lead.project_category,
+            func.count(Lead.id),
+            func.coalesce(func.sum(Lead.price_cents), 0),
+        )
+        .filter(Lead.statut == "achet\u00e9")
+        .group_by(Lead.project_category)
+        .all()
+    )
+    sales_by_category = {
+        (category or "intermediaire"): {"count": count, "revenue_cents": revenue}
+        for category, count, revenue in sold_rows
+    }
+
+    refunded_cents = (
+        db.session.query(
+            func.coalesce(func.sum(LeadPaymentAttempt.amount_cents), 0)
+        )
+        .filter(LeadPaymentAttempt.status.in_(("refunded", "refund_pending")))
+        .scalar() or 0
+    )
+
+    quality_rows = (
+        db.session.query(Lead.quality_level, func.count(Lead.id))
+        .group_by(Lead.quality_level)
+        .all()
+    )
+    quality_by_level = {level: count for level, count in quality_rows}
+    avg_score = (
+        db.session.query(func.avg(Lead.quality_score))
+        .filter(Lead.quality_score.isnot(None))
+        .scalar()
+    )
+    avg_score = round(float(avg_score), 1) if avg_score is not None else 0.0
+
+    payment_rows = (
+        db.session.query(LeadPaymentAttempt.status, func.count(LeadPaymentAttempt.id))
+        .group_by(LeadPaymentAttempt.status)
+        .all()
+    )
+    payments_by_status = {status: count for status, count in payment_rows}
+
+    sector_rows = (
+        db.session.query(Lead.sector, func.count(Lead.id))
+        .group_by(Lead.sector)
+        .all()
+    )
+    sectors = {(sector or "btp"): count for sector, count in sector_rows}
+
+    tiers = {}
+    for code, info in MARKETPLACE_TIERS.items():
+        sold = sales_by_category.get(code, {"count": 0, "revenue_cents": 0})
+        tiers[code] = {
+            "label": info["label"],
+            "price_eur": info["price_eur"],
+            "total_leads": leads_by_category.get(code, 0),
+            "sales_count": sold["count"],
+            "revenue_eur": round(sold["revenue_cents"] / 100, 2),
+        }
+
+    total_sales = sum(tier["sales_count"] for tier in tiers.values())
+    gross_revenue_cents = sum(
+        tier["revenue_eur"] * 100 for tier in tiers.values()
+    )
+    net_revenue_eur = round(
+        max(0, gross_revenue_cents - refunded_cents) / 100, 2
+    )
+
+    return jsonify({
+        "status": "ok",
+        "overview": {
+            "total_leads": total_leads,
+            "leads_disponibles": by_statut.get("disponible", 0),
+            "leads_vendus": by_statut.get("achet\u00e9", 0),
+            "leads_archives": by_statut.get("archiv\u00e9", 0),
+            "total_sales": total_sales,
+            "gross_revenue_eur": round(gross_revenue_cents / 100, 2),
+            "refunded_eur": round(refunded_cents / 100, 2),
+            "total_revenue_eur": net_revenue_eur,
+            "needs_human_review": (
+                db.session.query(func.count(Lead.id))
+                .filter(Lead.needs_human_review.is_(True))
+                .scalar() or 0
+            ),
+        },
+        "quality": {
+            "average_score": avg_score,
+            "elevee": quality_by_level.get("elevee", 0),
+            "moyenne": quality_by_level.get("moyenne", 0),
+            "faible": quality_by_level.get("faible", 0),
+        },
+        "price_tiers": tiers,
+        "sectors": sectors,
+        "departments": {},
+        "payments": {
+            "total_attempts": sum(payments_by_status.values()),
+            "succeeded": payments_by_status.get("succeeded", 0),
+            "failed": payments_by_status.get("failed", 0),
+            "refunded": (
+                payments_by_status.get("refunded", 0)
+                + payments_by_status.get("refund_pending", 0)
+            ),
+            "canceled": (
+                payments_by_status.get("canceled", 0)
+                + payments_by_status.get("cancelled", 0)
+            ),
+        },
+    })
+
+
 @app.route("/api/admin/stripe/overview", methods=["GET"])
 @require_admin
 def admin_stripe_overview():
@@ -4875,7 +5304,10 @@ def admin_stripe_payments():
 def admin_stripe_subscriptions():
     """Abonnements Pro (actifs et récents)."""
     if not stripe.api_key:
-        return jsonify({"error": "Stripe n'est pas configuré."}), 503
+        return jsonify({
+            "error": "Stripe n'est pas configuré.",
+            "code": "stripe_not_configured",
+        }), 503
 
     try:
         subs = stripe.Subscription.list(status="all", limit=50)

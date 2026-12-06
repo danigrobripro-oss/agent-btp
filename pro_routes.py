@@ -475,12 +475,18 @@ def _collect_agent_context(artisan_id, scopes):
 
 
 def _public_lead_card(lead, distance_km=None, lead_price_cents=1000):
+    # Le prix affiché est toujours le prix serveur stocké sur le lead
+    # (Lead.price_cents) ; la valeur globale n'est qu'un repli pour les
+    # leads antérieurs à la tarification dynamique.
+    price_cents = getattr(lead, "price_cents", None) or lead_price_cents
     return {
         "id": lead.id,
         "trade": lead.type_travaux,
-        "sector": "btp",
+        "sector": lead.sector or "btp",
         "project_type": lead.type_travaux,
-        "price_eur": lead_price_cents / 100,
+        "project_category": lead.project_category or "intermediaire",
+        "price_cents": price_cents,
+        "price_eur": price_cents / 100,
         "created_at": lead.date_creation.isoformat() if lead.date_creation else None,
         "distance_km": round(distance_km / 5) * 5 if distance_km is not None else None,
     }

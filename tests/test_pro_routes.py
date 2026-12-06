@@ -13,6 +13,8 @@ os.environ["DATABASE_URL"] = (
 os.environ["IS_TEST_MODE"] = "true"
 os.environ["LEAD_PAYMENTS_ENABLED"] = "false"
 os.environ["STRIPE_SECRET_KEY"] = "sk_test_pro_routes_mock"
+# Le helper e-mail legacy doit passer par l'adaptateur (FakeProvider gemini).
+os.environ["AI_PROVIDER"] = "gemini"
 
 import agent
 from ai_models import (

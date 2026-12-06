@@ -218,6 +218,17 @@ class Lead(db.Model):
     historique        = db.Column(db.Text, default='[]')
     stripe_payment_id = db.Column(db.String(200), nullable=True)
 
+    # ─── CLASSIFICATION & TARIFICATION DYNAMIQUE (4 NIVEAUX : 5/10/30/50 €) ───
+    # Prix déterministe calculé côté serveur (lead_pricing.py) ; jamais fourni
+    # par le client ni par l'IA. Valeurs par défaut = niveau intermédiaire.
+    sector                 = db.Column(db.String(30), default='btp')
+    project_category       = db.Column(db.String(40), default='intermediaire')
+    price_cents            = db.Column(db.Integer, default=1000)
+    quality_score          = db.Column(db.Integer, default=50)
+    quality_level          = db.Column(db.String(20), default='moyenne')
+    project_details_json   = db.Column(db.Text, default='{}')
+    needs_human_review     = db.Column(db.Boolean, default=False)
+
     # Champs BTP supplémentaires
     surface_estimee   = db.Column(db.String(50), nullable=True)
     materiau_checklist = db.Column(db.Text, nullable=True)
@@ -231,6 +242,21 @@ class Lead(db.Model):
     relance_client_envoyee  = db.Column(db.Boolean, default=False)
 
     # --- Helpers ---
+    def get_project_details(self) -> dict:
+        try:
+            data = json.loads(self.project_details_json or '{}')
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def set_project_details(self, data: dict):
+        self.project_details_json = json.dumps(data or {}, ensure_ascii=False)
+
+    @property
+    def effective_price_cents(self) -> int:
+        """Prix réellement appliqué au paiement (fallback : niveau intermédiaire)."""
+        return self.price_cents if self.price_cents else 1000
+
     def get_photos(self)     -> list: return self._parse(self.photos)
     def get_tags(self)       -> list: return self._parse(self.tags)
     def get_historique(self) -> list: return self._parse(self.historique)
@@ -247,7 +273,11 @@ class Lead(db.Model):
             return []
 
     def to_public_preview(self) -> dict:
-        """Minimal marketplace fields safe to return before purchase."""
+        """Minimal marketplace fields safe to return before purchase.
+
+        Le prix public est le prix serveur du lead : aucune donnée
+        personnelle (nom, téléphone, adresse) n'est exposée ici.
+        """
         return {
             'id': self.id,
             'type_travaux': self.type_travaux,
@@ -255,6 +285,13 @@ class Lead(db.Model):
             'urgence': self.urgence,
             'statut': self.statut,
             'date_creation': self.date_creation.isoformat() if self.date_creation else None,
+            'sector': self.sector or 'btp',
+            'project_category': self.project_category or 'intermediaire',
+            'price_cents': self.effective_price_cents,
+            'price_eur': self.effective_price_cents // 100,
+            'quality_score': self.quality_score if self.quality_score is not None else 50,
+            'quality_level': self.quality_level or 'moyenne',
+            'needs_human_review': bool(self.needs_human_review),
         }
 
     def _detail_dict(self) -> dict:
@@ -772,6 +809,61 @@ def migrate_notification_idempotency_column(engine):
         ))
 
 
+def migrate_lead_pricing_columns(engine):
+    """Ajoute les colonnes de classification et de tarification dynamique
+    à la table leads existante, sans perte de données (migration additive).
+
+    Grille de lancement : 5 €, 10 €, 30 €, 50 € (jamais de niveau à 100 €).
+    Les leads existants conservent le niveau par défaut « intermediaire » (10 €)
+    jusqu'à leur requalification éventuelle côté serveur.
+    """
+    if engine.dialect.name not in ("postgresql", "sqlite"):
+        return
+
+    from sqlalchemy import inspect, text
+    from sqlalchemy.exc import OperationalError
+
+    inspector = inspect(engine)
+    if not inspector.has_table("leads"):
+        return
+
+    preparer = engine.dialect.identifier_preparer
+    table_name = preparer.quote("leads")
+    false_literal = "FALSE" if engine.dialect.name == "postgresql" else "0"
+    column_definitions = {
+        "sector": "VARCHAR(30) NOT NULL DEFAULT 'btp'",
+        "project_category": "VARCHAR(40) NOT NULL DEFAULT 'intermediaire'",
+        "price_cents": "INTEGER NOT NULL DEFAULT 1000",
+        "quality_score": "INTEGER NOT NULL DEFAULT 50",
+        "quality_level": "VARCHAR(20) NOT NULL DEFAULT 'moyenne'",
+        "project_details_json": "TEXT DEFAULT '{}'",
+        "needs_human_review": f"BOOLEAN NOT NULL DEFAULT {false_literal}",
+    }
+
+    for column_name, definition in column_definitions.items():
+        existing_columns = {
+            column["name"] for column in inspect(engine).get_columns("leads")
+        }
+        if column_name in existing_columns:
+            continue
+
+        quoted_column = preparer.quote(column_name)
+        statement = (
+            f"ALTER TABLE {table_name} ADD COLUMN "
+            f"{'IF NOT EXISTS ' if engine.dialect.name == 'postgresql' else ''}"
+            f"{quoted_column} {definition}"
+        )
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(statement))
+        except OperationalError:
+            refreshed_columns = {
+                column["name"] for column in inspect(engine).get_columns("leads")
+            }
+            if column_name not in refreshed_columns:
+                raise
+
+
 def init_db(app):
     """Initialise SQLAlchemy, crée les tables manquantes
     et ajoute automatiquement les colonnes manquantes.
@@ -791,6 +883,7 @@ def init_db(app):
         migrate_direct_request_columns(engine)
         migrate_lead_purchase_columns(engine)
         migrate_notification_idempotency_column(engine)
+        migrate_lead_pricing_columns(engine)
 
         # Cette synchronisation automatique est destinée à PostgreSQL.
         if engine.dialect.name != "postgresql":
