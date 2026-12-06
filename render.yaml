@@ -9,6 +9,9 @@ services:
     envVars:
       - key: FLASK_ENV
         value: production
+      # Obligatoires en production (>= 32 octets, distincts) : validate_production_secrets
+      # refuse de demarrer sinon. generateValue les cree automatiquement a la creation
+      # du service ; si le service existe deja, verifier les variables dans le dashboard.
       - key: SECRET_KEY
         generateValue: true
       - key: JWT_SECRET
