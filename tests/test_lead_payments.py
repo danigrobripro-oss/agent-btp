@@ -23,6 +23,7 @@ from database import (
     Artisan,
     Lead,
     LeadPaymentAttempt,
+    Notification,
     db,
     migrate_lead_purchase_columns,
 )
@@ -250,6 +251,10 @@ class LeadPaymentApiTests(unittest.TestCase):
             agent, "send_lead_purchased_email"
         ), patch.object(agent, "send_sms"):
             first = self.post_signed_webhook(event)
+            with agent.app.app_context():
+                notification_count_after_first = Notification.query.filter_by(
+                    event_id=intent.id
+                ).count()
             duplicate = self.post_signed_webhook(event)
 
         self.assertEqual(first.status_code, 200)
@@ -261,6 +266,14 @@ class LeadPaymentApiTests(unittest.TestCase):
             self.assertEqual(lead.artisan_id, self.artisan_id)
             self.assertEqual(lead.stripe_payment_id, intent.id)
             self.assertEqual(current_attempt.status, "succeeded")
+            notification_count_after_duplicate = Notification.query.filter_by(
+                event_id=intent.id
+            ).count()
+            self.assertGreater(notification_count_after_first, 0)
+            self.assertEqual(
+                notification_count_after_duplicate,
+                notification_count_after_first,
+            )
 
         owned = self.client.get(
             "/api/artisan/leads",

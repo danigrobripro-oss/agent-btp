@@ -22,9 +22,9 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
 
 import requests
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
-from flask import Flask, request, jsonify, redirect
+from flask import Flask, g, request, jsonify, redirect
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -49,6 +49,12 @@ from database import (
     init_db,
 )
 from ai_routes import init_ai_blueprint, ai_bp
+from ai_models import AIUsageEvent
+from ai_services import AIUnavailable, run_json, run_text, set_usage_sink
+from ai_providers import provider_configurations, selected_provider_names
+from pro_routes import register_pro_routes
+from pro_models import ProSubscription
+from lead_pricing import classify_and_price_lead, evaluate_lead_quality
 
 load_dotenv()
 
@@ -91,13 +97,18 @@ if DATABASE_URL:
 # ============================================================
 # RATE LIMITING (protection des routes publiques)
 # ============================================================
+RATE_LIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
 limiter = Limiter(
     get_remote_address,
     app=app,
     default_limits=["200 per day", "50 per hour"],
-    storage_uri="memory://",
+    storage_uri=RATE_LIMIT_STORAGE_URI,
     strategy="fixed-window",
 )
+if RATE_LIMIT_STORAGE_URI.startswith("memory://"):
+    logger.warning(
+        "Rate-limit counters are process-local; they are not shared across workers or instances."
+    )
 
 @app.errorhandler(429)
 def rate_limit_exceeded(e):
@@ -155,6 +166,30 @@ def add_cors_headers(response):
     return response
 
 
+def _persist_ai_usage_events(events):
+    if not events:
+        return
+    try:
+        with db.engine.begin() as connection:
+            connection.execute(AIUsageEvent.__table__.insert(), events)
+    except SQLAlchemyError:
+        logger.exception("AI usage metrics could not be persisted.")
+
+
+@app.after_request
+def persist_ai_usage_events(response):
+    _persist_ai_usage_events(getattr(g, "ai_usage_events", None))
+    return response
+
+
+def _persist_background_ai_usage_event(event):
+    with app.app_context():
+        _persist_ai_usage_events([event])
+
+
+set_usage_sink(_persist_background_ai_usage_event)
+
+
 @app.route("/api/admin/stats", methods=["OPTIONS"])
 @app.route("/api/admin/leads", methods=["OPTIONS"])
 @app.route("/api/admin/artisans", methods=["OPTIONS"])
@@ -162,6 +197,8 @@ def add_cors_headers(response):
 @app.route("/api/admin/stripe/overview", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/payments", methods=["OPTIONS"])
 @app.route("/api/admin/stripe/subscriptions", methods=["OPTIONS"])
+@app.route("/api/admin/ai/usage", methods=["OPTIONS"])
+@app.route("/api/admin/marketplace/metrics", methods=["OPTIONS"])
 def admin_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes admin."""
     return ("", 204)
@@ -170,10 +207,118 @@ def admin_preflight():
 @app.route("/api/artisan/stripe/connect", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/connect/refresh", methods=["OPTIONS"])
 @app.route("/api/artisan/stripe/status", methods=["OPTIONS"])
+@app.route("/api/artisan/dashboard-stats", methods=["OPTIONS"])
 def stripe_preflight():
     """Réponse explicite aux requêtes préflight OPTIONS pour les routes Stripe."""
     return ("", 204)
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
+
+
+def validate_production_config(environ=None):
+    """Reject known/default signing keys before serving a production app."""
+    env = os.environ if environ is None else environ
+    production_markers = (
+        env.get("APP_ENV", ""),
+        env.get("FLASK_ENV", ""),
+        env.get("ENVIRONMENT", ""),
+    )
+    is_production = any(
+        marker.strip().lower() in {"production", "prod"}
+        for marker in production_markers
+    ) or env.get("RENDER", "").strip().lower() in {"1", "true", "yes", "on"}
+    if not is_production:
+        return True
+
+    secret_key = env.get("SECRET_KEY", "")
+    jwt_secret = env.get("JWT_SECRET", "")
+    known_weak_values = {
+        "batiswift-dev-secret-change-in-prod",
+        "batiswift-jwt-secret-changez-en-prod",
+        "change-me-in-production",
+        "dev-secret-key-change-in-prod",
+        "dev-jwt-secret-change-in-prod",
+        "secret",
+        "changeme",
+    }
+
+    for name, value in (("SECRET_KEY", secret_key), ("JWT_SECRET", jwt_secret)):
+        if not value or len(value.encode("utf-8")) < 32:
+            raise RuntimeError(
+                f"{name} must be explicitly configured with at least 32 bytes in production."
+            )
+        if value.strip().lower() in known_weak_values:
+            raise RuntimeError(f"{name} uses a known development placeholder in production.")
+
+    admin_secret = env.get("ADMIN_SECRET", "")
+    if len(admin_secret.encode("utf-8")) < 32 or admin_secret.strip().lower() in known_weak_values:
+        raise RuntimeError("ADMIN_SECRET must be explicitly configured with at least 32 non-placeholder bytes in production.")
+    if any(hmac.compare_digest(admin_secret, value) for value in (secret_key, jwt_secret)):
+        raise RuntimeError("ADMIN_SECRET, SECRET_KEY and JWT_SECRET must be distinct in production.")
+
+    if hmac.compare_digest(secret_key, jwt_secret):
+        raise RuntimeError("SECRET_KEY and JWT_SECRET must be different in production.")
+
+    try:
+        expiration_hours = int(env.get("JWT_EXPIRATION_HOURS", "720"))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("JWT_EXPIRATION_HOURS must be an integer.") from exc
+    if not 1 <= expiration_hours <= 720:
+        raise RuntimeError("JWT_EXPIRATION_HOURS must be between 1 and 720.")
+    database_url = env.get("DATABASE_URL", "").strip().lower()
+    if not database_url.startswith(("postgres://", "postgresql://", "postgresql+")):
+        raise RuntimeError("DATABASE_URL must reference PostgreSQL in production.")
+    payments_enabled = env.get("LEAD_PAYMENTS_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    paid_prices = any(env.get(name, "").strip() for name in ("STRIPE_PRICE_BATISWIFT_PRO", "STRIPE_SUBSCRIPTION_PRICE_ID"))
+    if payments_enabled or paid_prices:
+        for name in ("STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET"):
+            if not env.get(name, "").strip():
+                raise RuntimeError(f"{name} is required when Stripe payments are enabled.")
+    return True
+
+
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 256
+
+
+def is_valid_password(password):
+    return (
+        isinstance(password, str)
+        and PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH
+        and bool(password.strip())
+    )
+
+
+validate_production_config()
+
+
+def _user_rate_limit_key():
+    """Stable user bucket for authenticated APIs; default limits still cover IPs."""
+    authorization = request.headers.get("Authorization", "")
+    if authorization.startswith("Bearer "):
+        try:
+            payload = jwt.decode(
+                authorization[7:].strip(), JWT_SECRET, algorithms=["HS256"]
+            )
+            subject = str(payload.get("sub", "")).strip()
+            if subject:
+                return f"user:{subject}"
+        except (jwt.InvalidTokenError, TypeError, ValueError):
+            pass
+    return f"anonymous:{get_remote_address()}"
+
+
+def _account_rate_limit_key():
+    """Use a normalized account identifier for unauthenticated auth endpoints."""
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return f"anonymous:{get_remote_address()}"
+    email = data.get("email", "")
+    if isinstance(email, str) and email.strip():
+        return f"account:{email.strip().lower()}"
+    token = data.get("token", "")
+    if isinstance(token, str) and token:
+        return "reset:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return f"anonymous:{get_remote_address()}"
 
 
 # ============================================================
@@ -304,6 +449,9 @@ ai_blueprint = init_ai_blueprint(require_artisan, services={
     "send_sms": lambda to, msg: send_sms(to, msg),
     "send_whatsapp": lambda to, msg: send_whatsapp(to, msg),
     "send_email": lambda to, subject, html_content: send_brevo_email(to, subject, html_content),
+    "user_rate_limit": lambda limit: limiter.limit(
+        limit, key_func=_user_rate_limit_key
+    ),
 })
 app.register_blueprint(ai_blueprint, url_prefix="/api/ai")
 
@@ -335,6 +483,9 @@ else:
     logger.warning("GEMINI_API_KEY non définie. L'agent IA ne fonctionnera pas.")
 
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
+# Prix par défaut (niveau « intermediaire ») pour les leads sans tarif
+# calculé ; le prix réel de chaque lead est stocké en base (Lead.price_cents)
+# et déterminé côté serveur par lead_pricing.py (grille 5/10/30/50 €).
 LEAD_PRICE_CENTS = 1000
 LEAD_CURRENCY = "eur"
 LEAD_PAYMENT_RESERVATION_MINUTES = 15
@@ -388,6 +539,20 @@ def haversine(lat1, lon1, lat2, lon2):
         * math.sin(dlon / 2) ** 2
     )
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+register_pro_routes(
+    app,
+    require_artisan,
+    geocode_ville,
+    haversine,
+    stripe,
+    FRONTEND_URL,
+    user_rate_limit=lambda limit: limiter.limit(
+        limit, key_func=_user_rate_limit_key
+    ),
+    lead_price_cents=LEAD_PRICE_CENTS,
+)
 
 
 def artisan_can_access_lead_contact(artisan, lead):
@@ -610,10 +775,7 @@ def send_confirmation_email(artisan):
 
 def generate_json_email(prompt, fallback_subject, fallback_html):
     try:
-        if not gemini_model:
-            raise RuntimeError("Gemini non configuré")
-        response = gemini_model.generate_content(prompt)
-        content = response.text.strip()
+        content = run_text(prompt)
         start = content.find("{")
         end = content.rfind("}")
         if start >= 0 and end > start:
@@ -1219,6 +1381,7 @@ def health():
 # AUTHENTIFICATION
 # ============================================================
 @app.route("/api/artisan/register", methods=["POST"])
+@limiter.limit("5 per hour", key_func=_account_rate_limit_key)
 def artisan_register():
     data = request.get_json(silent=True) or {}
     required = ["nom", "email", "password", "telephone", "ville", "role"]
@@ -1250,9 +1413,9 @@ def artisan_register():
     if Artisan.query.filter_by(email=email).first():
         return jsonify({"error": "Un compte existe déjà avec cet e-mail. Connectez-vous."}), 409
 
-    password = str(data["password"])
-    if len(password) < 6:
-        return jsonify({"error": "Le mot de passe doit contenir au moins 6 caractères."}), 400
+    password = data["password"]
+    if not is_valid_password(password):
+        return jsonify({"error": "Le mot de passe doit contenir entre 12 et 256 caractères."}), 400
 
     country = str(data.get("country", "")).strip()
     registration_type = str(data.get("registration_type", "")).strip()
@@ -1536,6 +1699,7 @@ def resend_welcome():
 
 
 @app.route("/api/artisan/login", methods=["POST"])
+@limiter.limit("10 per 15 minutes", key_func=_account_rate_limit_key)
 def artisan_login():
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
@@ -1664,11 +1828,11 @@ def update_settings():
                 setattr(artisan, field, str(data[field]).strip())
 
         if data.get("password"):
-            password = str(data["password"])
+            password = data["password"]
 
-            if len(password) < 6:
+            if not is_valid_password(password):
                 return jsonify({
-                    "error": "Le mot de passe doit contenir au moins 6 caractères."
+                    "error": "Le mot de passe doit contenir entre 12 et 256 caractères."
                 }), 400
 
             artisan.set_password(password)
@@ -1784,11 +1948,11 @@ def update_profile():
             )
 
         if data.get("password"):
-            password = str(data["password"])
+            password = data["password"]
 
-            if len(password) < 6:
+            if not is_valid_password(password):
                 return jsonify({
-                    "error": "Le mot de passe doit contenir au moins 6 caractères."
+                    "error": "Le mot de passe doit contenir entre 12 et 256 caractères."
                 }), 400
 
             artisan.set_password(password)
@@ -1901,7 +2065,7 @@ def _process_client_request(data):
     historique = list(data.get("historique") or [])
     historique.append({"role": "user", "content": description})
 
-    if not gemini_model:
+    if not selected_provider_names():
         return jsonify({
             "response": "Bonjour ! Décrivez-moi votre problème et indiquez votre ville afin que je puisse organiser la mise en relation avec un artisan.",
             "qualification": {},
@@ -1916,8 +2080,7 @@ def _process_client_request(data):
             if isinstance(m, dict)
         )
         full_prompt = f"{QUALIFICATION_PROMPT}\n\nConversation récente :\n{conversation}"
-        response = gemini_model.generate_content(full_prompt)
-        full_text = response.text.strip()
+        full_text = run_text(full_prompt)
     except Exception as exc:
         logger.exception("Gemini erreur: %s", exc)
         return jsonify({
@@ -1933,6 +2096,10 @@ def _process_client_request(data):
     lead_id = None
     complete = qualification.get("qualification_complete") is True
     ville = str(qualification.get("localisation") or "").strip()
+
+    # Tarification déterministe côté serveur ; l'IA ne décide jamais du prix.
+    pricing_result = classify_and_price_lead(data, qualification)
+    quality_result = evaluate_lead_quality(data, qualification, pricing_result)
 
     if complete and ville:
         lat, lon = geocode_ville(ville)
@@ -1950,7 +2117,14 @@ def _process_client_request(data):
             surface_estimee=data.get("surface_estimee"),
             materiau_checklist=json.dumps(data.get("materiaux", []), ensure_ascii=False) if data.get("materiaux") else None,
             budget_estime=data.get("budget_estime"),
+            sector=pricing_result.get("sector", "btp"),
+            project_category=pricing_result.get("project_category", "intermediaire"),
+            price_cents=pricing_result.get("price_cents", 1000),
+            quality_score=quality_result.get("quality_score", 50),
+            quality_level=quality_result.get("quality_level", "moyenne"),
+            needs_human_review=pricing_result.get("needs_human_review", False),
         )
+        lead.set_project_details(pricing_result.get("project_details", {}))
         lead.set_historique(historique)
         try:
             db.session.add(lead)
@@ -1978,11 +2152,17 @@ def _process_client_request(data):
         "historique": historique,
         "lead_created": lead_id is not None,
         "lead_id": lead_id,
+        "project_category": pricing_result.get("project_category"),
+        "project_category_label": pricing_result.get("project_category_label"),
+        "price_eur": pricing_result.get("price_eur"),
+        "quality_level": quality_result.get("quality_level"),
+        "quality_score": quality_result.get("quality_score"),
     })
 
 
 @app.route("/api/client/request", methods=["POST"])
 @limiter.limit("10 per hour")
+@limiter.limit("10 per hour", key_func=_user_rate_limit_key)
 def client_request():
     data = request.get_json(silent=True) or {}
     # Associe la demande au compte connecté si un JWT valide est fourni.
@@ -2018,6 +2198,7 @@ def _matches_direct_request(lead, artisan_id, client_id, fields):
     methods=["POST"],
 )
 @limiter.limit("5 per hour")
+@limiter.limit("5 per hour", key_func=_user_rate_limit_key)
 def create_direct_artisan_request(artisan_id):
     if not app.config.get("DIRECT_REQUESTS_ENABLED", False):
         return jsonify({
@@ -2135,6 +2316,28 @@ def create_direct_artisan_request(artisan_id):
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     latitude, longitude = geocode_ville(client_ville)
+    # Tarification déterministe côté serveur, sans intervention de l'IA.
+    direct_pricing = classify_and_price_lead({
+        "description": description,
+        "type_travaux": type_travaux,
+        "urgence": urgence,
+        "nom": client_nom,
+        "telephone": client_telephone,
+        "ville": client_ville,
+    })
+    direct_quality = evaluate_lead_quality(
+        {"nom": client_nom, "telephone": client_telephone, "ville": client_ville},
+        {"localisation": client_ville, "qualification_complete": True},
+        direct_pricing,
+    )
+    direct_pricing_fields = {
+        "sector": direct_pricing.get("sector", "btp"),
+        "project_category": direct_pricing.get("project_category", "intermediaire"),
+        "price_cents": direct_pricing.get("price_cents", 1000),
+        "quality_score": direct_quality.get("quality_score", 50),
+        "quality_level": direct_quality.get("quality_level", "moyenne"),
+        "needs_human_review": direct_pricing.get("needs_human_review", False),
+    }
     lead = Lead(
         client_id=client_id,
         client_nom=client_nom,
@@ -2154,6 +2357,7 @@ def create_direct_artisan_request(artisan_id):
         consentement_version=DIRECT_REQUEST_CONSENT_VERSION,
         submission_key=submission_key,
         statut_lead="nouveau",
+        **direct_pricing_fields,
     )
     lead.set_historique([{
         "type": "demande_directe_creee",
@@ -2221,9 +2425,11 @@ def client_leads():
     account = db.session.get(Artisan, request.artisan_id)
     if not account:
         return jsonify({"error": "Compte introuvable."}), 404
+    if account.role != "client":
+        return jsonify({"error": "Cette fonctionnalité est réservée aux clients."}), 403
     leads = (Lead.query.filter_by(client_id=account.id)
              .order_by(Lead.date_creation.desc()).all())
-    return jsonify({"leads": [lead.to_dict() for lead in leads], "total": len(leads)})
+    return jsonify({"leads": [lead.to_client_dict() for lead in leads], "total": len(leads)})
 
 # ============================================================
 # LEADS
@@ -2784,7 +2990,7 @@ def generate_quote(lead_id):
         return jsonify({"error": "Lead introuvable."}), 404
     if lead.artisan_id != artisan.id:
         return jsonify({"error": "Ce lead ne vous appartient pas."}), 403
-    if not gemini_model:
+    if not selected_provider_names():
         return jsonify({"error": "Le générateur de devis IA n'est pas configuré (GEMINI_API_KEY manquante)."}), 503
 
     prompt = QUOTE_PROMPT.format(
@@ -2798,8 +3004,7 @@ def generate_quote(lead_id):
     )
 
     try:
-        response = gemini_model.generate_content(prompt)
-        quote_draft = response.text.strip()
+        quote_draft = run_text(prompt)
     except Exception as exc:
         logger.exception("Erreur génération devis Gemini pour lead %s: %s", lead_id, exc)
         return jsonify({"error": "Impossible de générer le devis pour le moment."}), 502
@@ -2936,6 +3141,102 @@ Pour tout problème technique, contactez support@batiswift.fr.
 """
 
 
+@app.route("/api/artisan/dashboard-stats", methods=["GET"])
+@require_artisan
+def artisan_dashboard_stats():
+    """Indicateurs KPI du tableau de bord artisan (données isolées par artisan)."""
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if not artisan:
+        return jsonify({"error": "Compte introuvable."}), 404
+
+    def _norm_label(value):
+        raw = str(value or "").strip().lower()
+        normalized = unicodedata.normalize("NFKD", raw)
+        return "".join(c for c in normalized if not unicodedata.combining(c))
+
+    now = datetime.utcnow()
+    specialite = _norm_label(artisan.specialite)
+    rayon_km = artisan.rayon or 30
+
+    candidates = Lead.query.filter(
+        Lead.statut == "disponible",
+        or_(
+            Lead.demande_type == "generale",
+            and_(
+                Lead.demande_type == "directe",
+                Lead.direct_artisan_id == artisan.id,
+            ),
+        ),
+        or_(
+            Lead.purchase_pending_artisan_id.is_(None),
+            Lead.purchase_pending_artisan_id == artisan.id,
+            Lead.purchase_pending_expires_at.is_(None),
+            Lead.purchase_pending_expires_at <= now,
+        ),
+    ).all()
+
+    leads_disponibles = 0
+    for lead in candidates:
+        if lead.demande_type == "directe":
+            leads_disponibles += 1
+            continue
+        has_geo = (
+            artisan.latitude is not None
+            and artisan.longitude is not None
+            and lead.latitude is not None
+            and lead.longitude is not None
+        )
+        if has_geo:
+            if haversine(artisan.latitude, artisan.longitude, lead.latitude, lead.longitude) <= rayon_km:
+                leads_disponibles += 1
+            continue
+        # Pas de géolocalisation fiable : la spécialité métier détermine
+        # la pertinence du lead au lieu du rayon géographique.
+        lead_trade = _norm_label(lead.type_travaux)
+        if not specialite or not lead_trade or lead_trade in specialite or specialite in lead_trade:
+            leads_disponibles += 1
+
+    leads_achetes = (
+        db.session.query(func.count(Lead.id))
+        .filter(Lead.artisan_id == artisan.id, Lead.statut == "achet\u00e9")
+        .scalar() or 0
+    )
+
+    avis_total, note_moyenne = db.session.query(
+        func.count(Avis.id),
+        func.avg(Avis.note),
+    ).filter(Avis.artisan_id == artisan.id).one()
+    avis_total = avis_total or 0
+    note_moyenne = round(float(note_moyenne), 1) if note_moyenne is not None else None
+
+    credit_cents = artisan.credit_cents or 0
+    unread_notifications = (
+        db.session.query(func.count(Notification.id))
+        .filter(
+            Notification.destinataire_type == "artisan",
+            Notification.destinataire_id == artisan.id,
+            Notification.statut == "sent",
+        )
+        .scalar() or 0
+    )
+
+    return jsonify({
+        "success": True,
+        "leads_disponibles": leads_disponibles,
+        "leads_achetes": leads_achetes,
+        "avis_total": avis_total,
+        "note_moyenne": note_moyenne,
+        "credit_cents": credit_cents,
+        "balance_eur": round(credit_cents / 100, 2),
+        "unread_notifications": unread_notifications,
+        "rayon_km": rayon_km,
+        "specialite": artisan.specialite or "",
+        "plan": artisan.plan or "standard",
+        "subscription_active": bool(artisan.subscription_active),
+        "stripe_account_status": artisan.stripe_account_status or "not_created",
+    })
+
+
 @app.route("/api/faq", methods=["POST"])
 @limiter.limit("30 per hour")
 def faq():
@@ -2943,7 +3244,7 @@ def faq():
     question = str(data.get("question", "")).strip()
     if not question:
         return jsonify({"error": "Question requise"}), 400
-    if not gemini_model:
+    if not selected_provider_names():
         return jsonify({"error": "Service FAQ indisponible"}), 503
 
     prompt = f"""Tu es l'assistant de BâtiSwift. Base-toi UNIQUEMENT sur la documentation suivante.
@@ -2953,8 +3254,7 @@ Documentation :
 Question : {question}
 Réponse courte et utile :"""
     try:
-        response = gemini_model.generate_content(prompt)
-        return jsonify({"reponse": response.text.strip()})
+        return jsonify({"reponse": run_text(prompt)})
     except Exception as exc:
         logger.error("FAQ Gemini error: %s", exc)
         return jsonify({"error": "Service FAQ indisponible"}), 503
@@ -3341,7 +3641,7 @@ def create_payment_intent():
         artisan_id=artisan.id,
         request_key=request_key,
         stripe_idempotency_key="lead-purchase:" + request_key,
-        amount_cents=LEAD_PRICE_CENTS,
+        amount_cents=lead.effective_price_cents,
         currency=LEAD_CURRENCY,
         status="creating",
     )
@@ -3452,6 +3752,13 @@ def cancel_artisan_lead_purchase(request_key):
 @require_artisan
 def create_subscription():
     artisan = db.session.get(Artisan, request.artisan_id)
+    if artisan and artisan.plan == "pro" and artisan.subscription_active:
+        return jsonify({"error": "An existing subscription is already active.", "already_active": True}), 409
+    new_pro = ProSubscription.query.filter_by(
+        artisan_id=artisan.id, status="active"
+    ).first() if artisan else None
+    if new_pro:
+        return jsonify({"error": "The integrated Pro subscription is already active.", "new_pro_subscription": True}), 409
     if not stripe.api_key:
         return jsonify({"error": "Stripe n'est pas configuré."}), 503
 
@@ -4095,6 +4402,33 @@ def stripe_webhook():
             # Toute session explicitement marquée ai_module reste dans cette
             # branche, même si ses métadonnées sont incomplètes : elle ne doit
             # jamais être interprétée comme un abonnement marketplace.
+            if metadata.get("type") == "batiswift_pro":
+                if session.get("mode") != "subscription":
+                    return jsonify({"received": True})
+                try:
+                    artisan_id = int(metadata.get("artisan_id") or session.get("client_reference_id"))
+                except (TypeError, ValueError):
+                    return jsonify({"received": True})
+                checkout_id = session.get("id")
+                subscription = ProSubscription.query.filter_by(
+                    artisan_id=artisan_id,
+                    stripe_checkout_session_id=checkout_id,
+                ).with_for_update().first()
+                if not subscription:
+                    logger.error("Unknown Pro checkout session %s", checkout_id)
+                    return jsonify({"error": "Unknown subscription session."}), 500
+                stripe_subscription_id = session.get("subscription")
+                if subscription.status != "checkout_pending":
+                    if subscription.stripe_subscription_id != stripe_subscription_id:
+                        logger.warning("Ignoring stale Pro checkout webhook %s", checkout_id)
+                    return jsonify({"received": True})
+                subscription.stripe_subscription_id = stripe_subscription_id
+                subscription.stripe_customer_id = session.get("customer")
+                if session.get("payment_status") in ("paid", "no_payment_required"):
+                    subscription.status = "active"
+                db.session.commit()
+                return jsonify({"received": True})
+
             if metadata.get("type") == "ai_module":
                 artisan_id = (
                     metadata.get("artisan_id")
@@ -4209,6 +4543,15 @@ def stripe_webhook():
             subscription = obj
             sub_id = subscription.get("id")
 
+            pro_subscription = ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription:
+                pro_subscription.status = "canceled"
+                pro_subscription.cancel_at_period_end = bool(subscription.get("cancel_at_period_end"))
+                db.session.commit()
+                return jsonify({"received": True})
+
             # 1. Vérification si abonnement de modules IA.
             #    Un abonnement multi-lignes Stripe partage le même
             #    stripe_subscription_id : on doit donc mettre à jour
@@ -4245,13 +4588,28 @@ def stripe_webhook():
             # 2. Sinon, abonnement marketplace legacy.
             customer_id = subscription.get("customer")
             artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
-            if artisan:
+            if artisan and artisan.stripe_subscription_id == sub_id:
                 artisan.subscription_active = False
                 artisan.plan = "free"
                 db.session.commit()
 
         elif event_type == "customer.subscription.updated":
             sub_id = obj.get("id")
+            pro_subscription = ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription:
+                status_map = {
+                    "active": "active", "trialing": "active",
+                    "past_due": "past_due", "unpaid": "past_due",
+                    "canceled": "canceled", "incomplete_expired": "canceled",
+                }
+                mapped = status_map.get(obj.get("status"))
+                if mapped:
+                    pro_subscription.status = mapped
+                    pro_subscription.cancel_at_period_end = bool(obj.get("cancel_at_period_end"))
+                    db.session.commit()
+                return jsonify({"received": True})
             # Un abonnement multi-lignes partage le même sub_id :
             # on synchronise toutes les lignes IA associées.
             ai_subs = (
@@ -4288,6 +4646,14 @@ def stripe_webhook():
             invoice = obj
             sub_id = invoice.get("subscription")
 
+            pro_subscription = ProSubscription.query.filter_by(
+                stripe_subscription_id=sub_id
+            ).first() if sub_id else None
+            if pro_subscription:
+                pro_subscription.status = "past_due"
+                db.session.commit()
+                return jsonify({"received": True})
+
             # Multi-lignes IA : on passe toutes les lignes en past_due.
             ai_subs = (
                 ArtisanAISubscription.query
@@ -4307,7 +4673,7 @@ def stripe_webhook():
 
             customer_id = invoice.get("customer")
             artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
-            if artisan:
+            if artisan and artisan.stripe_subscription_id == sub_id:
                 artisan.subscription_active = False
                 db.session.commit()
 
@@ -4315,6 +4681,13 @@ def stripe_webhook():
             invoice = obj
             sub_id = invoice.get("subscription")
             if sub_id:
+                pro_subscription = ProSubscription.query.filter_by(
+                    stripe_subscription_id=sub_id
+                ).first()
+                if pro_subscription:
+                    pro_subscription.status = "active"
+                    db.session.commit()
+                    return jsonify({"received": True})
                 # Multi-lignes IA : on remet toutes les lignes en active.
                 ai_subs = ArtisanAISubscription.query.filter_by(
                     stripe_subscription_id=sub_id
@@ -4520,6 +4893,296 @@ def get_render_service_info():
 # ADMIN — STRIPE FINANCE (performances BâtiSwift)
 # ============================================================
 
+# ============================================================
+# ADMIN — MÉTRIQUES MARKETPLACE (BâtiAdmin)
+# ============================================================
+MARKETPLACE_TIERS = {
+    "depannage": {"label": "Dépannage & petite réparation", "price_eur": 5},
+    "intermediaire": {"label": "Intervention intermédiaire", "price_eur": 10},
+    "projet_moyen": {"label": "Projet moyen / lot unique", "price_eur": 30},
+    "gros_projet": {"label": "Gros projet / rénovation complète", "price_eur": 50},
+}
+
+
+@app.route("/api/admin/ai/usage", methods=["GET"])
+@require_admin
+def admin_ai_usage():
+    period_days = 30
+    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=period_days)
+    provider_rows = (
+        db.session.query(
+            AIUsageEvent.provider,
+            AIUsageEvent.model,
+            func.count(AIUsageEvent.id).label("calls"),
+            func.sum(case((AIUsageEvent.status == "succeeded", 1), else_=0)).label("successful_calls"),
+            func.sum(case((AIUsageEvent.status == "failed", 1), else_=0)).label("failed_calls"),
+            func.sum(AIUsageEvent.input_tokens).label("input_tokens"),
+            func.sum(AIUsageEvent.output_tokens).label("output_tokens"),
+            func.sum(AIUsageEvent.total_tokens).label("total_tokens"),
+            func.max(AIUsageEvent.created_at).label("last_call_at"),
+        )
+        .filter(AIUsageEvent.created_at >= since)
+        .group_by(AIUsageEvent.provider, AIUsageEvent.model)
+        .all()
+    )
+    task_rows = (
+        db.session.query(
+            AIUsageEvent.task,
+            func.count(AIUsageEvent.id).label("calls"),
+            func.sum(AIUsageEvent.total_tokens).label("total_tokens"),
+            func.count(AIUsageEvent.total_tokens).label("token_measurements"),
+            func.sum(case((AIUsageEvent.status == "failed", 1), else_=0)).label("failed_calls"),
+        )
+        .filter(AIUsageEvent.created_at >= since)
+        .group_by(AIUsageEvent.task)
+        .order_by(func.count(AIUsageEvent.id).desc())
+        .limit(20)
+        .all()
+    )
+    configured_providers = provider_configurations()
+    selected_providers = selected_provider_names()
+    providers = {}
+    for row in provider_rows:
+        item = providers.setdefault(row.provider, {
+            "configured": configured_providers.get(row.provider, {}).get("configured", False),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+        item["models"].append({
+            "model": row.model,
+            "calls": row.calls,
+            "input_tokens": row.input_tokens if not row.failed_calls else None,
+            "output_tokens": row.output_tokens if not row.failed_calls else None,
+            "total_tokens": row.total_tokens if not row.failed_calls else None,
+        })
+        item["calls"] += row.calls
+        item["successful_calls"] += row.successful_calls
+        item["failed_calls"] += row.failed_calls
+        if row.failed_calls:
+            item["tokens_measured"] = False
+        for token_field in ("input_tokens", "output_tokens", "total_tokens"):
+            if getattr(row, token_field) is None:
+                item["tokens_measured"] = False
+            else:
+                item[token_field] += getattr(row, token_field)
+        if row.last_call_at and (
+            item["last_call_at"] is None or row.last_call_at > item["last_call_at"]
+        ):
+            item["last_call_at"] = row.last_call_at
+
+    for provider_name, configuration in configured_providers.items():
+        providers.setdefault(provider_name, {
+            "configured": configuration.get("configured", False),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+    for selected_provider in selected_providers:
+        providers.setdefault(selected_provider, {
+            "configured": configured_providers.get(selected_provider, {}).get(
+                "configured", False
+            ),
+            "models": [],
+            "calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tokens_measured": True,
+            "last_call_at": None,
+        })
+    for provider_name, item in providers.items():
+        item["model"] = configured_providers.get(provider_name, {}).get("model")
+        item["usage_status"] = (
+            "measured" if item["tokens_measured"] or item["calls"] == 0 else "partial"
+        )
+        if not item["tokens_measured"]:
+            item["input_tokens"] = None
+            item["output_tokens"] = None
+            item["total_tokens"] = None
+        item["cost_eur"] = None
+        item["cost_status"] = "unavailable"
+        if item["last_call_at"]:
+            item["last_call_at"] = item["last_call_at"].isoformat()
+        del item["tokens_measured"]
+
+    return jsonify({
+        "period_days": period_days,
+        "since": since.isoformat(),
+        "current_provider": selected_providers[0] if selected_providers else "unknown",
+        "current_providers": selected_providers,
+        "providers": providers,
+        "tasks": [
+            {
+                "task": row.task,
+                "calls": row.calls,
+                "total_tokens": (
+                    row.total_tokens
+                    if row.token_measurements == row.calls and row.failed_calls == 0
+                    else None
+                ),
+                "usage_status": (
+                    "measured"
+                    if row.token_measurements == row.calls and row.failed_calls == 0
+                    else "partial"
+                ),
+            }
+            for row in task_rows
+        ],
+        "cost_status": "unavailable",
+    })
+@app.route("/api/admin/marketplace/metrics", methods=["GET"])
+@require_admin
+def admin_marketplace_metrics():
+    """Métriques consolidées du marketplace pour BâtiAdmin.
+
+    Agrégations SQL pures (aucun chargement complet des leads en mémoire),
+    revenus nets déduits des remboursements, et grille limitée aux quatre
+    niveaux validés (5 / 10 / 30 / 50 €).
+    """
+    total_leads = db.session.query(func.count(Lead.id)).scalar() or 0
+
+    statut_rows = (
+        db.session.query(Lead.statut, func.count(Lead.id))
+        .group_by(Lead.statut)
+        .all()
+    )
+    by_statut = {statut: count for statut, count in statut_rows}
+
+    category_rows = (
+        db.session.query(Lead.project_category, func.count(Lead.id))
+        .group_by(Lead.project_category)
+        .all()
+    )
+    leads_by_category = {
+        (category or "intermediaire"): count for category, count in category_rows
+    }
+
+    sold_rows = (
+        db.session.query(
+            Lead.project_category,
+            func.count(Lead.id),
+            func.coalesce(func.sum(Lead.price_cents), 0),
+        )
+        .filter(Lead.statut == "achet\u00e9")
+        .group_by(Lead.project_category)
+        .all()
+    )
+    sales_by_category = {
+        (category or "intermediaire"): {"count": count, "revenue_cents": revenue}
+        for category, count, revenue in sold_rows
+    }
+
+    refunded_cents = (
+        db.session.query(
+            func.coalesce(func.sum(LeadPaymentAttempt.amount_cents), 0)
+        )
+        .filter(LeadPaymentAttempt.status.in_(("refunded", "refund_pending")))
+        .scalar() or 0
+    )
+
+    quality_rows = (
+        db.session.query(Lead.quality_level, func.count(Lead.id))
+        .group_by(Lead.quality_level)
+        .all()
+    )
+    quality_by_level = {level: count for level, count in quality_rows}
+    avg_score = (
+        db.session.query(func.avg(Lead.quality_score))
+        .filter(Lead.quality_score.isnot(None))
+        .scalar()
+    )
+    avg_score = round(float(avg_score), 1) if avg_score is not None else 0.0
+
+    payment_rows = (
+        db.session.query(LeadPaymentAttempt.status, func.count(LeadPaymentAttempt.id))
+        .group_by(LeadPaymentAttempt.status)
+        .all()
+    )
+    payments_by_status = {status: count for status, count in payment_rows}
+
+    sector_rows = (
+        db.session.query(Lead.sector, func.count(Lead.id))
+        .group_by(Lead.sector)
+        .all()
+    )
+    sectors = {(sector or "btp"): count for sector, count in sector_rows}
+
+    tiers = {}
+    for code, info in MARKETPLACE_TIERS.items():
+        sold = sales_by_category.get(code, {"count": 0, "revenue_cents": 0})
+        tiers[code] = {
+            "label": info["label"],
+            "price_eur": info["price_eur"],
+            "total_leads": leads_by_category.get(code, 0),
+            "sales_count": sold["count"],
+            "revenue_eur": round(sold["revenue_cents"] / 100, 2),
+        }
+
+    total_sales = sum(tier["sales_count"] for tier in tiers.values())
+    gross_revenue_cents = sum(
+        tier["revenue_eur"] * 100 for tier in tiers.values()
+    )
+    net_revenue_eur = round(
+        max(0, gross_revenue_cents - refunded_cents) / 100, 2
+    )
+
+    return jsonify({
+        "status": "ok",
+        "overview": {
+            "total_leads": total_leads,
+            "leads_disponibles": by_statut.get("disponible", 0),
+            "leads_vendus": by_statut.get("achet\u00e9", 0),
+            "leads_archives": by_statut.get("archiv\u00e9", 0),
+            "total_sales": total_sales,
+            "gross_revenue_eur": round(gross_revenue_cents / 100, 2),
+            "refunded_eur": round(refunded_cents / 100, 2),
+            "total_revenue_eur": net_revenue_eur,
+            "needs_human_review": (
+                db.session.query(func.count(Lead.id))
+                .filter(Lead.needs_human_review.is_(True))
+                .scalar() or 0
+            ),
+        },
+        "quality": {
+            "average_score": avg_score,
+            "elevee": quality_by_level.get("elevee", 0),
+            "moyenne": quality_by_level.get("moyenne", 0),
+            "faible": quality_by_level.get("faible", 0),
+        },
+        "price_tiers": tiers,
+        "sectors": sectors,
+        "departments": {},
+        "payments": {
+            "total_attempts": sum(payments_by_status.values()),
+            "succeeded": payments_by_status.get("succeeded", 0),
+            "failed": payments_by_status.get("failed", 0),
+            "refunded": (
+                payments_by_status.get("refunded", 0)
+                + payments_by_status.get("refund_pending", 0)
+            ),
+            "canceled": (
+                payments_by_status.get("canceled", 0)
+                + payments_by_status.get("cancelled", 0)
+            ),
+        },
+    })
+
+
 @app.route("/api/admin/stripe/overview", methods=["GET"])
 @require_admin
 def admin_stripe_overview():
@@ -4641,7 +5304,10 @@ def admin_stripe_payments():
 def admin_stripe_subscriptions():
     """Abonnements Pro (actifs et récents)."""
     if not stripe.api_key:
-        return jsonify({"error": "Stripe n'est pas configuré."}), 503
+        return jsonify({
+            "error": "Stripe n'est pas configuré.",
+            "code": "stripe_not_configured",
+        }), 503
 
     try:
         subs = stripe.Subscription.list(status="all", limit=50)
@@ -4677,6 +5343,7 @@ def admin_stripe_subscriptions():
 # ============================================================
 
 @app.route("/api/forgot-password", methods=["POST"])
+@limiter.limit("5 per hour", key_func=_account_rate_limit_key)
 def forgot_password():
     """Demande de réinitialisation du mot de passe."""
     data = request.get_json(silent=True) or {}
@@ -4822,21 +5489,22 @@ def forgot_password():
 
 
 @app.route("/api/reset-password", methods=["POST"])
+@limiter.limit("5 per hour", key_func=_account_rate_limit_key)
 def reset_password():
     """Réinitialise réellement le mot de passe à partir du token."""
     data = request.get_json(silent=True) or {}
 
     token = str(data.get("token", "")).strip()
-    new_password = str(data.get("password", ""))
+    new_password = data.get("password", "")
 
     if not token or not new_password:
         return jsonify({
             "error": "Token et mot de passe requis."
         }), 400
 
-    if len(new_password) < 6:
+    if not is_valid_password(new_password):
         return jsonify({
-            "error": "Le mot de passe doit contenir au moins 6 caractères."
+            "error": "Le mot de passe doit contenir entre 12 et 256 caractères."
         }), 400
 
     artisan = Artisan.query.filter_by(
@@ -5163,6 +5831,8 @@ def stop_scheduler():
 
 
 RUN_SCHEDULER = os.environ.get("RUN_SCHEDULER", "false").lower() == "true"
+# Le scheduler doit tourner dans UN SEUL processus : avec plusieurs workers gunicorn,
+# activer RUN_SCHEDULER uniquement sur un service dedie (ou rester a 1 worker).
 if RUN_SCHEDULER and os.environ.get("WERKZEUG_RUN_MAIN", "true") == "true":
     start_scheduler()
 
@@ -5178,7 +5848,7 @@ if __name__ == "__main__":
     debug = os.environ.get("FLASK_ENV", "development") != "production"
     use_reloader = debug
 
-    if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+    if RUN_SCHEDULER and (not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
         start_scheduler()
 
     logger.info("🚀 BâtiSwift API → http://localhost:%s", port)

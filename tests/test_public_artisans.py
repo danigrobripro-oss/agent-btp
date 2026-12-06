@@ -47,6 +47,60 @@ class PublicArtisanApiTests(unittest.TestCase):
         self.client = agent.app.test_client()
         self._request_ip_counter = 0
 
+    def test_password_policy_and_production_signing_key_validation(self):
+        self.assertFalse(agent.is_valid_password("shortpass1"))
+        self.assertTrue(agent.is_valid_password("correct horse"))
+        self.assertFalse(agent.is_valid_password("            "))
+        self.assertFalse(agent.is_valid_password("x" * 257))
+
+        development = {"FLASK_ENV": "development"}
+        self.assertTrue(agent.validate_production_config(development))
+
+        weak = {
+            "APP_ENV": "production",
+            "SECRET_KEY": "short",
+            "JWT_SECRET": "another-short-value",
+        }
+        with self.assertRaises(RuntimeError):
+            agent.validate_production_config(weak)
+
+        same = {
+            "APP_ENV": "production",
+            "SECRET_KEY": "s" * 40,
+            "JWT_SECRET": "s" * 40,
+        }
+        with self.assertRaises(RuntimeError):
+            agent.validate_production_config(same)
+
+        valid = {
+            "APP_ENV": "production",
+            "SECRET_KEY": "s" * 40,
+            "JWT_SECRET": "j" * 40,
+            "JWT_EXPIRATION_HOURS": "720",
+            "ADMIN_SECRET": "a" * 40,
+            "DATABASE_URL": "postgresql://user:password@host:5432/dbname",
+        }
+        self.assertTrue(agent.validate_production_config(valid))
+
+    def test_registration_enforces_stronger_password_without_external_calls(self):
+        payload = {
+            "nom": "Client Test",
+            "email": "password-policy@example.test",
+            "password": "shortpass1",
+            "telephone": "0600000000",
+            "ville": "Paris",
+            "role": "client",
+        }
+        with patch.object(agent, "geocode_ville", return_value=(None, None)), patch.object(
+            agent, "send_confirmation_email", return_value=True
+        ):
+            rejected = self.client.post("/api/artisan/register", json=payload)
+            self.assertEqual(rejected.status_code, 400)
+            payload["password"] = "correct horse"
+            accepted = self.client.post("/api/artisan/register", json=payload)
+
+        self.assertEqual(accepted.status_code, 201)
+
     def create_artisan(
         self,
         email,
@@ -392,6 +446,70 @@ class PublicArtisanApiTests(unittest.TestCase):
         ).get_json()["available"]
         self.assertEqual([item["id"] for item in artisan_leads], [lead_id])
         self.assertEqual(artisan_leads[0]["demande_type"], "generale")
+
+    def test_unpurchased_lead_apis_return_only_allowlisted_preview_fields(self):
+        artisan_id = self.create_artisan("preview-artisan@example.test")
+        client_id = self.create_artisan("preview-client@example.test", role="client")
+        with agent.app.app_context():
+            lead = Lead(
+                client_id=client_id,
+                client_nom="Private Client",
+                client_telephone="0612345678",
+                client_ville="Private City",
+                description="Contact me at private@example.test, address 12 rue Test.",
+                type_travaux="plomberie",
+                statut="disponible",
+                latitude=48.85,
+                longitude=2.35,
+                photos='["client-address-photo.jpg"]',
+                tags='["private note"]',
+                surface_estimee="87 m2",
+                budget_estime=25000,
+            )
+            db.session.add(lead)
+            db.session.commit()
+            lead_id = lead.id
+
+        expected_fields = {
+            "id", "type_travaux", "demande_type", "urgence", "statut", "date_creation",
+            # Tarification dynamique : le prix serveur est public, aucune
+            # donnée personnelle n'est exposée dans le preview.
+            "sector", "project_category", "price_cents", "price_eur",
+            "quality_score", "quality_level", "needs_human_review",
+        }
+        public = self.client.get("/api/leads/available").get_json()["leads"][0]
+        artisan_response = self.client.get(
+            "/api/artisan/leads",
+            headers={"Authorization": "Bearer " + agent.create_token(artisan_id)},
+        ).get_json()
+        private_preview = artisan_response["available"][0]
+        self.assertEqual(public["id"], lead_id)
+        self.assertEqual(set(public), expected_fields)
+        self.assertEqual(set(private_preview), expected_fields | {"distance_km"})
+        self.assertEqual(public["price_eur"], 10)
+        self.assertEqual(public["price_cents"], 1000)
+        for field in (
+            "client_id", "client_ville", "client_nom", "client_telephone",
+            "description", "photos", "tags", "surface_estimee", "budget_estime",
+        ):
+            self.assertNotIn(field, public)
+            self.assertNotIn(field, private_preview)
+
+        own = self.client.get(
+            "/api/client/leads",
+            headers={"Authorization": "Bearer " + agent.create_token(client_id)},
+        )
+        self.assertEqual(own.status_code, 200)
+        self.assertEqual(
+            own.get_json()["leads"][0]["description"],
+            "Contact me at private@example.test, address 12 rue Test.",
+        )
+        self.assertNotIn("client_id", own.get_json()["leads"][0])
+        wrong_role = self.client.get(
+            "/api/client/leads",
+            headers={"Authorization": "Bearer " + agent.create_token(artisan_id)},
+        )
+        self.assertEqual(wrong_role.status_code, 403)
 
     def test_direct_request_feature_gate_and_targeted_purchase_authorization(self):
         target_id = self.create_artisan("target@example.test")
