@@ -3,8 +3,8 @@ services:
     name: agent-btp
     env: python
     buildCommand: pip install -r requirements.txt
-    # 1 worker : le limiteur de requetes est en memoire tant que RATELIMIT_STORAGE_URI
-    # n'est pas configure (Redis), et RUN_SCHEDULER ne doit tourner que dans un processus.
+    # Les limites de requêtes sont partagées via Redis (RATELIMIT_STORAGE_URI).
+    # Les tâches planifiées sont coordonnées par verrous PostgreSQL.
     startCommand: gunicorn agent:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
     envVars:
       - key: FLASK_ENV

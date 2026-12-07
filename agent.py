@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
 
 import requests
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from flask import Flask, g, request, jsonify, redirect
 from flask_cors import CORS
@@ -98,6 +98,20 @@ if DATABASE_URL:
 # RATE LIMITING (protection des routes publiques)
 # ============================================================
 RATE_LIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+if (
+    os.environ.get("FLASK_ENV", "").strip().lower() == "production"
+    and RATE_LIMIT_STORAGE_URI.startswith("memory://")
+):
+    raise RuntimeError(
+        "RATELIMIT_STORAGE_URI must use shared storage in production (for example Redis)."
+    )
+if (
+    os.environ.get("FLASK_ENV", "").strip().lower() == "production"
+    and RATE_LIMIT_STORAGE_URI.startswith("memory://")
+):
+    raise RuntimeError(
+        "RATELIMIT_STORAGE_URI must use shared storage in production (for example Redis)."
+    )
 limiter = Limiter(
     get_remote_address,
     app=app,
@@ -5801,12 +5815,40 @@ def check_relances():
 scheduler = BackgroundScheduler(timezone="UTC")
 
 
+def _run_scheduled_job_once(job_id, lock_key, func, engine_override=None):
+    """Run a job only while this PostgreSQL session owns its shared lock."""
+    with app.app_context():
+        engine = engine_override or db.engine
+        if engine.dialect.name != "postgresql":
+            logger.warning(
+                "Distributed scheduler lock requires PostgreSQL; job %s runs without a distributed lock.",
+                job_id,
+            )
+            return func()
+
+        with engine.connect() as connection:
+            acquired = connection.execute(
+                text("SELECT pg_try_advisory_lock(:lock_key)"),
+                {"lock_key": lock_key},
+            ).scalar()
+            if not acquired:
+                logger.info("Scheduled job %s skipped; another worker owns its lock.", job_id)
+                return None
+            try:
+                return func()
+            finally:
+                connection.execute(
+                    text("SELECT pg_advisory_unlock(:lock_key)"),
+                    {"lock_key": lock_key},
+                )
+
+
 def start_scheduler():
     """Démarre le scheduler une seule fois dans le processus qui le demande."""
     if scheduler.running:
         return
     scheduler.add_job(
-        func=check_relances,
+        func=lambda: _run_scheduled_job_once("relance_job", 68420001, check_relances),
         trigger=IntervalTrigger(hours=1),
         id="relance_job",
         replace_existing=True,
@@ -5814,7 +5856,7 @@ def start_scheduler():
         coalesce=True,
     )
     scheduler.add_job(
-        func=check_monthly_roi_job,
+        func=lambda: _run_scheduled_job_once("roi_monthly_job", 68420002, check_monthly_roi_job),
         trigger=IntervalTrigger(hours=24),
         id="roi_monthly_job",
         replace_existing=True,

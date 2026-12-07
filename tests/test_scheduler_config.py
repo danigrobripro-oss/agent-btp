@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest.mock import MagicMock, Mock
 
 os.environ["DATABASE_URL"] = (
     "sqlite:///file:batiswift_agent_tests_sched?mode=memory&cache=shared&uri=true"
@@ -85,6 +86,68 @@ class SchedulerConfigTests(unittest.TestCase):
             agent.RATE_LIMIT_STORAGE_URI.startswith("memory://"),
             "le repli par défaut du limiteur doit rester memory:// (aucune dépendance Redis imposée)",
         )
+
+    def test_scheduled_jobs_take_and_release_postgresql_advisory_lock(self):
+        connection = MagicMock()
+        connection.execute.side_effect = [
+            MagicMock(scalar=Mock(return_value=True)),
+            MagicMock(),
+        ]
+        engine = MagicMock()
+        engine.dialect.name = "postgresql"
+        engine.connect.return_value.__enter__.return_value = connection
+        job = Mock(return_value="ran")
+
+        result = agent._run_scheduled_job_once(
+            "test_job", 68429999, job, engine_override=engine
+        )
+
+        self.assertEqual(result, "ran")
+        job.assert_called_once_with()
+        self.assertEqual(connection.execute.call_count, 2)
+        self.assertIn(
+            "pg_try_advisory_lock", connection.execute.call_args_list[0].args[0].text
+        )
+        self.assertIn(
+            "pg_advisory_unlock", connection.execute.call_args_list[1].args[0].text
+        )
+
+    def test_scheduled_job_is_skipped_when_another_worker_owns_lock(self):
+        connection = MagicMock()
+        connection.execute.return_value.scalar.return_value = False
+        engine = MagicMock()
+        engine.dialect.name = "postgresql"
+        engine.connect.return_value.__enter__.return_value = connection
+        job = Mock()
+
+        result = agent._run_scheduled_job_once(
+            "test_job", 68429999, job, engine_override=engine
+        )
+
+        self.assertIsNone(result)
+        job.assert_not_called()
+        connection.execute.assert_called_once()
+
+    def test_production_rejects_process_local_rate_limit_storage(self):
+        env = dict(os.environ)
+        env.update(
+            {
+                "FLASK_ENV": "production",
+                "RATELIMIT_STORAGE_URI": "memory://",
+                "DATABASE_URL": "sqlite://",
+                "IS_TEST_MODE": "true",
+            }
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", "import agent"],
+            env=env,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("RATELIMIT_STORAGE_URI must use shared storage", proc.stderr)
 
 
 if __name__ == "__main__":
