@@ -14,6 +14,7 @@ import secrets
 import logging
 import hmac
 import hashlib
+import ipaddress
 import re
 import time
 import unicodedata
@@ -101,7 +102,7 @@ if DATABASE_URL:
 RATE_LIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
 def validate_rate_limit_storage_uri(storage_uri, production=False):
     """Allow process-local storage only in development; production must use Redis."""
-    normalized_uri = (storage_uri or "").strip()
+    normalized_uri = storage_uri.strip() if isinstance(storage_uri, str) else ""
     if not production:
         return normalized_uri
 
@@ -111,17 +112,63 @@ def validate_rate_limit_storage_uri(storage_uri, production=False):
         hostname = parsed_uri.hostname
         port = parsed_uri.port
     except ValueError:
+        parsed_uri = None
         scheme = hostname = None
         port = None
 
+    hostname = hostname or ""
+    normalized_hostname = hostname.rstrip(".").lower()
+    host_is_loopback = False
+    if normalized_hostname:
+        try:
+            address = ipaddress.ip_address(normalized_hostname)
+        except ValueError:
+            # Avoid accepting legacy abbreviated numeric IPv4 forms such as 127.1.
+            if re.fullmatch(r"[0-9.]+", normalized_hostname):
+                normalized_hostname = ""
+            else:
+                labels = normalized_hostname.split(".")
+                valid_dns_name = len(normalized_hostname) <= 253 and all(
+                    1 <= len(label) <= 63
+                    and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                    for label in labels
+                )
+                if not valid_dns_name:
+                    normalized_hostname = ""
+        else:
+            host_is_loopback = address.is_loopback or (
+                isinstance(address, ipaddress.IPv6Address)
+                and address.ipv4_mapped is not None
+                and address.ipv4_mapped.is_loopback
+            )
+
+    local_hostname = (
+        normalized_hostname in {
+            "localhost",
+            "localhost.localdomain",
+            "localhost6",
+            "localhost6.localdomain6",
+        }
+        or normalized_hostname.endswith(".localhost")
+    )
+
     if (
-        scheme not in {"redis", "rediss"}
-        or not hostname
-        or hostname.lower() in {"localhost", "localhost.localdomain", "127.0.0.1", "::1"}
+        not normalized_uri
+        or any(character.isspace() for character in normalized_uri)
+        or parsed_uri is None
+        or scheme not in {"redis", "rediss"}
+        or not normalized_hostname
+        or host_is_loopback
+        or local_hostname
         or (port is not None and not 1 <= port <= 65535)
+        or "#" in normalized_uri
+        or (
+            parsed_uri.path not in {"", "/"}
+            and not re.fullmatch(r"/[0-9]+", parsed_uri.path)
+        )
     ):
         raise RuntimeError(
-            "Production RATELIMIT_STORAGE_URI must be a valid shared Redis URL (redis:// or rediss://)."
+            "Production RATELIMIT_STORAGE_URI must be a well-formed Redis URL (redis:// or rediss://)."
         )
     return normalized_uri
 

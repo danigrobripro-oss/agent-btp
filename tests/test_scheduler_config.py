@@ -8,7 +8,10 @@ import os
 import subprocess
 import sys
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
+
+from flask import Flask
+from flask_limiter import Limiter
 
 os.environ["DATABASE_URL"] = (
     "sqlite:///file:batiswift_agent_tests_sched?mode=memory&cache=shared&uri=true"
@@ -94,9 +97,10 @@ class SchedulerConfigTests(unittest.TestCase):
         self.assertFalse(agent.limiter._in_memory_fallback_enabled)
         self.assertFalse(agent.limiter._swallow_errors)
 
-    def test_production_accepts_only_shared_redis_urls(self):
+    def test_production_accepts_well_formed_redis_urls(self):
         for uri in (
             "redis://cache.internal:6379",
+            "redis://cache.example.net:6379/0",
             "rediss://cache.example:6379/0",
             "REDIS://cache.internal:6379",
         ):
@@ -110,14 +114,73 @@ class SchedulerConfigTests(unittest.TestCase):
             "memory://cache.internal",
             "https://cache.internal",
             "redis://",
+            "redis://cache.internal/path-not-a-database",
+            "redis://cache.internal/#fragment",
+            "redis://cache.internal/#",
+            "redis://cache internal:6379",
+            "redis://127.1:6379",
             "redis://localhost:6379",
+            "redis://LOCALHOST.:6379",
+            "redis://api.localhost:6379",
+            "redis://localhost.localdomain:6379",
             "redis://127.0.0.1:6379",
+            "redis://127.0.0.2:6379",
+            "redis://127.42.8.9:6379",
+            "redis://[::1]:6379",
+            "redis://[0:0:0:0:0:0:0:1]:6379",
+            "redis://[::ffff:127.0.0.1]:6379",
+            "redis://[::ffff:127.0.0.2]:6379",
             "redis://cache.internal:99999",
             "",
         ):
             with self.subTest(uri=uri):
                 with self.assertRaises(RuntimeError):
                     agent.validate_rate_limit_storage_uri(uri, production=True)
+
+    def test_production_backend_error_fails_http_request_without_fallback(self):
+        production_uri = agent.validate_rate_limit_storage_uri(
+            "redis://rate-limit.example:6379/0", production=True
+        )
+        app = Flask(__name__)
+        fake_storage = MagicMock(spec=type(agent.limiter._storage))
+
+        # Substitute only the storage factory: the limiter receives a Redis URI
+        # and production failure policy, while the fake backend is deterministic.
+        with patch(
+            "flask_limiter.extension.storage_from_string", return_value=fake_storage
+        ):
+            limiter = Limiter(
+                lambda: "test-client",
+                app=app,
+                default_limits=["1 per minute"],
+                storage_uri=production_uri,
+                strategy="fixed-window",
+                in_memory_fallback_enabled=False,
+                swallow_errors=False,
+            )
+
+        def protected_route():
+            return "request continued without backend", 200
+
+        app.add_url_rule(
+            "/limited-test",
+            endpoint="limited_test",
+            view_func=limiter.limit("1 per minute")(protected_route),
+        )
+
+        with patch.object(
+            fake_storage, "incr", side_effect=ConnectionError("simulated backend outage")
+        ) as backend_incr:
+            response = app.test_client().get("/limited-test")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn(
+            "request continued without backend", response.get_data(as_text=True)
+        )
+        backend_incr.assert_called_once()
+        self.assertFalse(limiter._in_memory_fallback_enabled)
+        self.assertFalse(limiter._swallow_errors)
+        self.assertIsNone(limiter._fallback_limiter)
 
     def test_scheduled_jobs_take_and_release_postgresql_advisory_lock(self):
         connection = MagicMock()
@@ -179,7 +242,7 @@ class SchedulerConfigTests(unittest.TestCase):
             timeout=30,
         )
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("valid shared Redis URL", proc.stderr)
+        self.assertIn("well-formed Redis URL", proc.stderr)
 
 
 if __name__ == "__main__":
