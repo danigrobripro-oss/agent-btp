@@ -87,6 +87,38 @@ class SchedulerConfigTests(unittest.TestCase):
             "le repli par défaut du limiteur doit rester memory:// (aucune dépendance Redis imposée)",
         )
 
+        self.assertEqual(
+            agent.validate_rate_limit_storage_uri("memory://", production=False),
+            "memory://",
+        )
+        self.assertFalse(agent.limiter._in_memory_fallback_enabled)
+        self.assertFalse(agent.limiter._swallow_errors)
+
+    def test_production_accepts_only_shared_redis_urls(self):
+        for uri in (
+            "redis://cache.internal:6379",
+            "rediss://cache.example:6379/0",
+            "REDIS://cache.internal:6379",
+        ):
+            self.assertEqual(
+                agent.validate_rate_limit_storage_uri(uri, production=True), uri
+            )
+
+        for uri in (
+            "memory://",
+            "MEMORY://",
+            "memory://cache.internal",
+            "https://cache.internal",
+            "redis://",
+            "redis://localhost:6379",
+            "redis://127.0.0.1:6379",
+            "redis://cache.internal:99999",
+            "",
+        ):
+            with self.subTest(uri=uri):
+                with self.assertRaises(RuntimeError):
+                    agent.validate_rate_limit_storage_uri(uri, production=True)
+
     def test_scheduled_jobs_take_and_release_postgresql_advisory_lock(self):
         connection = MagicMock()
         connection.execute.side_effect = [
@@ -147,7 +179,7 @@ class SchedulerConfigTests(unittest.TestCase):
             timeout=30,
         )
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("RATELIMIT_STORAGE_URI must use shared storage", proc.stderr)
+        self.assertIn("valid shared Redis URL", proc.stderr)
 
 
 if __name__ == "__main__":

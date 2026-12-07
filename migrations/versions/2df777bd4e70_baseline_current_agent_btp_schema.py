@@ -1,7 +1,7 @@
 """baseline current Agent BTP schema
 
 Revision ID: 2df777bd4e70
-Revises: 
+Revises: <base>
 Create Date: 2026-12-07 03:30:41.434821
 """
 from alembic import op

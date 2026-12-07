@@ -20,6 +20,7 @@ import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
+from urllib.parse import urlsplit
 
 import requests
 from sqlalchemy import and_, case, func, or_, text
@@ -98,26 +99,45 @@ if DATABASE_URL:
 # RATE LIMITING (protection des routes publiques)
 # ============================================================
 RATE_LIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
-if (
-    os.environ.get("FLASK_ENV", "").strip().lower() == "production"
-    and RATE_LIMIT_STORAGE_URI.startswith("memory://")
-):
-    raise RuntimeError(
-        "RATELIMIT_STORAGE_URI must use shared storage in production (for example Redis)."
-    )
-if (
-    os.environ.get("FLASK_ENV", "").strip().lower() == "production"
-    and RATE_LIMIT_STORAGE_URI.startswith("memory://")
-):
-    raise RuntimeError(
-        "RATELIMIT_STORAGE_URI must use shared storage in production (for example Redis)."
-    )
+def validate_rate_limit_storage_uri(storage_uri, production=False):
+    """Allow process-local storage only in development; production must use Redis."""
+    normalized_uri = (storage_uri or "").strip()
+    if not production:
+        return normalized_uri
+
+    try:
+        parsed_uri = urlsplit(normalized_uri)
+        scheme = parsed_uri.scheme.lower()
+        hostname = parsed_uri.hostname
+        port = parsed_uri.port
+    except ValueError:
+        scheme = hostname = None
+        port = None
+
+    if (
+        scheme not in {"redis", "rediss"}
+        or not hostname
+        or hostname.lower() in {"localhost", "localhost.localdomain", "127.0.0.1", "::1"}
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise RuntimeError(
+            "Production RATELIMIT_STORAGE_URI must be a valid shared Redis URL (redis:// or rediss://)."
+        )
+    return normalized_uri
+
+
+RATE_LIMIT_STORAGE_URI = validate_rate_limit_storage_uri(
+    RATE_LIMIT_STORAGE_URI,
+    production=os.environ.get("FLASK_ENV", "").strip().lower() == "production",
+)
 limiter = Limiter(
     get_remote_address,
     app=app,
     default_limits=["200 per day", "50 per hour"],
     storage_uri=RATE_LIMIT_STORAGE_URI,
     strategy="fixed-window",
+    in_memory_fallback_enabled=False,
+    swallow_errors=False,
 )
 if RATE_LIMIT_STORAGE_URI.startswith("memory://"):
     logger.warning(
