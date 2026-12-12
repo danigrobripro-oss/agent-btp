@@ -8,6 +8,10 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest.mock import MagicMock, Mock, patch
+
+from flask import Flask
+from flask_limiter import Limiter
 
 os.environ["DATABASE_URL"] = (
     "sqlite:///file:batiswift_agent_tests_sched?mode=memory&cache=shared&uri=true"
@@ -85,6 +89,160 @@ class SchedulerConfigTests(unittest.TestCase):
             agent.RATE_LIMIT_STORAGE_URI.startswith("memory://"),
             "le repli par défaut du limiteur doit rester memory:// (aucune dépendance Redis imposée)",
         )
+
+        self.assertEqual(
+            agent.validate_rate_limit_storage_uri("memory://", production=False),
+            "memory://",
+        )
+        self.assertFalse(agent.limiter._in_memory_fallback_enabled)
+        self.assertFalse(agent.limiter._swallow_errors)
+
+    def test_production_accepts_well_formed_redis_urls(self):
+        for uri in (
+            "redis://cache.internal:6379",
+            "redis://cache.example.net:6379/0",
+            "rediss://cache.example:6379/0",
+            "REDIS://cache.internal:6379",
+        ):
+            self.assertEqual(
+                agent.validate_rate_limit_storage_uri(uri, production=True), uri
+            )
+
+        for uri in (
+            "memory://",
+            "MEMORY://",
+            "memory://cache.internal",
+            "https://cache.internal",
+            "redis://",
+            "redis://cache.internal/path-not-a-database",
+            "redis://cache.internal/#fragment",
+            "redis://cache.internal/#",
+            "redis://cache internal:6379",
+            "redis://127.1:6379",
+            "redis://localhost:6379",
+            "redis://LOCALHOST.:6379",
+            "redis://api.localhost:6379",
+            "redis://localhost.localdomain:6379",
+            "redis://127.0.0.1:6379",
+            "redis://127.0.0.2:6379",
+            "redis://127.42.8.9:6379",
+            "redis://[::1]:6379",
+            "redis://[0:0:0:0:0:0:0:1]:6379",
+            "redis://[::ffff:127.0.0.1]:6379",
+            "redis://[::ffff:127.0.0.2]:6379",
+            "redis://cache.internal:99999",
+            "",
+        ):
+            with self.subTest(uri=uri):
+                with self.assertRaises(RuntimeError):
+                    agent.validate_rate_limit_storage_uri(uri, production=True)
+
+    def test_production_backend_error_fails_http_request_without_fallback(self):
+        production_uri = agent.validate_rate_limit_storage_uri(
+            "redis://rate-limit.example:6379/0", production=True
+        )
+        app = Flask(__name__)
+        fake_storage = MagicMock(spec=type(agent.limiter._storage))
+
+        # Substitute only the storage factory: the limiter receives a Redis URI
+        # and production failure policy, while the fake backend is deterministic.
+        with patch(
+            "flask_limiter.extension.storage_from_string", return_value=fake_storage
+        ):
+            limiter = Limiter(
+                lambda: "test-client",
+                app=app,
+                default_limits=["1 per minute"],
+                storage_uri=production_uri,
+                strategy="fixed-window",
+                in_memory_fallback_enabled=False,
+                swallow_errors=False,
+            )
+
+        def protected_route():
+            return "request continued without backend", 200
+
+        app.add_url_rule(
+            "/limited-test",
+            endpoint="limited_test",
+            view_func=limiter.limit("1 per minute")(protected_route),
+        )
+
+        with patch.object(
+            fake_storage, "incr", side_effect=ConnectionError("simulated backend outage")
+        ) as backend_incr:
+            response = app.test_client().get("/limited-test")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn(
+            "request continued without backend", response.get_data(as_text=True)
+        )
+        backend_incr.assert_called_once()
+        self.assertFalse(limiter._in_memory_fallback_enabled)
+        self.assertFalse(limiter._swallow_errors)
+        self.assertIsNone(limiter._fallback_limiter)
+
+    def test_scheduled_jobs_take_and_release_postgresql_advisory_lock(self):
+        connection = MagicMock()
+        connection.execute.side_effect = [
+            MagicMock(scalar=Mock(return_value=True)),
+            MagicMock(),
+        ]
+        engine = MagicMock()
+        engine.dialect.name = "postgresql"
+        engine.connect.return_value.__enter__.return_value = connection
+        job = Mock(return_value="ran")
+
+        result = agent._run_scheduled_job_once(
+            "test_job", 68429999, job, engine_override=engine
+        )
+
+        self.assertEqual(result, "ran")
+        job.assert_called_once_with()
+        self.assertEqual(connection.execute.call_count, 2)
+        self.assertIn(
+            "pg_try_advisory_lock", connection.execute.call_args_list[0].args[0].text
+        )
+        self.assertIn(
+            "pg_advisory_unlock", connection.execute.call_args_list[1].args[0].text
+        )
+
+    def test_scheduled_job_is_skipped_when_another_worker_owns_lock(self):
+        connection = MagicMock()
+        connection.execute.return_value.scalar.return_value = False
+        engine = MagicMock()
+        engine.dialect.name = "postgresql"
+        engine.connect.return_value.__enter__.return_value = connection
+        job = Mock()
+
+        result = agent._run_scheduled_job_once(
+            "test_job", 68429999, job, engine_override=engine
+        )
+
+        self.assertIsNone(result)
+        job.assert_not_called()
+        connection.execute.assert_called_once()
+
+    def test_production_rejects_process_local_rate_limit_storage(self):
+        env = dict(os.environ)
+        env.update(
+            {
+                "FLASK_ENV": "production",
+                "RATELIMIT_STORAGE_URI": "memory://",
+                "DATABASE_URL": "sqlite://",
+                "IS_TEST_MODE": "true",
+            }
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", "import agent"],
+            env=env,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("well-formed Redis URL", proc.stderr)
 
 
 if __name__ == "__main__":

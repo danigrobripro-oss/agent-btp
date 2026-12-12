@@ -14,15 +14,17 @@ import secrets
 import logging
 import hmac
 import hashlib
+import ipaddress
 import re
 import time
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
+from urllib.parse import urlsplit
 
 import requests
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from flask import Flask, g, request, jsonify, redirect
 from flask_cors import CORS
@@ -98,12 +100,91 @@ if DATABASE_URL:
 # RATE LIMITING (protection des routes publiques)
 # ============================================================
 RATE_LIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+def validate_rate_limit_storage_uri(storage_uri, production=False):
+    """Allow process-local storage only in development; production must use Redis."""
+    normalized_uri = storage_uri.strip() if isinstance(storage_uri, str) else ""
+    if not production:
+        return normalized_uri
+
+    try:
+        parsed_uri = urlsplit(normalized_uri)
+        scheme = parsed_uri.scheme.lower()
+        hostname = parsed_uri.hostname
+        port = parsed_uri.port
+    except ValueError:
+        parsed_uri = None
+        scheme = hostname = None
+        port = None
+
+    hostname = hostname or ""
+    normalized_hostname = hostname.rstrip(".").lower()
+    host_is_loopback = False
+    if normalized_hostname:
+        try:
+            address = ipaddress.ip_address(normalized_hostname)
+        except ValueError:
+            # Avoid accepting legacy abbreviated numeric IPv4 forms such as 127.1.
+            if re.fullmatch(r"[0-9.]+", normalized_hostname):
+                normalized_hostname = ""
+            else:
+                labels = normalized_hostname.split(".")
+                valid_dns_name = len(normalized_hostname) <= 253 and all(
+                    1 <= len(label) <= 63
+                    and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                    for label in labels
+                )
+                if not valid_dns_name:
+                    normalized_hostname = ""
+        else:
+            host_is_loopback = address.is_loopback or (
+                isinstance(address, ipaddress.IPv6Address)
+                and address.ipv4_mapped is not None
+                and address.ipv4_mapped.is_loopback
+            )
+
+    local_hostname = (
+        normalized_hostname in {
+            "localhost",
+            "localhost.localdomain",
+            "localhost6",
+            "localhost6.localdomain6",
+        }
+        or normalized_hostname.endswith(".localhost")
+    )
+
+    if (
+        not normalized_uri
+        or any(character.isspace() for character in normalized_uri)
+        or parsed_uri is None
+        or scheme not in {"redis", "rediss"}
+        or not normalized_hostname
+        or host_is_loopback
+        or local_hostname
+        or (port is not None and not 1 <= port <= 65535)
+        or "#" in normalized_uri
+        or (
+            parsed_uri.path not in {"", "/"}
+            and not re.fullmatch(r"/[0-9]+", parsed_uri.path)
+        )
+    ):
+        raise RuntimeError(
+            "Production RATELIMIT_STORAGE_URI must be a well-formed Redis URL (redis:// or rediss://)."
+        )
+    return normalized_uri
+
+
+RATE_LIMIT_STORAGE_URI = validate_rate_limit_storage_uri(
+    RATE_LIMIT_STORAGE_URI,
+    production=os.environ.get("FLASK_ENV", "").strip().lower() == "production",
+)
 limiter = Limiter(
     get_remote_address,
     app=app,
     default_limits=["200 per day", "50 per hour"],
     storage_uri=RATE_LIMIT_STORAGE_URI,
     strategy="fixed-window",
+    in_memory_fallback_enabled=False,
+    swallow_errors=False,
 )
 if RATE_LIMIT_STORAGE_URI.startswith("memory://"):
     logger.warning(
@@ -5801,12 +5882,40 @@ def check_relances():
 scheduler = BackgroundScheduler(timezone="UTC")
 
 
+def _run_scheduled_job_once(job_id, lock_key, func, engine_override=None):
+    """Run a job only while this PostgreSQL session owns its shared lock."""
+    with app.app_context():
+        engine = engine_override or db.engine
+        if engine.dialect.name != "postgresql":
+            logger.warning(
+                "Distributed scheduler lock requires PostgreSQL; job %s runs without a distributed lock.",
+                job_id,
+            )
+            return func()
+
+        with engine.connect() as connection:
+            acquired = connection.execute(
+                text("SELECT pg_try_advisory_lock(:lock_key)"),
+                {"lock_key": lock_key},
+            ).scalar()
+            if not acquired:
+                logger.info("Scheduled job %s skipped; another worker owns its lock.", job_id)
+                return None
+            try:
+                return func()
+            finally:
+                connection.execute(
+                    text("SELECT pg_advisory_unlock(:lock_key)"),
+                    {"lock_key": lock_key},
+                )
+
+
 def start_scheduler():
     """Démarre le scheduler une seule fois dans le processus qui le demande."""
     if scheduler.running:
         return
     scheduler.add_job(
-        func=check_relances,
+        func=lambda: _run_scheduled_job_once("relance_job", 68420001, check_relances),
         trigger=IntervalTrigger(hours=1),
         id="relance_job",
         replace_existing=True,
@@ -5814,7 +5923,7 @@ def start_scheduler():
         coalesce=True,
     )
     scheduler.add_job(
-        func=check_monthly_roi_job,
+        func=lambda: _run_scheduled_job_once("roi_monthly_job", 68420002, check_monthly_roi_job),
         trigger=IntervalTrigger(hours=24),
         id="roi_monthly_job",
         replace_existing=True,
