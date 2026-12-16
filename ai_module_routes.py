@@ -161,11 +161,13 @@ def register_module_routes(bp, require_artisan_func, require_ai_module, services
         raise RuntimeError("Les routes métier IA sont déjà enregistrées sur ce blueprint.")
 
     services = services or {}
+    user_rate_limit = services.get("user_rate_limit", lambda _limit: lambda view: view)
 
     def add(rule, endpoint, methods, module_id, view):
         guarded = require_ai_module(module_id)(view)
         authenticated = require_artisan_func(guarded)
-        bp.add_url_rule(rule, endpoint=endpoint, view_func=authenticated, methods=methods)
+        limited = user_rate_limit("30 per hour")(authenticated)
+        bp.add_url_rule(rule, endpoint=endpoint, view_func=limited, methods=methods)
 
     # Qualification & Analyse Devis
     def qualification_list():
