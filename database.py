@@ -1029,3 +1029,37 @@ def init_db(app):
                     f"{table_name} : {table_error}"
                 )
         print("[OK] Base de donnees initialisee et schema verifie.")
+
+
+class SchedulerJobState(db.Model):
+    """Last completed UTC slot for each distributed background job."""
+
+    __tablename__ = "scheduler_job_states"
+
+    job_name = db.Column(db.String(80), primary_key=True)
+    last_successful_slot = db.Column(db.String(32), nullable=True)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class SchedulerJobDelivery(db.Model):
+    """Deduplication ledger for scheduler-triggered external deliveries."""
+
+    __tablename__ = "scheduler_job_deliveries"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "job_name",
+            "recipient_id",
+            "period_key",
+            name="uq_scheduler_delivery_job_recipient_period",
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    job_name = db.Column(db.String(80), nullable=False)
+    recipient_id = db.Column(db.Integer, nullable=False)
+    period_key = db.Column(db.String(32), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="sending")
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(
+        db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
+    )

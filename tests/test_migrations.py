@@ -30,7 +30,14 @@ def test_fresh_database_migrates_and_keeps_existing_rows():
                 text("SELECT name FROM sqlite_master WHERE type='table'")
             ).scalars()
         )
-        assert {"artisans", "leads", "pro_agent_tasks", "ai_usage_events"} <= tables
+        assert {
+            "artisans",
+            "leads",
+            "pro_agent_tasks",
+            "ai_usage_events",
+            "scheduler_job_states",
+            "scheduler_job_deliveries",
+        } <= tables
         connection.execute(
             text(
                 "INSERT INTO artisans (nom, email, password_hash, telephone, ville) "
