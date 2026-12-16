@@ -17,6 +17,7 @@ import hashlib
 import ipaddress
 import re
 import time
+import threading
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -37,7 +38,7 @@ import stripe
 import jwt
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.interval import IntervalTrigger
+from apscheduler.triggers.cron import CronTrigger
 
 from database import (
     db,
@@ -3200,16 +3201,133 @@ def send_monthly_roi_reports():
                 </ul>
                 <p><em>Chiffre d'affaires estimé à partir des budgets déclarés lors de la qualification, pas un montant facturé encaissé.</em></p>
                 """
-                send_brevo_email(artisan.email, "📊 Votre rapport ROI mensuel BâtiSwift", html_content)
-                logger.info("Rapport ROI mensuel envoyé à %s", artisan.email)
+                sent = send_roi_report_once(
+                    artisan.id,
+                    artisan.email,
+                    "📊 Votre rapport ROI mensuel BâtiSwift",
+                    html_content,
+                    last_month_start.strftime("%Y-%m"),
+                )
+                if sent:
+                    logger.info("Rapport ROI mensuel envoyé à %s", artisan.email)
             except Exception as exc:
                 logger.exception("Erreur envoi rapport ROI pour artisan %s: %s", artisan.id, exc)
+
+
+def send_roi_report_once(recipient_id, email, subject, html_content, period_key):
+    """Record an ROI delivery before sending to avoid duplicate emails."""
+    from database import SchedulerJobDelivery
+
+    delivery = SchedulerJobDelivery(
+        job_name="roi_monthly_email",
+        recipient_id=recipient_id,
+        period_key=period_key,
+        status="sending",
+    )
+    db.session.add(delivery)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return False
+
+    try:
+        sent = send_brevo_email(email, subject, html_content)
+        delivery.status = "sent" if sent else "failed"
+        delivery.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.session.commit()
+        return bool(sent)
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "ROI delivery result is uncertain for artisan %s and period %s",
+            recipient_id,
+            period_key,
+        )
+        return False
 
 
 def check_monthly_roi_job():
     """Job planifié : n'envoie réellement les rapports que le 1er jour du mois."""
     if datetime.now(timezone.utc).day == 1:
         send_monthly_roi_reports()
+
+
+_scheduler_local_locks = {}
+_scheduler_locks_guard = threading.Lock()
+
+
+def _scheduler_lock_key(job_name):
+    """Return a stable signed 64-bit key for PostgreSQL advisory locks."""
+    digest = hashlib.blake2b(job_name.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="big", signed=True)
+
+
+def run_scheduled_job(job_name, slot, job):
+    """Run each UTC slot once across workers; failed slots remain retryable."""
+    from database import SchedulerJobState
+
+    with app.app_context():
+        connection = db.engine.connect()
+        lock_key = _scheduler_lock_key(job_name)
+        local_lock = None
+        locked = False
+        try:
+            if db.engine.dialect.name == "postgresql":
+                locked = bool(connection.execute(
+                    text("SELECT pg_try_advisory_lock(:lock_key)"),
+                    {"lock_key": lock_key},
+                ).scalar())
+                if not locked:
+                    return False
+            else:
+                with _scheduler_locks_guard:
+                    local_lock = _scheduler_local_locks.setdefault(
+                        job_name, threading.Lock()
+                    )
+                locked = local_lock.acquire(blocking=False)
+                if not locked:
+                    return False
+
+            state = db.session.get(SchedulerJobState, job_name)
+            if state and state.last_successful_slot == slot:
+                return False
+
+            job()
+            if state is None:
+                state = SchedulerJobState(job_name=job_name)
+                db.session.add(state)
+            state.last_successful_slot = slot
+            state.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.session.commit()
+            return True
+        except Exception:
+            db.session.rollback()
+            logger.exception("Scheduled job %s failed for slot %s", job_name, slot)
+            return False
+        finally:
+            if db.engine.dialect.name == "postgresql" and locked:
+                try:
+                    connection.execute(
+                        text("SELECT pg_advisory_unlock(:lock_key)"),
+                        {"lock_key": lock_key},
+                    )
+                finally:
+                    connection.close()
+            else:
+                connection.close()
+                if local_lock and locked:
+                    local_lock.release()
+
+
+def _run_relance_slot():
+    slot = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
+    return run_scheduled_job("relance_job", slot, check_relances)
+
+
+def _run_roi_slot():
+    slot = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return run_scheduled_job("roi_monthly_job", slot, check_monthly_roi_job)
 
 # ============================================================
 # FAQ
@@ -5915,16 +6033,16 @@ def start_scheduler():
     if scheduler.running:
         return
     scheduler.add_job(
-        func=lambda: _run_scheduled_job_once("relance_job", 68420001, check_relances),
-        trigger=IntervalTrigger(hours=1),
+        func=_run_relance_slot,
+        trigger=CronTrigger(minute=5),
         id="relance_job",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
     )
     scheduler.add_job(
-        func=lambda: _run_scheduled_job_once("roi_monthly_job", 68420002, check_monthly_roi_job),
-        trigger=IntervalTrigger(hours=24),
+        func=_run_roi_slot,
+        trigger=CronTrigger(hour=0, minute=15),
         id="roi_monthly_job",
         replace_existing=True,
         max_instances=1,
