@@ -801,7 +801,7 @@ class ProRoutesTests(unittest.TestCase):
             def generate(self, _parts, _want_json):
                 raise RuntimeError("simulated provider outage")
 
-        with patch("ai_services._get_providers", return_value=(FailingProvider(),)):
+        with patch("ai_services.create_providers", return_value=(FailingProvider(),)):
             response = self.client.post(
                 "/api/pro/v1/chat",
                 headers=self.headers(self.pro_id),
@@ -815,7 +815,34 @@ class ProRoutesTests(unittest.TestCase):
             self.assertEqual(event.error_type, "RuntimeError")
             self.assertIsNone(event.total_tokens)
 
+    def test_pro_chat_ne_replie_pas_sur_un_autre_fournisseur_quand_cloudflare_echoue(self):
+        """Contrat Pro : fournisseur unique Cloudflare, aucun repli Gemini."""
+        class FailingCloudflare:
+            provider = "cloudflare"
+            model = "test-model"
+
+            def generate(self, _parts, _want_json):
+                raise RuntimeError("simulated cloudflare outage")
+
+        with patch("ai_services.create_providers", return_value=(FailingCloudflare(),)):
+            response = self.client.post(
+                "/api/pro/v1/chat",
+                headers=self.headers(self.pro_id),
+                json={"message": "Test absence de repli Pro"},
+            )
+        self.assertEqual(response.status_code, 503)
+        with agent.app.app_context():
+            events = AIUsageEvent.query.filter_by(artisan_id=self.pro_id).all()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].provider, "cloudflare")
+            self.assertEqual(events[0].status, "failed")
+
     def test_provider_chain_falls_back_from_invalid_output_and_records_attempts(self):
+        """La chaîne par défaut (classique) replie sur le fournisseur suivant.
+
+        L'agent Pro, lui, est contraint à Cloudflare sans repli (voir
+        test_failed_ai_provider_calls_are_logged_without_invented_token_counts).
+        """
         class InvalidResponseProvider:
             provider = "gemini"
             model = "first-model"
@@ -859,16 +886,12 @@ class ProRoutesTests(unittest.TestCase):
                 SecondaryProvider(),
             ),
         ):
-            response = self.client.post(
-                "/api/pro/v1/chat",
-                headers=self.headers(self.pro_id),
-                json={"message": "Vérifier le repli"},
-            )
+            result = agent.run_json("Vérifier le repli")
 
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(result, {"action": "respond", "reply": "Réponse de secours"})
         with agent.app.app_context():
             events = (
-                AIUsageEvent.query.filter_by(artisan_id=self.pro_id)
+                AIUsageEvent.query.filter_by(task="background")
                 .order_by(AIUsageEvent.id)
                 .all()
             )
@@ -975,7 +998,7 @@ class ProRoutesTests(unittest.TestCase):
                 )
 
         fake_provider = FakeProvider()
-        with patch("ai_services._get_providers", return_value=(fake_provider,)), patch(
+        with patch("ai_services.create_providers", return_value=(fake_provider,)), patch(
             "pro_routes.run_json",
             side_effect=AssertionError("synthesis must not call the planner"),
         ):

@@ -2018,7 +2018,7 @@ def register_pro_routes(
                 + json.dumps(synthesis_results, ensure_ascii=False)
             )
             try:
-                synthesized = run_text(synthesis_prompt)
+                synthesized = run_text(synthesis_prompt, provider="cloudflare")
             except AIUnavailable as exc:
                 return jsonify({"error": str(exc), "action": "unavailable"}), 503
             if not isinstance(synthesized, str) or not synthesized.strip():
@@ -2136,7 +2136,7 @@ def register_pro_routes(
         if not check_quota(request.artisan_id):
             return jsonify({"error": "Quota horaire des requêtes IA atteinte."}), 429
         try:
-            plan = run_json(prompt)
+            plan = run_json(prompt, provider="cloudflare")
         except AIUnavailable as exc:
             return jsonify({"error": str(exc), "action": "unavailable"}), 503
 
@@ -2245,7 +2245,7 @@ def register_pro_routes(
                     + json.dumps(context, ensure_ascii=False)
                 )
                 try:
-                    synthesis = run_json(context_prompt)
+                    synthesis = run_json(context_prompt, provider="cloudflare")
                 except AIUnavailable as exc:
                     return jsonify({"error": str(exc), "action": "unavailable"}), 503
                 if (
