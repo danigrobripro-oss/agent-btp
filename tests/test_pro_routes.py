@@ -745,7 +745,9 @@ class ProRoutesTests(unittest.TestCase):
 
     def test_ai_provider_usage_is_persisted_and_exposed_to_admin_without_cost_guessing(self):
         class FakeProvider:
-            provider = "gemini"
+            # L'agent central Pro est routé vers Cloudflare depuis la PR #10 :
+            # _call_single(parts, want_json, "cloudflare") est le chemin réel.
+            provider = "cloudflare"
             model = "test-model"
 
             def generate(self, _parts, _want_json):
@@ -758,7 +760,7 @@ class ProRoutesTests(unittest.TestCase):
                     total_tokens=19,
                 )
 
-        with patch("ai_services._get_providers", return_value=(FakeProvider(),)):
+        with patch("ai_services.create_providers", return_value=[FakeProvider()]):
             response = self.client.post(
                 "/api/pro/v1/chat",
                 headers=self.headers(self.pro_id),
@@ -773,7 +775,7 @@ class ProRoutesTests(unittest.TestCase):
             )
 
         self.assertEqual(admin_response.status_code, 200)
-        usage = admin_response.json["providers"]["gemini"]
+        usage = admin_response.json["providers"]["cloudflare"]
         self.assertEqual(usage["calls"], 1)
         self.assertEqual(usage["input_tokens"], 12)
         self.assertEqual(usage["output_tokens"], 7)
