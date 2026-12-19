@@ -8,7 +8,13 @@ import hashlib
 from datetime import datetime, timedelta
 
 from ai_utils import extract_json
-from ai_providers import ProviderNotConfigured, create_providers
+from ai_providers import (
+    ProviderAuthError,
+    ProviderNotConfigured,
+    ProviderQuotaError,
+    ProviderUnavailableError,
+    create_providers,
+)
 
 logger = logging.getLogger("batiswift.ai")
 
@@ -111,7 +117,70 @@ def check_quota(artisan_id):
         return False
 
 
-def _call(parts, want_json):
+def _call_single(parts, want_json, provider_name):
+    """Appel contraint à UN fournisseur (ex. Cloudflare pour l'agent Pro).
+
+    Aucun repli sur un autre fournisseur : la répartition classique/Pro est
+    respectée. Les messages d'erreur sont sûrs à afficher (aucun secret).
+    """
+    try:
+        provider = create_providers([provider_name])[0]
+    except ProviderNotConfigured as exc:
+        _record_usage(provider_name, "unknown", "failed", error_type=type(exc).__name__)
+        raise AIUnavailable(str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Initialisation du fournisseur IA %s impossible.", provider_name)
+        _record_usage(provider_name, "unknown", "failed", error_type=type(exc).__name__)
+        raise AIUnavailable("Le service IA est indisponible.") from exc
+
+    try:
+        response = provider.generate(parts, want_json)
+    except (ProviderAuthError, ProviderQuotaError, ProviderUnavailableError) as exc:
+        _record_usage(
+            provider.provider, provider.model, "failed", error_type=type(exc).__name__
+        )
+        raise AIUnavailable(str(exc)) from exc
+    except Exception as exc:
+        logger.warning(
+            "Appel IA en échec (%s): %s", provider.provider, type(exc).__name__
+        )
+        _record_usage(
+            provider.provider, provider.model, "failed", error_type=type(exc).__name__
+        )
+        raise AIUnavailable(
+            "Le service IA est temporairement indisponible. Réessayez."
+        ) from exc
+
+    text = response.text.strip()
+    if not text or (want_json and extract_json(text) is None):
+        error_type = "EmptyResponse" if not text else "InvalidStructuredResponse"
+        logger.warning("Réponse IA inexploitable (%s).", provider.provider)
+        _record_usage(
+            response.provider,
+            response.model,
+            "failed",
+            response.input_tokens,
+            response.output_tokens,
+            response.total_tokens,
+            error_type=error_type,
+        )
+        raise AIUnavailable(
+            "La réponse de l'IA n'était pas exploitable. Réessayez ou reformulez."
+        )
+    _record_usage(
+        response.provider,
+        response.model,
+        "succeeded",
+        response.input_tokens,
+        response.output_tokens,
+        response.total_tokens,
+    )
+    return text
+
+
+def _call(parts, want_json, provider=None):
+    if provider is not None:
+        return _call_single(parts, want_json, provider)
     try:
         providers = _get_providers()
     except ProviderNotConfigured as exc:
@@ -176,18 +245,22 @@ def _call(parts, want_json):
     ) from last_error
 
 
-def run_json(prompt, files=()):
-    """files : [(mime, bytes)]. Retourne un dict ou lève AIUnavailable si la réponse n'est pas un JSON exploitable."""
+def run_json(prompt, files=(), provider=None):
+    """files : [(mime, bytes)]. Retourne un dict ou lève AIUnavailable si la réponse n'est pas un JSON exploitable.
+
+    provider : nom de fournisseur contraint (ex. "cloudflare" pour l'agent Pro) ;
+    None conserve la chaîne de fournisseurs configurée (comportement par défaut).
+    """
     parts = [prompt] + [{"mime_type": m, "data": b} for m, b in files]
-    obj = extract_json(_call(parts, True))
+    obj = extract_json(_call(parts, True, provider=provider))
     if obj is None:
         raise AIUnavailable("La réponse de l'IA n'était pas exploitable. Réessayez ou reformulez.")
     return obj
 
 
-def run_text(prompt, files=()):
+def run_text(prompt, files=(), provider=None):
     parts = [prompt] + [{"mime_type": m, "data": b} for m, b in files]
-    text = _call(parts, False)
+    text = _call(parts, False, provider=provider)
     if not text:
         raise AIUnavailable("L'IA n'a renvoyé aucun texte. Réessayez.")
     return text
