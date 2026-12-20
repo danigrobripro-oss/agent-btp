@@ -3,6 +3,7 @@
 import base64
 from dataclasses import dataclass
 import os
+import re
 from typing import Mapping, Protocol, Sequence
 from urllib.parse import urlparse
 
@@ -11,6 +12,18 @@ import requests
 
 class ProviderNotConfigured(RuntimeError):
     """The selected provider is unsupported or lacks required configuration."""
+
+
+class ProviderAuthError(RuntimeError):
+    """The provider refused authentication (message safe to display, no secret)."""
+
+
+class ProviderQuotaError(RuntimeError):
+    """The provider quota is exceeded or the model requires a paid plan."""
+
+
+class ProviderUnavailableError(RuntimeError):
+    """The provider is unreachable or timed out."""
 
 
 @dataclass(frozen=True)
@@ -179,9 +192,136 @@ class OpenAICompatibleAdapter:
         )
 
 
+DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp16"
+
+
+class CloudflareAdapter:
+    """Adapter for the official Cloudflare Workers AI REST API.
+
+    Endpoint : POST https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/{MODEL}
+    Auth     : Authorization: Bearer {CLOUDFLARE_API_TOKEN}
+    Free plan: 10 000 Neurons/jour ; certains modèles exigent le plan Workers Paid
+    (HTTP 403, code interne 5035) — géré sans jamais exposer de secret.
+    Ce fournisseur est opt-in : il n'est sélectionné que explicitement
+    (appels Pro ou variable AI_PROVIDER), jamais par détection automatique.
+    """
+
+    provider = "cloudflare"
+
+    def __init__(self) -> None:
+        self._api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+        self._account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        self.model = os.environ.get(
+            "CLOUDFLARE_AI_MODEL", DEFAULT_CLOUDFLARE_AI_MODEL
+        ).strip()
+
+    def _endpoint(self) -> str:
+        if not self._api_token:
+            raise ProviderNotConfigured("CLOUDFLARE_API_TOKEN n'est pas configurée.")
+        if not self._account_id or not re.fullmatch(r"[A-Za-z0-9]+", self._account_id):
+            raise ProviderNotConfigured(
+                "CLOUDFLARE_ACCOUNT_ID n'est pas configuré ou est invalide."
+            )
+        if not self.model.startswith("@cf/"):
+            raise ProviderNotConfigured(
+                "CLOUDFLARE_AI_MODEL doit désigner un modèle Workers AI (@cf/...)."
+            )
+        return (
+            "https://api.cloudflare.com/client/v4/accounts/"
+            f"{self._account_id}/ai/run/{self.model}"
+        )
+
+    @staticmethod
+    def _text_content(parts: list) -> str:
+        text_parts = []
+        for part in parts:
+            if isinstance(part, str):
+                text_parts.append(part)
+                continue
+            raise ProviderNotConfigured(
+                "Le modèle texte Cloudflare n'accepte que du texte ; les fichiers "
+                "(photos, PDF, audio) restent analysés par le fournisseur par défaut."
+            )
+        return "\n".join(text_parts)
+
+    def generate(self, parts: list, want_json: bool) -> ProviderResponse:
+        endpoint = self._endpoint()
+        messages = []
+        if want_json:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "Réponds UNIQUEMENT par un objet JSON valide, sans aucun texte "
+                    "avant ou après l'objet."
+                ),
+            })
+        messages.append({"role": "user", "content": self._text_content(parts)})
+        try:
+            response = requests.post(
+                endpoint,
+                json={"messages": messages},
+                headers={
+                    "Authorization": f"Bearer {self._api_token}",
+                    "Content-Type": "application/json",
+                },
+                timeout=60,
+            )
+        except requests.Timeout as exc:
+            raise ProviderUnavailableError(
+                "Cloudflare Workers AI a expiré (délai d'attente dépassé)."
+            ) from exc
+        except requests.RequestException as exc:
+            raise ProviderUnavailableError(
+                "Cloudflare Workers AI est injoignable."
+            ) from exc
+
+        if response.status_code in (401, 403):
+            code = None
+            try:
+                errors = response.json().get("errors") or []
+                if errors and isinstance(errors[0], dict):
+                    code = errors[0].get("code")
+            except ValueError:
+                code = None
+            if code == 5035:
+                raise ProviderQuotaError(
+                    "Le modèle Cloudflare configuré exige le plan Workers Paid. "
+                    "Configurez CLOUDFLARE_AI_MODEL avec un modèle disponible sur le "
+                    "forfait gratuit."
+                )
+            raise ProviderAuthError(
+                "Authentification Cloudflare refusée : vérifiez CLOUDFLARE_API_TOKEN "
+                "et la permission Workers AI du token."
+            )
+        if response.status_code == 429:
+            raise ProviderQuotaError(
+                "Quota Cloudflare Workers AI atteint (Neurons quotidiens ou débit). "
+                "Réessayez plus tard."
+            )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("success") is False:
+            raise ProviderUnavailableError(
+                "Cloudflare Workers AI a renvoyé une erreur inattendue."
+            )
+        result = payload.get("result")
+        text = result.get("response") if isinstance(result, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("La réponse Cloudflare ne contient pas de texte.")
+        return ProviderResponse(
+            text=text.strip(),
+            provider=self.provider,
+            model=self.model,
+            input_tokens=None,
+            output_tokens=None,
+            total_tokens=None,
+        )
+
+
 _PROVIDER_FACTORIES = {
     "gemini": GeminiAdapter,
     "openai_compatible": OpenAICompatibleAdapter,
+    "cloudflare": CloudflareAdapter,
 }
 
 
@@ -191,7 +331,7 @@ def selected_provider_names() -> list[str]:
         return [name.strip().lower() for name in configured.split(",") if name.strip()]
     available = [
         name for name, value in provider_configurations().items()
-        if value.get("configured")
+        if value.get("configured") and not value.get("opt_in")
     ]
     # Preserve a single explicitly configured legacy provider. If several are
     # configured, require an operator to choose an order instead of guessing.
@@ -225,6 +365,19 @@ def provider_configurations() -> dict[str, dict[str, object]]:
         "openai_compatible": {
             "configured": compatible_configured,
             "model": os.environ.get("OPENAI_COMPATIBLE_MODEL", "").strip() or None,
+        },
+        # Opt-in : jamais sélectionné par détection automatique, uniquement via
+        # AI_PROVIDER ou un appel explicite (agent Pro). Évite de modifier le
+        # comportement du classique quand les deux fournisseurs sont configurés.
+        "cloudflare": {
+            "configured": bool(
+                os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+                and os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            ),
+            "model": os.environ.get(
+                "CLOUDFLARE_AI_MODEL", DEFAULT_CLOUDFLARE_AI_MODEL
+            ).strip() or None,
+            "opt_in": True,
         },
     }
 

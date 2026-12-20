@@ -35,6 +35,7 @@ READ_SCOPES = [
     "documents:read",
     "contacts:read",
     "finance:read",
+    "dashboard:read",
 ]
 
 WRITE_SCOPES = [
@@ -328,20 +329,20 @@ def laz_list_expenses(delegated: LazDelegatedToken) -> list[dict]:
 
 
 def laz_list_tasks(delegated: LazDelegatedToken, project_id: str | None = None, status: str | None = None) -> list[dict]:
-    """Liste les tâches/planning Laz."""
+    """Liste les tâches/planning Laz. Note: le router planning n'a pas de prefix."""
     params = {}
     if project_id:
         params["project_id"] = project_id
     if status:
         params["status"] = status
-    return _laz_get(delegated, "/planning/tasks", params or None)
+    return _laz_get(delegated, "/tasks", params or None)
 
 
 def laz_create_task(delegated: LazDelegatedToken, task_data: dict, idempotency_key: str) -> dict:
     """Crée une tâche dans Laz (nécessite validation utilisateur)."""
     if not delegated.has_scope("tasks:write"):
         raise LazConnectorError("Scope tasks:write requis.", status_code=403, code="FORBIDDEN")
-    return _laz_post(delegated, "/planning/tasks", task_data, idempotency_key)
+    return _laz_post(delegated, "/tasks", task_data, idempotency_key)
 
 
 def laz_list_contacts(delegated: LazDelegatedToken, search: str | None = None) -> list[dict]:
