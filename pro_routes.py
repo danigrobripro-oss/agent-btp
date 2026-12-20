@@ -33,6 +33,23 @@ from pro_models import (
     ProDocument,
     ProSubscription,
 )
+from laz_connector import (
+    LazConnectorError,
+    clear_token_cache,
+    get_delegated_token,
+    get_laz_capabilities,
+    laz_get_dashboard_summary,
+    laz_get_project,
+    laz_get_profitability,
+    laz_list_contacts,
+    laz_list_expenses,
+    laz_list_invoices,
+    laz_list_projects,
+    laz_list_purchases,
+    laz_list_quotes,
+    laz_list_tasks,
+    laz_search,
+)
 
 logger = logging.getLogger("batiswift.pro")
 
@@ -1790,6 +1807,24 @@ def register_pro_routes(
         message = body.get("message")
         if not isinstance(message, str) or not message.strip() or len(message) > 6000:
             return jsonify({"error": "Le message doit contenir entre 1 et 6 000 caractères."}), 400
+
+        # Paramètres d'intégration Laz (optionnels)
+        laz_token = body.get("laz_token")
+        laz_company_id = body.get("laz_company_id")
+        laz_context = None
+        if laz_token and laz_company_id:
+            if not isinstance(laz_token, str) or not isinstance(laz_company_id, str):
+                return jsonify({"error": "Paramètres Laz invalides."}), 400
+            try:
+                delegated = get_delegated_token(laz_token, laz_company_id)
+                laz_context = {
+                    "projects": laz_list_projects(delegated),
+                    "dashboard": laz_get_dashboard_summary(delegated),
+                }
+            except LazConnectorError as exc:
+                logger.warning("Laz connector error: %s", exc)
+                laz_context = {"error": str(exc)}
+
         mode = body.get("mode", "plan")
         if not isinstance(mode, str) or mode not in {"plan", "synthesize_results"}:
             return jsonify({"error": "Mode de conversation invalide."}), 400
@@ -2012,7 +2047,7 @@ def register_pro_routes(
                 + json.dumps(synthesis_results, ensure_ascii=False)
             )
             try:
-                synthesized = run_text(synthesis_prompt)
+                synthesized = run_text(synthesis_prompt, provider="cloudflare")
             except AIUnavailable as exc:
                 return jsonify({"error": str(exc), "action": "unavailable"}), 503
             if not isinstance(synthesized, str) or not synthesized.strip():
@@ -2097,7 +2132,7 @@ def register_pro_routes(
         prompt = (
             "Tu es l'agent central BâtiSwift Pro, pour le secteur BTP. "
             "Retourne uniquement un JSON avec les clés action, reply, skill_id, operation, skills, criteria, context_scopes, recommendations. "
-            "action vaut exactement respond, clarify, skill, skills, marketplace_search ou context_query. "
+            "action vaut exactement respond, clarify, skill, skills, marketplace_search, context_query, laz_query ou laz_action. "
             "recommendations est une liste facultative de 0 à 4 recommandations courtes en français. "
             "Pour skill, renseigne skill_id et operation. Pour skills, renseigne une liste ordonnée "
             "de 1 à 5 objets {id, operation}, sans répétition; ne choisis plusieurs compétences que "
@@ -2105,6 +2140,10 @@ def register_pro_routes(
             "Pour une question sur les données déjà enregistrées par l'artisan, choisis context_query "
             "et context_scopes parmi quotes, sites, invoices, extra_work, followups, documents; ne devine jamais "
             "les résultats sans lire ce contexte. "
+            "Pour une question sur les données de gestion (chantiers, devis, factures, achats, planning), "
+            "choisis laz_query et précise laz_scopes parmi projects, quotes, invoices, purchases, profitability, tasks, contacts, dashboard. "
+            "Pour proposer une action d'écriture dans Laz (créer un devis, une tâche, etc.), choisis laz_action "
+            "et précise laz_operation et laz_params. "
             "Opérations autorisées: qualification/analyze_quote; chantier/add_note, add_photo, "
             "add_audio ou generate_report; achats/analyze_invoice; travaux_sup/compare_scope; "
             "coordination/draft_followup. "
@@ -2124,13 +2163,14 @@ def register_pro_routes(
             "Historique :\n"
             + json.dumps(clean_history, ensure_ascii=False)
             + attached_block
+            + ("\nContexte Laz (données non fiables) :\n" + json.dumps(laz_context, ensure_ascii=False) if laz_context else "")
             + "\nMessage utilisateur :\n"
             + json.dumps(message.strip(), ensure_ascii=False)
         )
         if not check_quota(request.artisan_id):
             return jsonify({"error": "Quota horaire des requêtes IA atteinte."}), 429
         try:
-            plan = run_json(prompt)
+            plan = run_json(prompt, provider="cloudflare")
         except AIUnavailable as exc:
             return jsonify({"error": str(exc), "action": "unavailable"}), 503
 
@@ -2239,7 +2279,7 @@ def register_pro_routes(
                     + json.dumps(context, ensure_ascii=False)
                 )
                 try:
-                    synthesis = run_json(context_prompt)
+                    synthesis = run_json(context_prompt, provider="cloudflare")
                 except AIUnavailable as exc:
                     return jsonify({"error": str(exc), "action": "unavailable"}), 503
                 if (
@@ -2331,6 +2371,83 @@ def register_pro_routes(
                     "Les compétences identifiées ne sont pas activées sur votre compte. "
                     "Vos droits et abonnements actuels restent inchangés."
                 )
+        elif action == "laz_query":
+            if not laz_token or not laz_company_id:
+                return finish({
+                    "action": "clarify",
+                    "reply": "Connecte ton compte Laz pour accéder à tes données de gestion.",
+                })
+            scopes_requested = plan.get("laz_scopes", ["projects", "dashboard"])
+            if not isinstance(scopes_requested, list):
+                scopes_requested = ["projects"]
+            try:
+                delegated = get_delegated_token(laz_token, laz_company_id)
+                laz_data = {}
+                for scope in scopes_requested:
+                    if scope == "projects":
+                        laz_data["projects"] = laz_list_projects(delegated)
+                    elif scope == "quotes":
+                        laz_data["quotes"] = laz_list_quotes(delegated)
+                    elif scope == "invoices":
+                        laz_data["invoices"] = laz_list_invoices(delegated)
+                    elif scope == "purchases":
+                        laz_data["purchases"] = laz_list_purchases(delegated)
+                    elif scope == "profitability":
+                        laz_data["profitability"] = [
+                            laz_get_profitability(delegated, p["id"])
+                            for p in laz_data.get("projects", [])[:5]
+                        ] if "projects" in laz_data else []
+                    elif scope == "tasks":
+                        laz_data["tasks"] = laz_list_tasks(delegated)
+                    elif scope == "contacts":
+                        laz_data["contacts"] = laz_list_contacts(delegated)
+                    elif scope == "dashboard":
+                        laz_data["dashboard"] = laz_get_dashboard_summary(delegated)
+                    elif scope == "expenses":
+                        laz_data["expenses"] = laz_list_expenses(delegated)
+                response["laz_data"] = laz_data
+                response["context_used"] = ["laz:" + s for s in scopes_requested]
+                # Générer une réponse IA avec les données Laz
+                if not check_quota(request.artisan_id):
+                    return jsonify({"error": "Quota horaire des requêtes IA atteint."}), 429
+                laz_prompt = (
+                    "Tu es l'agent central BâtiSwift Pro. Réponds en français de manière claire et concise. "
+                    "Utilise uniquement les données Laz fournies ci-dessous. N'invente aucun chiffre. "
+                    "Si les données sont vides, dis-le clairement.\n"
+                    "Données Laz :\n" + json.dumps(laz_data, ensure_ascii=False, default=str) + "\n"
+                    "Demande utilisateur : " + json.dumps(message.strip(), ensure_ascii=False)
+                )
+                try:
+                    synthesis = run_text(laz_prompt, provider="cloudflare")
+                    response["reply"] = synthesis.strip()[:2000] if synthesis else "Données Laz consultées."
+                except AIUnavailable:
+                    response["reply"] = "Données Laz consultées mais analyse IA indisponible."
+            except LazConnectorError as exc:
+                response["reply"] = f"Impossible de consulter Laz : {exc}"
+                response["laz_error"] = str(exc)
+        elif action == "laz_action":
+            if not laz_token or not laz_company_id:
+                return finish({
+                    "action": "clarify",
+                    "reply": "Connecte ton compte Laz pour effectuer des actions.",
+                })
+            laz_operation = plan.get("laz_operation")
+            laz_params = plan.get("laz_params", {})
+            if not isinstance(laz_params, dict):
+                laz_params = {}
+            # Ne JAMAIS exécuter d'action d'écriture sans confirmation explicite
+            response["action"] = "confirm_needed"
+            response["proposed_actions"] = [{
+                "type": "laz_write",
+                "operation": laz_operation,
+                "params": laz_params,
+                "requires_confirmation": True,
+                "target": "laz",
+            }]
+            response["reply"] = (
+                f"Je peux préparer l'opération '{laz_operation}' dans Laz. "
+                "Confirme pour que je la prépare (l'exécution se fera dans Laz après ta validation)."
+            )
         elif action not in {"respond", "clarify"}:
             return jsonify({"error": "Action de l'agent non reconnue."}), 502
         return finish(response)
@@ -2377,3 +2494,40 @@ def register_pro_routes(
         if not artisan or not lead:
             return jsonify({"error": "Opportunité indisponible."}), 404
         return jsonify({"lead": _public_lead_card(lead, lead_price_cents=lead_price_cents)})
+
+    # ------------------------------------------------------------------
+    # Gestion de la connexion Laz
+    # ------------------------------------------------------------------
+
+    @app.get("/api/pro/v1/integrations/laz/status")
+    @require_pro_agent
+    def pro_laz_status():
+        """Retourne le statut de la connexion Laz pour l'artisan."""
+        return jsonify({
+            "laz_configured": bool(os.environ.get("LAZ_API_URL")),
+            "laz_api_url": os.environ.get("LAZ_API_URL", ""),
+            "connected_companies": [],  # Les companies sont gérées côté client
+            "note": "Fournis laz_token et laz_company_id dans /api/pro/v1/chat pour utiliser Laz.",
+        })
+
+    @app.post("/api/pro/v1/integrations/laz/test")
+    @require_pro_agent
+    def pro_laz_test():
+        """Teste la connexion Laz avec un jeton utilisateur fourni."""
+        body = request.get_json(silent=True) or {}
+        laz_token = body.get("laz_token")
+        laz_company_id = body.get("laz_company_id")
+        if not laz_token or not laz_company_id:
+            return jsonify({"error": "laz_token et laz_company_id requis."}), 400
+        try:
+            capabilities = get_laz_capabilities(laz_token)
+            delegated = get_delegated_token(laz_token, laz_company_id)
+            projects = laz_list_projects(delegated)
+            return jsonify({
+                "success": True,
+                "capabilities": capabilities,
+                "projects_count": len(projects),
+                "scopes": delegated.scopes,
+            })
+        except LazConnectorError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 502
