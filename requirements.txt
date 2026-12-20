@@ -5,6 +5,7 @@ SQLAlchemy>=2.0.16,<2.1
 Alembic>=1.13,<2
 Flask-Cors==4.0.1
 Flask-Limiter==3.8.0
+redis>=5,<7
 google-generativeai>=0.8.0
 stripe==9.9.0
 requests==2.32.3

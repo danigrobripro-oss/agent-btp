@@ -13,6 +13,8 @@ os.environ["DATABASE_URL"] = (
 os.environ["IS_TEST_MODE"] = "true"
 os.environ["LEAD_PAYMENTS_ENABLED"] = "false"
 os.environ["STRIPE_SECRET_KEY"] = "sk_test_pro_routes_mock"
+# Le helper e-mail legacy doit passer par l'adaptateur (FakeProvider gemini).
+os.environ["AI_PROVIDER"] = "gemini"
 
 import agent
 from ai_models import (
@@ -756,7 +758,7 @@ class ProRoutesTests(unittest.TestCase):
                     total_tokens=19,
                 )
 
-        with patch("ai_services._get_providers", return_value=(FakeProvider(),)):
+        with patch("ai_services.create_providers", return_value=[FakeProvider()]):
             response = self.client.post(
                 "/api/pro/v1/chat",
                 headers=self.headers(self.pro_id),

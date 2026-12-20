@@ -1,7 +1,23 @@
+# Secrets et configuration locale
+.env
+.env.*
+!.env.example
 
-# Fichiers temporaires Python
+# Environnements virtuels et caches Python
+.venv/
+venv/
+env/
 __pycache__/
 *.py[cod]
+*.egg-info/
 .pytest_cache/
 .env
 test_pro_server.db
+.ruff_cache/
+
+# Bases locales et journaux
+instance/
+*.db
+*.sqlite
+*.sqlite3
+*.log

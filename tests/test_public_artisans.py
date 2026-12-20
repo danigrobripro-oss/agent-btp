@@ -77,6 +77,8 @@ class PublicArtisanApiTests(unittest.TestCase):
             "SECRET_KEY": "s" * 40,
             "JWT_SECRET": "j" * 40,
             "JWT_EXPIRATION_HOURS": "720",
+            "ADMIN_SECRET": "a" * 40,
+            "DATABASE_URL": "postgresql://user:password@host:5432/dbname",
         }
         self.assertTrue(agent.validate_production_config(valid))
 
@@ -469,7 +471,11 @@ class PublicArtisanApiTests(unittest.TestCase):
             lead_id = lead.id
 
         expected_fields = {
-            "id", "type_travaux", "demande_type", "urgence", "statut", "date_creation"
+            "id", "type_travaux", "demande_type", "urgence", "statut", "date_creation",
+            # Tarification dynamique : le prix serveur est public, aucune
+            # donnée personnelle n'est exposée dans le preview.
+            "sector", "project_category", "price_cents", "price_eur",
+            "quality_score", "quality_level", "needs_human_review",
         }
         public = self.client.get("/api/leads/available").get_json()["leads"][0]
         artisan_response = self.client.get(
@@ -480,6 +486,8 @@ class PublicArtisanApiTests(unittest.TestCase):
         self.assertEqual(public["id"], lead_id)
         self.assertEqual(set(public), expected_fields)
         self.assertEqual(set(private_preview), expected_fields | {"distance_km"})
+        self.assertEqual(public["price_eur"], 10)
+        self.assertEqual(public["price_cents"], 1000)
         for field in (
             "client_id", "client_ville", "client_nom", "client_telephone",
             "description", "photos", "tags", "surface_estimee", "budget_estime",
