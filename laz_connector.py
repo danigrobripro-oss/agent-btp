@@ -345,6 +345,51 @@ def laz_create_task(delegated: LazDelegatedToken, task_data: dict, idempotency_k
     return _laz_post(delegated, "/tasks", task_data, idempotency_key)
 
 
+def laz_create_quote(delegated: LazDelegatedToken, quote_data: dict, idempotency_key: str) -> dict:
+    """Crée un devis dans Laz (nécessite validation utilisateur)."""
+    if not delegated.has_scope("quotes:write"):
+        raise LazConnectorError("Scope quotes:write requis.", status_code=403, code="FORBIDDEN")
+    return _laz_post(delegated, "/quotes", quote_data, idempotency_key)
+
+
+def laz_create_expense(delegated: LazDelegatedToken, expense_data: dict, idempotency_key: str) -> dict:
+    """Crée une dépense dans Laz (nécessite validation utilisateur)."""
+    if not delegated.has_scope("purchases:write") and not delegated.has_scope("finance:write"):
+        raise LazConnectorError("Scope purchases:write ou finance:write requis.", status_code=403, code="FORBIDDEN")
+    return _laz_post(delegated, "/expenses", expense_data, idempotency_key)
+
+
+def laz_update_project(delegated: LazDelegatedToken, project_id: str, update_data: dict, idempotency_key: str) -> dict:
+    """Modifie un chantier Laz (nécessite validation utilisateur)."""
+    if not delegated.has_scope("projects:write"):
+        raise LazConnectorError("Scope projects:write requis.", status_code=403, code="FORBIDDEN")
+    try:
+        response = requests.patch(
+            f"{LAZ_API_URL}/api/v1/projects/{project_id}",
+            headers={
+                "Authorization": f"Bearer {delegated.access_token}",
+                "Idempotency-Key": idempotency_key,
+            },
+            json=update_data,
+            timeout=LAZ_TIMEOUT_SECONDS,
+        )
+        if response.status_code == 401:
+            clear_token_cache()
+            raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as exc:
+        logger.error("Erreur Lazy PATCH project %s: %s", project_id, exc)
+        raise LazConnectorError(f"Erreur Lazy: {exc}") from exc
+
+
+def laz_create_purchase(delegated: LazDelegatedToken, purchase_data: dict, idempotency_key: str) -> dict:
+    """Crée un achat dans Laz (nécessite validation utilisateur)."""
+    if not delegated.has_scope("purchases:write"):
+        raise LazConnectorError("Scope purchases:write requis.", status_code=403, code="FORBIDDEN")
+    return _laz_post(delegated, "/purchases", purchase_data, idempotency_key)
+
+
 def laz_list_contacts(delegated: LazDelegatedToken, search: str | None = None) -> list[dict]:
     """Liste les contacts Laz."""
     params = {"search": search} if search else None
