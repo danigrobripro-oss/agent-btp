@@ -37,6 +37,7 @@ from laz_connector import (
     LazConnectorError,
     clear_token_cache,
     get_delegated_token,
+    get_delegated_token_from_code,
     get_laz_capabilities,
     laz_get_dashboard_summary,
     laz_get_project,
@@ -1809,14 +1810,17 @@ def register_pro_routes(
             return jsonify({"error": "Le message doit contenir entre 1 et 6 000 caractères."}), 400
 
         # Paramètres d'intégration Laz (optionnels)
-        laz_token = body.get("laz_token")
+        # Sécurisé : on reçoit un code d'autorisation (usage unique, 10 min)
+        # au lieu du JWT utilisateur. Pro l'échange server-to-server.
+        laz_auth_code = body.get("laz_auth_code")
         laz_company_id = body.get("laz_company_id")
         laz_context = None
-        if laz_token and laz_company_id:
-            if not isinstance(laz_token, str) or not isinstance(laz_company_id, str):
+        delegated = None
+        if laz_auth_code and laz_company_id:
+            if not isinstance(laz_auth_code, str) or not isinstance(laz_company_id, str):
                 return jsonify({"error": "Paramètres Laz invalides."}), 400
             try:
-                delegated = get_delegated_token(laz_token, laz_company_id)
+                delegated = get_delegated_token_from_code(laz_auth_code, laz_company_id)
                 laz_context = {
                     "projects": laz_list_projects(delegated),
                     "dashboard": laz_get_dashboard_summary(delegated),
@@ -2372,7 +2376,7 @@ def register_pro_routes(
                     "Vos droits et abonnements actuels restent inchangés."
                 )
         elif action == "laz_query":
-            if not laz_token or not laz_company_id:
+            if delegated is None:
                 return finish({
                     "action": "clarify",
                     "reply": "Connecte ton compte Laz pour accéder à tes données de gestion.",
@@ -2381,7 +2385,6 @@ def register_pro_routes(
             if not isinstance(scopes_requested, list):
                 scopes_requested = ["projects"]
             try:
-                delegated = get_delegated_token(laz_token, laz_company_id)
                 laz_data = {}
                 for scope in scopes_requested:
                     if scope == "projects":
@@ -2426,7 +2429,7 @@ def register_pro_routes(
                 response["reply"] = f"Impossible de consulter Laz : {exc}"
                 response["laz_error"] = str(exc)
         elif action == "laz_action":
-            if not laz_token or not laz_company_id:
+            if delegated is None:
                 return finish({
                     "action": "clarify",
                     "reply": "Connecte ton compte Laz pour effectuer des actions.",
@@ -2506,28 +2509,31 @@ def register_pro_routes(
         return jsonify({
             "laz_configured": bool(os.environ.get("LAZ_API_URL")),
             "laz_api_url": os.environ.get("LAZ_API_URL", ""),
-            "connected_companies": [],  # Les companies sont gérées côté client
-            "note": "Fournis laz_token et laz_company_id dans /api/pro/v1/chat pour utiliser Laz.",
+            "auth_flow": "authorization_code",
+            "note": (
+                "Flow sécurisé : le frontend Laz appelle /api/v1/integrations/pro/authorize "
+                "avec son JWT pour obtenir un code, puis transmet laz_auth_code + laz_company_id "
+                "à /api/pro/v1/chat. Pro échange le code server-to-server."
+            ),
         })
 
     @app.post("/api/pro/v1/integrations/laz/test")
     @require_pro_agent
     def pro_laz_test():
-        """Teste la connexion Laz avec un jeton utilisateur fourni."""
+        """Teste la connexion Laz avec un code d'autorisation."""
         body = request.get_json(silent=True) or {}
-        laz_token = body.get("laz_token")
+        laz_auth_code = body.get("laz_auth_code")
         laz_company_id = body.get("laz_company_id")
-        if not laz_token or not laz_company_id:
-            return jsonify({"error": "laz_token et laz_company_id requis."}), 400
+        if not laz_auth_code or not laz_company_id:
+            return jsonify({"error": "laz_auth_code et laz_company_id requis."}), 400
         try:
-            capabilities = get_laz_capabilities(laz_token)
-            delegated = get_delegated_token(laz_token, laz_company_id)
+            delegated = get_delegated_token_from_code(laz_auth_code, laz_company_id)
             projects = laz_list_projects(delegated)
             return jsonify({
                 "success": True,
-                "capabilities": capabilities,
                 "projects_count": len(projects),
                 "scopes": delegated.scopes,
+                "company_id": delegated.company_id,
             })
         except LazConnectorError as exc:
             return jsonify({"success": False, "error": str(exc)}), 502

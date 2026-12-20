@@ -147,6 +147,27 @@ def exchange_laz_code(authorization_code: str) -> dict[str, Any]:
         raise LazConnectorError(f"Échange de jeton Laz refusé: {exc}") from exc
 
 
+def get_delegated_token_from_code(authorization_code: str, company_id: str) -> LazDelegatedToken:
+    """Échange un code d'autorisation (fourni par le frontend Laz) contre un jeton délégué.
+
+    Plus sûr que de transmettre le JWT utilisateur : le code est à usage unique
+    et expire en 10 minutes. Le client_secret ne transite jamais par le navigateur.
+    """
+    token_result = exchange_laz_code(authorization_code)
+    raw_token = token_result.get("access_token")
+    if not raw_token:
+        raise LazConnectorError("Pas de jeton reçu de Laz.")
+
+    expires_in = token_result.get("expires_in", 3600)
+    return LazDelegatedToken(
+        access_token=raw_token,
+        company_id=token_result.get("company_id", company_id),
+        user_id=token_result.get("user_id", ""),
+        scopes=token_result.get("scopes", []),
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in - 60),
+    )
+
+
 def get_delegated_token(laz_jwt: str, company_id: str, scopes: list[str] | None = None) -> LazDelegatedToken:
     """Obtient (ou renouvelle) un jeton délégué Laz pour l'utilisateur.
 
