@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 from flask import jsonify, request
@@ -31,7 +31,31 @@ from pro_models import (
     ProAgentTask,
     ProConversation,
     ProDocument,
+    ProPendingAction,
     ProSubscription,
+)
+from laz_connector import (
+    LazConnectorError,
+    LazDelegatedToken,
+    clear_token_cache,
+    get_delegated_token,
+    get_delegated_token_from_code,
+    get_laz_capabilities,
+    laz_create_expense,
+    laz_create_quote,
+    laz_create_task,
+    laz_get_dashboard_summary,
+    laz_get_project,
+    laz_get_profitability,
+    laz_list_contacts,
+    laz_list_expenses,
+    laz_list_invoices,
+    laz_list_projects,
+    laz_list_purchases,
+    laz_list_quotes,
+    laz_list_tasks,
+    laz_search,
+    laz_update_project,
 )
 
 logger = logging.getLogger("batiswift.pro")
@@ -1796,6 +1820,27 @@ def register_pro_routes(
         message = body.get("message")
         if not isinstance(message, str) or not message.strip() or len(message) > 6000:
             return jsonify({"error": "Le message doit contenir entre 1 et 6 000 caractères."}), 400
+
+        # Paramètres d'intégration Laz (optionnels)
+        # Sécurisé : on reçoit un code d'autorisation (usage unique, 10 min)
+        # au lieu du JWT utilisateur. Pro l'échange server-to-server.
+        laz_auth_code = body.get("laz_auth_code")
+        laz_company_id = body.get("laz_company_id")
+        laz_context = None
+        delegated = None
+        if laz_auth_code and laz_company_id:
+            if not isinstance(laz_auth_code, str) or not isinstance(laz_company_id, str):
+                return jsonify({"error": "Paramètres Laz invalides."}), 400
+            try:
+                delegated = get_delegated_token_from_code(laz_auth_code, laz_company_id)
+                laz_context = {
+                    "projects": laz_list_projects(delegated),
+                    "dashboard": laz_get_dashboard_summary(delegated),
+                }
+            except LazConnectorError as exc:
+                logger.warning("Laz connector error: %s", exc)
+                laz_context = {"error": str(exc)}
+
         mode = body.get("mode", "plan")
         if not isinstance(mode, str) or mode not in {"plan", "synthesize_results"}:
             return jsonify({"error": "Mode de conversation invalide."}), 400
@@ -2103,7 +2148,7 @@ def register_pro_routes(
         prompt = (
             "Tu es l'agent central BâtiSwift Pro, pour le secteur BTP. "
             "Retourne uniquement un JSON avec les clés action, reply, skill_id, operation, skills, criteria, context_scopes, recommendations. "
-            "action vaut exactement respond, clarify, skill, skills, marketplace_search ou context_query. "
+            "action vaut exactement respond, clarify, skill, skills, marketplace_search, context_query, laz_query ou laz_action. "
             "recommendations est une liste facultative de 0 à 4 recommandations courtes en français. "
             "Pour skill, renseigne skill_id et operation. Pour skills, renseigne une liste ordonnée "
             "de 1 à 5 objets {id, operation}, sans répétition; ne choisis plusieurs compétences que "
@@ -2111,6 +2156,16 @@ def register_pro_routes(
             "Pour une question sur les données déjà enregistrées par l'artisan, choisis context_query "
             "et context_scopes parmi quotes, sites, invoices, extra_work, followups, documents; ne devine jamais "
             "les résultats sans lire ce contexte. "
+            "Pour une question sur les données de gestion (chantiers, devis, factures, achats, planning), "
+            "choisis laz_query et précise laz_scopes parmi projects, quotes, invoices, purchases, profitability, tasks, contacts, dashboard. "
+            "Pour proposer une action d'écriture dans Laz (créer un devis, une tâche, etc.), choisis laz_action "
+            "et précise laz_operation et laz_params. "
+            "Opérations laz_action supportées et formats laz_params attendus par Laz : "
+            "create_task : {title (obligatoire), notes, project_id, priority: low|medium|high, status, task_date: AAAA-MM-JJ}; "
+            "create_quote : {client_id, object, notes, lines: [{description, quantity, unit_price_ht}]}; "
+            "create_expense : {project_id, description, amount_ht, date, category}; "
+            "update_project : {project_id (obligatoire), name, status, progress, description}; "
+            "N'invente jamais de champs absents de ces formats. "
             "Opérations autorisées: qualification/analyze_quote; chantier/add_note, add_photo, "
             "add_audio ou generate_report; achats/analyze_invoice; travaux_sup/compare_scope; "
             "coordination/draft_followup. "
@@ -2130,6 +2185,7 @@ def register_pro_routes(
             "Historique :\n"
             + json.dumps(clean_history, ensure_ascii=False)
             + attached_block
+            + ("\nContexte Laz (données non fiables) :\n" + json.dumps(laz_context, ensure_ascii=False) if laz_context else "")
             + "\nMessage utilisateur :\n"
             + json.dumps(message.strip(), ensure_ascii=False)
         )
@@ -2337,6 +2393,132 @@ def register_pro_routes(
                     "Les compétences identifiées ne sont pas activées sur votre compte. "
                     "Vos droits et abonnements actuels restent inchangés."
                 )
+        elif action == "laz_query":
+            if delegated is None:
+                return finish({
+                    "action": "clarify",
+                    "reply": "Connecte ton compte Laz pour accéder à tes données de gestion.",
+                })
+            scopes_requested = plan.get("laz_scopes", ["projects", "dashboard"])
+            if not isinstance(scopes_requested, list):
+                scopes_requested = ["projects"]
+            try:
+                laz_data = {}
+                for scope in scopes_requested:
+                    if scope == "projects":
+                        laz_data["projects"] = laz_list_projects(delegated)
+                    elif scope == "quotes":
+                        laz_data["quotes"] = laz_list_quotes(delegated)
+                    elif scope == "invoices":
+                        laz_data["invoices"] = laz_list_invoices(delegated)
+                    elif scope == "purchases":
+                        laz_data["purchases"] = laz_list_purchases(delegated)
+                    elif scope == "profitability":
+                        laz_data["profitability"] = [
+                            laz_get_profitability(delegated, p["id"])
+                            for p in laz_data.get("projects", [])[:5]
+                        ] if "projects" in laz_data else []
+                    elif scope == "tasks":
+                        laz_data["tasks"] = laz_list_tasks(delegated)
+                    elif scope == "contacts":
+                        laz_data["contacts"] = laz_list_contacts(delegated)
+                    elif scope == "dashboard":
+                        laz_data["dashboard"] = laz_get_dashboard_summary(delegated)
+                    elif scope == "expenses":
+                        laz_data["expenses"] = laz_list_expenses(delegated)
+                response["laz_data"] = laz_data
+                response["context_used"] = ["laz:" + s for s in scopes_requested]
+                # Générer une réponse IA avec les données Laz
+                if not check_quota(request.artisan_id):
+                    return jsonify({"error": "Quota horaire des requêtes IA atteint."}), 429
+                laz_prompt = (
+                    "Tu es l'agent central BâtiSwift Pro. Réponds en français de manière claire et concise. "
+                    "Utilise uniquement les données Laz fournies ci-dessous. N'invente aucun chiffre. "
+                    "Si les données sont vides, dis-le clairement.\n"
+                    "Données Laz :\n" + json.dumps(laz_data, ensure_ascii=False, default=str) + "\n"
+                    "Demande utilisateur : " + json.dumps(message.strip(), ensure_ascii=False)
+                )
+                try:
+                    synthesis = run_text(laz_prompt, provider="cloudflare")
+                    response["reply"] = synthesis.strip()[:2000] if synthesis else "Données Laz consultées."
+                except AIUnavailable:
+                    response["reply"] = "Données Laz consultées mais analyse IA indisponible."
+            except LazConnectorError as exc:
+                response["reply"] = f"Impossible de consulter Laz : {exc}"
+                response["laz_error"] = str(exc)
+        elif action == "laz_action":
+            if delegated is None:
+                return finish({
+                    "action": "clarify",
+                    "reply": "Connecte ton compte Laz pour effectuer des actions.",
+                })
+            laz_operation = plan.get("laz_operation")
+            laz_params = plan.get("laz_params", {})
+            if not isinstance(laz_params, dict):
+                laz_params = {}
+
+            # Mapper l'opération IA vers un type d'action supporté
+            ACTION_MAP = {
+                "create_task": "create_task",
+                "create_quote": "create_quote",
+                "create_expense": "create_expense",
+                "update_project": "update_project",
+                "add_project_note": "add_project_note",
+            }
+            action_type = ACTION_MAP.get(laz_operation)
+            if action_type is None:
+                return finish({
+                    "action": "respond",
+                    "reply": f"L'opération '{laz_operation}' n'est pas encore supportée pour l'exécution dans Laz.",
+                })
+
+            # Vérifier que le jeton délégué a le scope d'écriture requis
+            required_scope = {
+                "create_task": "tasks:write",
+                "create_quote": "quotes:write",
+                "create_expense": "purchases:write",
+                "update_project": "projects:write",
+                "add_project_note": "projects:write",
+            }.get(action_type)
+            if required_scope and not delegated.has_scope(required_scope):
+                return finish({
+                    "action": "respond",
+                    "reply": f"Tu n'as pas les droits d'écriture nécessaires ({required_scope}) dans Laz pour cette action.",
+                })
+
+            # Créer l'action en attente avec expiration courte (15 min)
+            import uuid
+            pending = ProPendingAction(
+                artisan_id=request.artisan_id,
+                laz_company_id=laz_company_id,
+                delegated_token=delegated.access_token,
+                delegated_scopes_json=json.dumps(delegated.scopes),
+                action_type=action_type,
+                params_json=json.dumps(laz_params, ensure_ascii=False),
+                idempotency_key=f"pro-{request.artisan_id}-{uuid.uuid4().hex}",
+                status="pending",
+                expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15),
+            )
+            db.session.add(pending)
+            db.session.commit()
+
+            response["action"] = "confirm_needed"
+            response["pending_action"] = pending.to_dict()
+            response["proposed_actions"] = [{
+                "type": "laz_write",
+                "action_id": pending.id,
+                "operation": laz_operation,
+                "params": laz_params,
+                "requires_confirmation": True,
+                "target": "laz",
+                "confirm_url": f"/api/pro/v1/actions/{pending.id}/confirm",
+                "cancel_url": f"/api/pro/v1/actions/{pending.id}/cancel",
+            }]
+            response["reply"] = (
+                f"J'ai préparé l'action '{laz_operation}' dans Laz avec les paramètres fournis. "
+                "Confirme explicitement pour l'exécuter (valable 15 minutes). "
+                f"Action ID: {pending.id}."
+            )
         elif action not in {"respond", "clarify"}:
             return jsonify({"error": "Action de l'agent non reconnue."}), 502
         return finish(response)
@@ -2383,3 +2565,171 @@ def register_pro_routes(
         if not artisan or not lead:
             return jsonify({"error": "Opportunité indisponible."}), 404
         return jsonify({"lead": _public_lead_card(lead, lead_price_cents=lead_price_cents)})
+
+    # ------------------------------------------------------------------
+    # Gestion de la connexion Laz
+    # ------------------------------------------------------------------
+
+    @app.get("/api/pro/v1/integrations/laz/status")
+    @require_pro_agent
+    def pro_laz_status():
+        """Retourne le statut de la connexion Laz pour l'artisan."""
+        return jsonify({
+            "laz_configured": bool(os.environ.get("LAZ_API_URL")),
+            "laz_api_url": os.environ.get("LAZ_API_URL", ""),
+            "auth_flow": "authorization_code",
+            "note": (
+                "Flow sécurisé : le frontend Laz appelle /api/v1/integrations/pro/authorize "
+                "avec son JWT pour obtenir un code, puis transmet laz_auth_code + laz_company_id "
+                "à /api/pro/v1/chat. Pro échange le code server-to-server."
+            ),
+        })
+
+    @app.post("/api/pro/v1/integrations/laz/test")
+    @require_pro_agent
+    def pro_laz_test():
+        """Teste la connexion Laz avec un code d'autorisation."""
+        body = request.get_json(silent=True) or {}
+        laz_auth_code = body.get("laz_auth_code")
+        laz_company_id = body.get("laz_company_id")
+        if not laz_auth_code or not laz_company_id:
+            return jsonify({"error": "laz_auth_code et laz_company_id requis."}), 400
+        try:
+            delegated = get_delegated_token_from_code(laz_auth_code, laz_company_id)
+            projects = laz_list_projects(delegated)
+            return jsonify({
+                "success": True,
+                "projects_count": len(projects),
+                "scopes": delegated.scopes,
+                "company_id": delegated.company_id,
+            })
+        except LazConnectorError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 502
+
+    # ------------------------------------------------------------------
+    # Actions en attente de confirmation (écriture Laz)
+    # ------------------------------------------------------------------
+
+    def _get_pending_action(action_id, artisan_id):
+        """Récupère une action en attente en vérifiant la propriété."""
+        action = ProPendingAction.query.filter_by(
+            id=action_id,
+            artisan_id=artisan_id,
+        ).first()
+        if not action:
+            return None, (jsonify({"error": "Action introuvable."}), 404)
+        return action, None
+
+    @app.get("/api/pro/v1/actions")
+    @require_pro_agent
+    def pro_list_pending_actions():
+        """Liste les actions en attente de l'artisan."""
+        actions = ProPendingAction.query.filter_by(
+            artisan_id=request.artisan_id,
+        ).order_by(ProPendingAction.created_at.desc()).limit(20).all()
+        return jsonify({
+            "actions": [a.to_dict(include_params=False) for a in actions],
+            "total": len(actions),
+        })
+
+    @app.post("/api/pro/v1/actions/<int:action_id>/confirm")
+    @require_pro_agent
+    def pro_confirm_action(action_id):
+        """Confirme et exécute une action Laz en attente.
+
+        Vérifications :
+        - L'action appartient à l'artisan connecté
+        - Le statut est 'pending' (pas déjà exécutée/annulée)
+        - L'action n'est pas expirée
+        - Le jeton délégué Laz est encore valide
+        """
+        action, error = _get_pending_action(action_id, request.artisan_id)
+        if error:
+            return error
+
+        if action.status != "pending":
+            if action.status == "executed" and action.result_json:
+                # Idempotence : retourner le résultat déjà exécuté
+                return jsonify({
+                    "success": True,
+                    "already_executed": True,
+                    "action": action.to_dict(),
+                })
+            return jsonify({"error": f"Action déjà {action.status}."}), 409
+
+        if action.is_expired():
+            action.status = "expired"
+            db.session.commit()
+            return jsonify({"error": "Action expirée (validité 15 minutes)."}), 410
+
+        # Reconstruire le jeton délégué
+        from datetime import timezone as _tz
+        delegated = LazDelegatedToken(
+            access_token=action.delegated_token,
+            company_id=action.laz_company_id,
+            user_id="",
+            scopes=action.scopes(),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+
+        params = action.params()
+        action_type = action.action_type
+        idempotency_key = action.idempotency_key
+
+        try:
+            if action_type == "create_task":
+                result = laz_create_task(delegated, params, idempotency_key)
+            elif action_type == "create_quote":
+                result = laz_create_quote(delegated, params, idempotency_key)
+            elif action_type == "create_expense":
+                result = laz_create_expense(delegated, params, idempotency_key)
+            elif action_type == "update_project":
+                project_id = params.pop("project_id", None)
+                if not project_id:
+                    raise LazConnectorError("project_id requis pour update_project.")
+                result = laz_update_project(delegated, project_id, params, idempotency_key)
+            else:
+                raise LazConnectorError(f"Type d'action non supporté : {action_type}")
+
+            action.status = "executed"
+            action.result_json = json.dumps(result, ensure_ascii=False, default=str)
+            db.session.commit()
+            return jsonify({
+                "success": True,
+                "action": action.to_dict(),
+                "laz_result": result,
+            })
+
+        except LazConnectorError as exc:
+            action.status = "failed"
+            action.error_message = str(exc)
+            db.session.commit()
+            return jsonify({
+                "success": False,
+                "error": str(exc),
+                "action": action.to_dict(include_params=False),
+            }), 502
+        except Exception as exc:
+            logger.exception("Erreur exécution action %s", action_id)
+            action.status = "failed"
+            action.error_message = str(exc)[:500]
+            db.session.commit()
+            return jsonify({"error": "Erreur interne lors de l'exécution."}), 500
+
+    @app.post("/api/pro/v1/actions/<int:action_id>/cancel")
+    @require_pro_agent
+    def pro_cancel_action(action_id):
+        """Annule une action en attente."""
+        action, error = _get_pending_action(action_id, request.artisan_id)
+        if error:
+            return error
+
+        if action.status != "pending":
+            return jsonify({"error": f"Action déjà {action.status}."}), 409
+
+        action.status = "cancelled"
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "action": action.to_dict(include_params=False),
+        })

@@ -261,11 +261,11 @@ def test_run_text_provider_cloudflare_500_message_genrique():
 
 
 def test_pro_routes_agent_central_route_vers_cloudflare():
-    """Les 3 appels de pro_chat passent par Cloudflare ; l'extraction de
-    documents Pro (multimodal) reste sur la chaîne par défaut."""
+    """Les 4 appels de pro_chat passent par Cloudflare (3 principaux + 1 synthèse Laz) ;
+    l'extraction de documents Pro (multimodal) reste sur la chaîne par défaut."""
     from pathlib import Path
     source = Path("pro_routes.py").read_text(encoding="utf-8")
-    assert source.count('provider="cloudflare"') == 3
+    assert source.count('provider="cloudflare"') == 4
     assert "run_text(prompt, [(mime_type, data)])" in source  # documents inchangés
 
 

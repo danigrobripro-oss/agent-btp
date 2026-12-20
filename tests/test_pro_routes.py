@@ -758,7 +758,7 @@ class ProRoutesTests(unittest.TestCase):
                     total_tokens=19,
                 )
 
-        with patch("ai_services._get_providers", return_value=(FakeProvider(),)):
+        with patch("ai_services.create_providers", return_value=[FakeProvider()]):
             response = self.client.post(
                 "/api/pro/v1/chat",
                 headers=self.headers(self.pro_id),

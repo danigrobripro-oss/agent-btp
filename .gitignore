@@ -11,6 +11,8 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.env
+test_pro_server.db
 .ruff_cache/
 
 # Bases locales et journaux

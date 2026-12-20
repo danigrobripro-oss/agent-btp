@@ -301,3 +301,80 @@ class ProSubscription(db.Model):
         default=_utcnow,
         onupdate=_utcnow,
     )
+
+
+class ProPendingAction(db.Model):
+    """Action Laz en attente de confirmation utilisateur.
+
+    Stocke le jeton délégué Laz (expire automatiquement) et les paramètres
+    exacts de l'action. Une confirmation ne peut être utilisée qu'une seule fois.
+    """
+
+    __tablename__ = "pro_pending_actions"
+    __table_args__ = (
+        db.Index("idx_pro_pending_action_artisan_status", "artisan_id", "status"),
+        db.Index("idx_pro_pending_action_expires", "expires_at"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    laz_company_id = db.Column(db.String(64), nullable=False)
+    # Jeton délégué Laz (expire en 1h côté Laz). Stocké pour exécution différée.
+    delegated_token = db.Column(db.Text, nullable=False)
+    delegated_scopes_json = db.Column(db.Text, nullable=False, default="[]")
+    action_type = db.Column(db.String(50), nullable=False)  # create_task, create_quote, etc.
+    params_json = db.Column(db.Text, nullable=False, default="{}")
+    idempotency_key = db.Column(db.String(255), nullable=True)
+    status = db.Column(db.String(20), nullable=False, default="pending")  # pending|confirmed|executed|cancelled|expired
+    result_json = db.Column(db.Text, nullable=True)
+    error_message = db.Column(db.Text, nullable=True)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def params(self):
+        try:
+            return json.loads(self.params_json or "{}")
+        except (TypeError, ValueError):
+            return {}
+
+    def scopes(self):
+        try:
+            items = json.loads(self.delegated_scopes_json or "[]")
+            return items if isinstance(items, list) else []
+        except (TypeError, ValueError):
+            return []
+
+    def is_expired(self):
+        return datetime.now(timezone.utc).replace(tzinfo=None) >= self.expires_at
+
+    def to_dict(self, include_params=True):
+        result = {
+            "id": self.id,
+            "action_type": self.action_type,
+            "laz_company_id": self.laz_company_id,
+            "status": self.status,
+            "expires_at": self.expires_at.isoformat(),
+            "is_expired": self.is_expired(),
+            "created_at": self.created_at.isoformat(),
+        }
+        if include_params:
+            result["params"] = self.params()
+            result["scopes"] = self.scopes()
+        if self.result_json:
+            try:
+                result["result"] = json.loads(self.result_json)
+            except (TypeError, ValueError):
+                result["result"] = self.result_json
+        if self.error_message:
+            result["error"] = self.error_message
+        return result
