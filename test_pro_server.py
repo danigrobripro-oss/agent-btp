@@ -20,7 +20,7 @@ if os.path.exists(_test_db):
 # Secrets de test générés dynamiquement (jamais commités)
 TEST_SECRET = secrets.token_urlsafe(48)
 TEST_JWT_SECRET = secrets.token_urlsafe(48)
-TEST_LAZ_SECRET = "test-secret-32-chars-minimum-for-laz!!"
+TEST_LAZ_SECRET = os.environ.get("LAZ_CLIENT_SECRET", "")
 
 os.environ["DATABASE_URL"] = f"sqlite:///{_test_db}"
 os.environ["SECRET_KEY"] = TEST_SECRET
@@ -45,7 +45,7 @@ from database import db, Artisan
 from pro_models import ProPendingAction
 
 # JWT secret Laz de test (doit correspondre à celui du serveur Laz de test)
-LAZ_TEST_JWT_SECRET = "test-jwt-secret-key-32-chars-minimum!!"
+LAZ_TEST_JWT_SECRET = os.environ.get("JWT_SECRET_KEY", "")
 
 
 def create_test_app():

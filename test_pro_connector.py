@@ -20,7 +20,7 @@ if sys.stdout.encoding != "utf-8":
 # Config Pro pour pointer vers Laz de test
 os.environ["LAZ_API_URL"] = "http://127.0.0.1:8000"
 os.environ["LAZ_CLIENT_ID"] = "batiswift-pro"
-os.environ["LAZ_CLIENT_SECRET"] = "test-secret-32-chars-minimum-for-laz!!"
+os.environ.setdefault("LAZ_CLIENT_SECRET", "")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -40,7 +40,7 @@ from laz_connector import (
 )
 
 LAZ_URL = "http://127.0.0.1:8000"
-JWT_SECRET = "test-jwt-secret-key-32-chars-minimum!!"
+JWT_SECRET = os.environ.get("JWT_SECRET_KEY", "")
 
 
 def make_laz_token(user_id: str, company_id: str, role: str = "owner") -> str:
