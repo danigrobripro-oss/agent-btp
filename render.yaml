@@ -1,4 +1,13 @@
 services:
+  # Redis (Key Value) partage : requis en production par validate_rate_limit_storage_uri
+  # (fail-closed) pour RATELIMIT_STORAGE_URI. Internal-only : joignable uniquement
+  # par les services du meme environnement.
+  - type: keyvalue
+    name: agent-btp-ratelimit-cache
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
   - type: web
     name: agent-btp
     env: python
@@ -17,6 +26,12 @@ services:
         generateValue: true
       - key: JWT_SECRET
         generateValue: true
+      # Filé automatiquement depuis le service keyvalue ci-dessus (redis:// interne).
+      - key: RATELIMIT_STORAGE_URI
+        fromService:
+          name: agent-btp-ratelimit-cache
+          type: keyvalue
+          property: connectionString
       - key: DATABASE_URL
         sync: false
       - key: ADMIN_SECRET
@@ -29,6 +44,14 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.6-flash
+      # Cloudflare Workers AI (agent central Pro). Opt-in : sans ces variables,
+      # les appels Pro renvoient 503 (aucun repli automatique, par conception).
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_AI_MODEL
+        sync: false
       - key: OPENAI_COMPATIBLE_BASE_URL
         sync: false
       - key: OPENAI_COMPATIBLE_API_KEY
