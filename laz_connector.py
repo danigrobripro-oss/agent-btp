@@ -6,7 +6,6 @@ délégués courts avec scopes limités, émis par Laz.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -15,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
+from cryptography.fernet import Fernet
 
 logger = logging.getLogger("batiswift.pro.laz")
 
@@ -23,6 +23,27 @@ LAZ_API_URL = os.environ.get("LAZ_API_URL", "http://localhost:8000").rstrip("/")
 LAZ_CLIENT_ID = os.environ.get("LAZ_CLIENT_ID", "batiswift-pro")
 LAZ_CLIENT_SECRET = os.environ.get("LAZ_CLIENT_SECRET", "")
 LAZ_TIMEOUT_SECONDS = int(os.environ.get("LAZ_TIMEOUT_SECONDS", "10"))
+
+
+def _production_environment(env=None) -> bool:
+    """Détecte un environnement de production (même marqueurs que agent.py)."""
+    env = os.environ if env is None else env
+    markers = (
+        env.get("APP_ENV", ""),
+        env.get("FLASK_ENV", ""),
+        env.get("ENVIRONMENT", ""),
+    )
+    return any(
+        marker.strip().lower() in {"production", "prod"} for marker in markers
+    ) or env.get("RENDER", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+# En production, l'API Laz doit être jointe en HTTPS : toute autre URL
+# expose les jetons délégués en clair sur le réseau (refus de démarrage).
+if _production_environment() and not LAZ_API_URL.startswith("https://"):
+    raise RuntimeError(
+        f"LAZ_API_URL must use HTTPS in production (got {LAZ_API_URL!r})."
+    )
 
 # Scopes disponibles
 READ_SCOPES = [
@@ -46,6 +67,7 @@ WRITE_SCOPES = [
     "tasks:write",
     "documents:write",
     "contacts:write",
+    "finance:write",
 ]
 
 
@@ -56,6 +78,78 @@ class LazConnectorError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+
+
+# ---------------------------------------------------------------------------
+# Chiffrement au repos des jetons délégués (ProPendingAction.delegated_token)
+# ---------------------------------------------------------------------------
+# La clé PRO_TOKEN_ENC_KEY est une clé Fernet (32 octets urlsafe base64,
+# soit la sortie de Fernet.generate_key()). En production son absence
+# REFUSE le chiffrement/déchiffrement (et donc la route concernée) ;
+# en développement, une clé éphémère est générée avec un avertissement
+# (les jetons chiffrés ne seraient pas lisibles après un redémarrage).
+# Générer une clé : python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+
+_EPHEMERAL_TOKEN_FERNET: Fernet | None = None
+
+
+def _token_fernet() -> Fernet:
+    """Renvoie le Fernet de chiffrement des jetons délégués (clé lue à chaque appel)."""
+    global _EPHEMERAL_TOKEN_FERNET
+    raw_key = os.environ.get("PRO_TOKEN_ENC_KEY", "").strip()
+    if raw_key:
+        try:
+            return Fernet(raw_key.encode("utf-8"))
+        except Exception as exc:
+            raise LazConnectorError(
+                f"PRO_TOKEN_ENC_KEY invalide (clé Fernet attendue) : {exc}",
+                code="BAD_TOKEN_ENC_KEY",
+            ) from exc
+    if _production_environment():
+        raise LazConnectorError(
+            "PRO_TOKEN_ENC_KEY absente en production : chiffrement des jetons "
+            "délégués impossible (refus de la route concernée).",
+            code="TOKEN_ENC_KEY_MISSING",
+        )
+    if _EPHEMERAL_TOKEN_FERNET is None:
+        _EPHEMERAL_TOKEN_FERNET = Fernet(Fernet.generate_key())
+        logger.warning(
+            "PRO_TOKEN_ENC_KEY absente : clé éphémère générée pour le "
+            "chiffrement des jetons délégués (DÉVELOPPEMENT uniquement — "
+            "les jetons chiffrés ne seront pas lisibles après redémarrage)."
+        )
+    return _EPHEMERAL_TOKEN_FERNET
+
+
+def token_encryption_available() -> bool:
+    """True si le chiffrement des jetons délégués est utilisable."""
+    try:
+        _token_fernet()
+        return True
+    except LazConnectorError:
+        return False
+
+
+def encrypt_delegated_token(plaintext: str) -> str:
+    """Chiffre un jeton délégué Laz avant stockage en base (Fernet)."""
+    return _token_fernet().encrypt(plaintext.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_delegated_token(ciphertext: str) -> str:
+    """Déchiffre un jeton délégué Laz stocké en base.
+
+    Lève LazConnectorError si la clé est absente/invalide ou si le
+    ciphertext ne correspond pas (ancien jeton en clair, clé changée).
+    """
+    try:
+        return _token_fernet().decrypt(ciphertext.encode("utf-8")).decode("utf-8")
+    except LazConnectorError:
+        raise
+    except Exception as exc:
+        raise LazConnectorError(
+            f"Jeton délégué illisible (clé absente ou changée) : {exc}",
+            code="TOKEN_DECRYPT_FAILED",
+        ) from exc
 
 
 @dataclass
@@ -75,12 +169,12 @@ class LazDelegatedToken:
         return scope in self.scopes or "admin" in self.scopes
 
 
-# Cache en mémoire des jetons délégués (clé: hash du token utilisateur Laz)
-_token_cache: dict[str, LazDelegatedToken] = {}
-
-
-def _hash(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+# Cache en mémoire des jetons délégués : SUPPRIMÉ (lot D).
+# L'unique flow actif est l'échange de code d'autorisation à usage unique
+# (get_delegated_token_from_code) ; aucun jeton n'est mis en cache côté Pro.
+# L'ancienne variante get_delegated_token (cache keyé sur le JWT utilisateur
+# Laz) était du code mort : le JWT ne transite jamais par Pro dans le flow
+# sécurisé authorization_code, et la fonction n'avait aucun appelant.
 
 
 def get_laz_capabilities(laz_jwt: str) -> dict[str, Any]:
@@ -96,33 +190,6 @@ def get_laz_capabilities(laz_jwt: str) -> dict[str, Any]:
     except requests.RequestException as exc:
         logger.error("Erreur Lazy capabilities: %s", exc)
         raise LazConnectorError(f"Laz indisponible: {exc}") from exc
-
-
-def request_laz_authorization(
-    laz_jwt: str,
-    company_id: str,
-    scopes: list[str] | None = None,
-) -> dict[str, Any]:
-    """Demande un code d'autorisation à Laz au nom de l'utilisateur."""
-    if scopes is None:
-        scopes = READ_SCOPES.copy()
-
-    try:
-        response = requests.post(
-            f"{LAZ_API_URL}/api/v1/integrations/pro/authorize",
-            headers={"Authorization": f"Bearer {laz_jwt}"},
-            json={
-                "pro_client_id": LAZ_CLIENT_ID,
-                "scopes": scopes,
-                "company_id": company_id,
-            },
-            timeout=LAZ_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException as exc:
-        logger.error("Erreur Lazy authorization: %s", exc)
-        raise LazConnectorError(f"Autorisation Laz refusée: {exc}") from exc
 
 
 def exchange_laz_code(authorization_code: str) -> dict[str, Any]:
@@ -169,51 +236,6 @@ def get_delegated_token_from_code(authorization_code: str, company_id: str) -> L
     )
 
 
-def get_delegated_token(laz_jwt: str, company_id: str, scopes: list[str] | None = None) -> LazDelegatedToken:
-    """Obtient (ou renouvelle) un jeton délégué Laz pour l'utilisateur.
-
-    Utilise un cache en mémoire pour éviter les.allers-retours inutiles.
-    """
-    cache_key = _hash(f"{laz_jwt}:{company_id}")
-
-    cached = _token_cache.get(cache_key)
-    if cached and not cached.is_expired():
-        # Vérifier que les scopes demandés sont couverts
-        if scopes is None or all(cached.has_scope(s) for s in scopes):
-            return cached
-
-    # Pas de jeton valide en cache : demander une nouvelle autorisation
-    auth_result = request_laz_authorization(laz_jwt, company_id, scopes)
-    code = auth_result.get("authorization_code")
-    if not code:
-        raise LazConnectorError("Pas de code d'autorisation reçu de Laz.")
-
-    token_result = exchange_laz_code(code)
-    raw_token = token_result.get("access_token")
-    if not raw_token:
-        raise LazConnectorError("Pas de jeton reçu de Laz.")
-
-    expires_in = token_result.get("expires_in", 3600)
-    delegated = LazDelegatedToken(
-        access_token=raw_token,
-        company_id=token_result.get("company_id", company_id),
-        user_id=token_result.get("user_id", ""),
-        scopes=token_result.get("scopes", []),
-        expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in - 60),  # marge 60s
-    )
-    _token_cache[cache_key] = delegated
-    return delegated
-
-
-def clear_token_cache(laz_jwt: str | None = None, company_id: str | None = None) -> None:
-    """ Vide le cache de jetons (pour déconnexion ou révocation)."""
-    if laz_jwt is None and company_id is None:
-        _token_cache.clear()
-        return
-    if laz_jwt and company_id:
-        _token_cache.pop(_hash(f"{laz_jwt}:{company_id}"), None)
-
-
 # ---------------------------------------------------------------------------
 # Appels aux endpoints Laz avec jeton délégué
 # ---------------------------------------------------------------------------
@@ -228,8 +250,7 @@ def _laz_get(delegated: LazDelegatedToken, path: str, params: dict | None = None
             timeout=LAZ_TIMEOUT_SECONDS,
         )
         if response.status_code == 401:
-            # Jeton expiré : invalider le cache
-            clear_token_cache()
+            # Jeton expiré ou révoqué côté Laz.
             raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
         response.raise_for_status()
         return response.json()
@@ -257,7 +278,6 @@ def _laz_post(
             timeout=LAZ_TIMEOUT_SECONDS,
         )
         if response.status_code == 401:
-            clear_token_cache()
             raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
         if response.status_code == 409:
             # Conflit d'idempotence ou autre
@@ -345,17 +365,14 @@ def laz_create_task(delegated: LazDelegatedToken, task_data: dict, idempotency_k
     return _laz_post(delegated, "/tasks", task_data, idempotency_key)
 
 
-def laz_create_quote(delegated: LazDelegatedToken, quote_data: dict, idempotency_key: str) -> dict:
-    """Crée un devis dans Laz (nécessite validation utilisateur)."""
-    if not delegated.has_scope("quotes:write"):
-        raise LazConnectorError("Scope quotes:write requis.", status_code=403, code="FORBIDDEN")
-    return _laz_post(delegated, "/quotes", quote_data, idempotency_key)
-
-
 def laz_create_expense(delegated: LazDelegatedToken, expense_data: dict, idempotency_key: str) -> dict:
-    """Crée une dépense dans Laz (nécessite validation utilisateur)."""
-    if not delegated.has_scope("purchases:write") and not delegated.has_scope("finance:write"):
-        raise LazConnectorError("Scope purchases:write ou finance:write requis.", status_code=403, code="FORBIDDEN")
+    """Crée une dépense dans Laz (nécessite validation utilisateur).
+
+    Correction lot E (audit connecteur) : Laz exige finance:write sur
+    POST /expenses. Aligné : le scope requis est finance:write uniquement.
+    """
+    if not delegated.has_scope("finance:write"):
+        raise LazConnectorError("Scope finance:write requis.", status_code=403, code="FORBIDDEN")
     return _laz_post(delegated, "/expenses", expense_data, idempotency_key)
 
 
@@ -374,7 +391,6 @@ def laz_update_project(delegated: LazDelegatedToken, project_id: str, update_dat
             timeout=LAZ_TIMEOUT_SECONDS,
         )
         if response.status_code == 401:
-            clear_token_cache()
             raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
         response.raise_for_status()
         return response.json()
@@ -404,3 +420,15 @@ def laz_get_dashboard_summary(delegated: LazDelegatedToken) -> dict:
 def laz_search(delegated: LazDelegatedToken, query: str) -> dict:
     """Recherche globale dans Laz."""
     return _laz_get(delegated, "/search", {"q": query})
+
+
+def laz_create_contact(delegated: LazDelegatedToken, contact_data: dict, idempotency_key: str) -> dict:
+    """Crée un contact dans Laz (synchro Marketplace→Laz, lot E).
+
+    Nécessite le scope contacts:write. L'idempotence est garantie par
+    Idempotency-Key côté Laz (middleware) et par leMarketplaceLeadLink
+    (dé-dup lead↔contact).
+    """
+    if not delegated.has_scope("contacts:write"):
+        raise LazConnectorError("Scope contacts:write requis.", status_code=403, code="FORBIDDEN")
+    return _laz_post(delegated, "/contacts", contact_data, idempotency_key)

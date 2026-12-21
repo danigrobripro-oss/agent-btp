@@ -231,6 +231,10 @@ class SchedulerConfigTests(unittest.TestCase):
                 "RATELIMIT_STORAGE_URI": "memory://",
                 "DATABASE_URL": "sqlite://",
                 "IS_TEST_MODE": "true",
+                # Exigence de config production : le connecteur Laz doit
+                # utiliser HTTPS (sinon l'import agent échoue sur ce point
+                # avant d'atteindre la validation du rate limit).
+                "LAZ_API_URL": "https://laz.example.com",
             }
         )
         proc = subprocess.run(

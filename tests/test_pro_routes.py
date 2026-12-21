@@ -28,6 +28,7 @@ from ai_models import (
     AIFollowUpLog,
 )
 from database import Artisan, ArtisanAISubscription, Lead, db
+from entitlements import Entitlement, SubscriptionEvent
 from ai_providers import ProviderResponse
 from pro_models import (
     MarketplaceSearchPreference,
@@ -69,6 +70,8 @@ class ProRoutesTests(unittest.TestCase):
             MarketplaceSearchPreference.query.delete()
             ArtisanAISubscription.query.delete()
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
         self.pro_id = self.create_artisan(is_pro=True)
@@ -350,7 +353,12 @@ class ProRoutesTests(unittest.TestCase):
         self.assertFalse(status.json["access"])
         self.assertEqual(search.status_code, 403)
 
-    def test_legacy_plan_does_not_grant_new_pro_agent_access(self):
+    def test_legacy_fields_grant_no_pro_access(self):
+        """Regle produit : Bat iSwift n'est pas commercialise, aucun
+        abonnement historique n'est preserve. Sans entitlement dans le
+        registre central, require_pro_agent refuse (403) meme si
+        Artisan.plan='pro' et subscription_active=True : les champs legacy
+        ne donnent aucun droit et ne sont pas derives."""
         legacy_id = self.create_artisan(is_pro=True)
 
         status = self.client.get(
@@ -364,8 +372,42 @@ class ProRoutesTests(unittest.TestCase):
         )
 
         self.assertFalse(status.json["access"])
-        self.assertTrue(status.json["legacy_plan_access"])
         self.assertEqual(search.status_code, 403)
+        with agent.app.app_context():
+            self.assertEqual(
+                Entitlement.query.filter_by(artisan_id=legacy_id).count(), 0
+            )
+            self.assertEqual(
+                SubscriptionEvent.query.filter_by(
+                    artisan_id=legacy_id, event_type="entitlement_derived"
+                ).count(), 0,
+            )
+
+    def test_new_checkout_allows_legacy_fields_without_entitlement(self):
+        """Sans entitlement registre, les champs legacy ne donnent aucun droit
+        et ne bloquent pas non plus le checkout central : la souscription suit
+        l'architecture cible (offre par defaut pro_independant)."""
+        legacy_id = self.create_artisan(is_pro=True)
+        checkout = SimpleNamespace(
+            id="cs_legacy_fields_checkout",
+            url="https://checkout.stripe.test/session",
+            expires_at=int(time.time()) + 3600,
+        )
+        with patch.dict(os.environ, {"STRIPE_PRICE_BATISWIFT_PRO": "price_test_pro"}), patch.object(
+            agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch("agent.stripe.checkout.Session.create", return_value=checkout) as create:
+            response = self.client.post(
+                "/api/pro/v1/checkout",
+                headers=self.headers(legacy_id),
+            )
+
+        self.assertEqual(response.status_code, 200)
+        create.assert_called_once()
+        with agent.app.app_context():
+            subscription = ProSubscription.query.filter_by(
+                stripe_checkout_session_id="cs_legacy_fields_checkout"
+            ).one()
+            self.assertEqual(subscription.plan_code, "pro_independant")
 
     def test_new_checkout_stays_closed_without_approved_price_configuration(self):
         artisan_id = self.create_artisan()
@@ -461,23 +503,11 @@ class ProRoutesTests(unittest.TestCase):
             headers=self.headers(artisan_id),
         )
         self.assertTrue(status.json["access"])
-        self.assertFalse(status.json["legacy_plan_access"])
-
-    def test_new_checkout_blocks_double_billing_for_legacy_subscribers(self):
-        legacy_id = self.create_artisan(is_pro=True)
-        with patch.dict(os.environ, {"STRIPE_PRICE_BATISWIFT_PRO": "price_test_pro"}), patch.object(
-            agent.stripe, "api_key", "sk_test_placeholder"
-        ), patch("agent.stripe.checkout.Session.create") as create:
-            response = self.client.post(
-                "/api/pro/v1/checkout",
-                headers=self.headers(legacy_id),
-            )
-
-        self.assertEqual(response.status_code, 409)
-        self.assertTrue(response.json["legacy_subscription_active"])
-        create.assert_not_called()
+        self.assertNotIn("legacy_plan_access", status.json)
 
     def test_legacy_checkout_webhook_does_not_grant_new_pro_access(self):
+        """Une session checkout de type legacy (offre retiree) est accusee sans
+        effet : aucun champ legacy modifie, aucun entitlement, aucun acces."""
         artisan_id = self.create_artisan()
         event = {
             "type": "checkout.session.completed",
@@ -503,10 +533,18 @@ class ProRoutesTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(status.json["legacy_plan_access"])
         self.assertFalse(status.json["access"])
+        with agent.app.app_context():
+            artisan = db.session.get(Artisan, artisan_id)
+            self.assertNotEqual(artisan.plan, "pro")
+            self.assertFalse(artisan.subscription_active)
+            self.assertEqual(
+                Entitlement.query.filter_by(artisan_id=artisan_id).count(), 0
+            )
 
-    def test_failed_unrelated_subscription_does_not_revoke_legacy_plan(self):
+    def test_failed_unrelated_subscription_does_not_revoke_pro_access(self):
+        """Un paiement échoué sur un abonnement sans rapport ne révoque pas
+        le droit Pro du registre."""
         with agent.app.app_context():
             artisan = db.session.get(Artisan, self.pro_id)
             artisan.stripe_customer_id = "cus_shared"
@@ -529,7 +567,6 @@ class ProRoutesTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(status.json["legacy_plan_access"])
         self.assertTrue(status.json["access"])
 
     def test_new_subscription_webhooks_sync_past_due_renewal_and_cancellation(self):
@@ -590,25 +627,95 @@ class ProRoutesTests(unittest.TestCase):
         self.assertEqual(delayed_checkout.status_code, 200)
         self.assertFalse(status_after_cancel.json["access"])
 
-    def test_active_pro_subscription_does_not_create_duplicate_checkout(self):
-        response = self.client.post(
-            "/api/create-subscription",
-            headers=self.headers(self.pro_id),
+    def test_legacy_checkout_route_delegates_to_central_checkout(self):
+        """/api/create-subscription (route de compatibilite conservee) delegue
+        au checkout central : une seule logique de checkout, droits
+        centralises. Corps JSON vide -> offre par defaut pro_independant."""
+        artisan_id = self.create_artisan()
+        checkout = SimpleNamespace(
+            id="cs_legacy_delegated",
+            url="https://checkout.stripe.test/session",
+            expires_at=int(time.time()) + 3600,
         )
-        self.assertEqual(response.status_code, 409)
-        self.assertTrue(response.json["already_active"])
+        with patch.dict(os.environ, {"STRIPE_PRICE_PRO_INDEPENDANT": "price_indep_test"}), patch.object(
+            agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch("agent.stripe.checkout.Session.create", return_value=checkout) as create:
+            response = self.client.post(
+                "/api/create-subscription",
+                headers=self.headers(artisan_id),
+            )
 
-    def test_new_pro_subscription_blocks_legacy_checkout_to_avoid_double_billing(self):
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["checkout_url"], checkout.url)
+        self.assertEqual(
+            create.call_args.kwargs["line_items"],
+            [{"price": "price_indep_test", "quantity": 1}],
+        )
+        with agent.app.app_context():
+            subscription = ProSubscription.query.filter_by(
+                stripe_checkout_session_id="cs_legacy_delegated"
+            ).one()
+            self.assertEqual(subscription.plan_code, "pro_independant")
+
+    def test_legacy_checkout_route_forwards_plan_body(self):
+        """La delegation transmet le corps JSON : plan pro_equipe demande et
+        price ID specifique utilise."""
+        artisan_id = self.create_artisan()
+        checkout = SimpleNamespace(
+            id="cs_legacy_equipe",
+            url="https://checkout.stripe.test/session",
+            expires_at=int(time.time()) + 3600,
+        )
+        with patch.dict(os.environ, {"STRIPE_PRICE_PRO_EQUIPE": "price_equipe_test"}), patch.object(
+            agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch("agent.stripe.checkout.Session.create", return_value=checkout) as create:
+            response = self.client.post(
+                "/api/create-subscription",
+                headers=self.headers(artisan_id),
+                json={"plan": "pro_equipe"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            create.call_args.kwargs["line_items"],
+            [{"price": "price_equipe_test", "quantity": 1}],
+        )
+        with agent.app.app_context():
+            subscription = ProSubscription.query.filter_by(
+                stripe_checkout_session_id="cs_legacy_equipe"
+            ).one()
+            self.assertEqual(subscription.plan_code, "pro_equipe")
+
+    def test_legacy_checkout_route_503_if_central_view_missing(self):
+        """Si la vue du checkout central est introuvable : 503 + pointeur."""
+        artisan_id = self.create_artisan()
+        view_functions = dict(agent.app.view_functions)
+        view_functions.pop("pro_checkout_create", None)
+        with patch.object(agent.app, "view_functions", view_functions):
+            response = self.client.post(
+                "/api/create-subscription",
+                headers=self.headers(artisan_id),
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json["use"], "/api/pro/v1/checkout")
+
+    def test_new_checkout_blocks_double_billing_for_active_subscriber(self):
+        """Double facturation impossible : un droit Pro actif dans le registre
+        (derive d'un ProSubscription actif) bloque tout nouveau checkout."""
         artisan_id = self.create_artisan()
         self.activate_pro_agent(artisan_id)
 
-        response = self.client.post(
-            "/api/create-subscription",
-            headers=self.headers(artisan_id),
-        )
+        with patch.dict(os.environ, {"STRIPE_PRICE_BATISWIFT_PRO": "price_test_pro"}), patch.object(
+            agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch("agent.stripe.checkout.Session.create") as create:
+            response = self.client.post(
+                "/api/pro/v1/checkout",
+                headers=self.headers(artisan_id),
+            )
 
         self.assertEqual(response.status_code, 409)
-        self.assertTrue(response.json["new_pro_subscription"])
+        self.assertTrue(response.json["already_active"])
+        create.assert_not_called()
 
     def test_chat_dispatches_only_to_an_active_legacy_skill(self):
         with agent.app.app_context():

@@ -37,6 +37,9 @@ def test_fresh_database_migrates_and_keeps_existing_rows():
             "ai_usage_events",
             "scheduler_job_states",
             "scheduler_job_deliveries",
+            "plan_definitions",
+            "entitlements",
+            "subscription_events",
         } <= tables
         connection.execute(
             text(

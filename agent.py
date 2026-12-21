@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 import requests
 from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
-from flask import Flask, g, request, jsonify, redirect
+from flask import Flask, g, request, jsonify, redirect, current_app
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -47,6 +47,7 @@ from database import (
     LeadPaymentAttempt,
     Avis,
     LeadAccessLog,
+    StripeProcessedEvent,
     ArtisanAISubscription,
     Notification,
     init_db,
@@ -56,7 +57,21 @@ from ai_models import AIUsageEvent
 from ai_services import AIUnavailable, run_json, run_text, set_usage_sink
 from ai_providers import provider_configurations, selected_provider_names
 from pro_routes import register_pro_routes
-from pro_models import ProSubscription
+from pro_models import ProSubscription, LazConnection
+from laz_connector import (
+    LazConnectorError,
+    LazDelegatedToken,
+    decrypt_delegated_token,
+    laz_create_contact,
+)
+from entitlements import (
+    Entitlement,
+    catalogue_by_code,
+    get_effective_rights,
+    register_entitlement_routes,
+    upsert_ai_module_entitlement,
+    upsert_pro_entitlement,
+)
 from lead_pricing import classify_and_price_lead, evaluate_lead_quality
 
 load_dotenv()
@@ -203,6 +218,19 @@ def rate_limit_exceeded(e):
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://batiswift.com").rstrip("/")
 BACKEND_URL = os.environ.get("BACKEND_URL", "https://agent-btp.onrender.com").rstrip("/")
 DIRECT_REQUEST_CONSENT_VERSION = "direct-request-v1"
+# Version du texte de consentement présenté dans le flux de demande
+# « générale » (/api/client/request) pour autoriser la TRANSMISSION des
+# coordonnées (nom + téléphone) à des artisans partenaires payants.
+# Ne couvre PAS la prospection téléphonique ni électronique (finalités
+# distinctes nécessitant leurs propres autorisations — voir
+# docs/rgpd-consentement.md).
+GENERAL_REQUEST_CONSENT_VERSION = "general-request-v1"
+GENERAL_REQUEST_CONSENT_TEXT = (
+    "J'autorise BâtiSwift à transmettre mon nom et mon numéro de téléphone "
+    "aux artisans inscrits sur la marketplace qui achèteront ma demande de "
+    "devis, afin qu'ils puissent me recontacter. Cette autorisation ne vaut "
+    "pas autorisation de prospection commerciale téléphonique ou électronique."
+)
 
 CORS_ORIGINS = [
     FRONTEND_URL,
@@ -296,19 +324,24 @@ def stripe_preflight():
 IS_TEST_MODE = os.environ.get("IS_TEST_MODE", "false").lower() == "true"
 
 
-def validate_production_config(environ=None):
-    """Reject known/default signing keys before serving a production app."""
-    env = os.environ if environ is None else environ
+def _production_environment(env=None):
+    """Détecte un environnement de production (APP_ENV/FLASK_ENV/ENVIRONMENT/RENDER)."""
+    env = os.environ if env is None else env
     production_markers = (
         env.get("APP_ENV", ""),
         env.get("FLASK_ENV", ""),
         env.get("ENVIRONMENT", ""),
     )
-    is_production = any(
+    return any(
         marker.strip().lower() in {"production", "prod"}
         for marker in production_markers
     ) or env.get("RENDER", "").strip().lower() in {"1", "true", "yes", "on"}
-    if not is_production:
+
+
+def validate_production_config(environ=None):
+    """Reject known/default signing keys before serving a production app."""
+    env = os.environ if environ is None else environ
+    if not _production_environment(env):
         return True
 
     secret_key = env.get("SECRET_KEY", "")
@@ -350,7 +383,12 @@ def validate_production_config(environ=None):
     if not database_url.startswith(("postgres://", "postgresql://", "postgresql+")):
         raise RuntimeError("DATABASE_URL must reference PostgreSQL in production.")
     payments_enabled = env.get("LEAD_PAYMENTS_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
-    paid_prices = any(env.get(name, "").strip() for name in ("STRIPE_PRICE_BATISWIFT_PRO", "STRIPE_SUBSCRIPTION_PRICE_ID"))
+    paid_prices = any(env.get(name, "").strip() for name in (
+        "STRIPE_PRICE_BATISWIFT_PRO",
+        "STRIPE_SUBSCRIPTION_PRICE_ID",
+        "STRIPE_PRICE_PRO_INDEPENDANT",
+        "STRIPE_PRICE_PRO_EQUIPE",
+    ))
     if payments_enabled or paid_prices:
         for name in ("STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET"):
             if not env.get(name, "").strip():
@@ -378,9 +416,7 @@ def _user_rate_limit_key():
     authorization = request.headers.get("Authorization", "")
     if authorization.startswith("Bearer "):
         try:
-            payload = jwt.decode(
-                authorization[7:].strip(), JWT_SECRET, algorithms=["HS256"]
-            )
+            payload = decode_agent_token(authorization[7:].strip())
             subject = str(payload.get("sub", "")).strip()
             if subject:
                 return f"user:{subject}"
@@ -464,8 +500,24 @@ def _ensure_db_ready():
 # ============================================================
 # JWT
 # ============================================================
-JWT_SECRET = os.environ.get("JWT_SECRET", app.config["SECRET_KEY"])
-JWT_EXPIRATION_HOURS = int(os.environ.get("JWT_EXPIRATION_HOURS", "720"))
+# Jeton agent-btp : HS256 avec SON PROPRE secret (jamais partagé avec Laz).
+# Les claims iss/aud sont obligatoires à l'émission ET à la validation.
+JWT_ISSUER = os.environ.get("JWT_ISSUER", "agent-btp")
+JWT_AUDIENCE = os.environ.get("JWT_AUDIENCE", "batiswift-ecosystem")
+JWT_EXPIRATION_HOURS = int(os.environ.get("JWT_EXPIRATION_HOURS", "168"))
+
+_jwt_secret_env = os.environ.get("JWT_SECRET", "").strip()
+if _jwt_secret_env:
+    JWT_SECRET = _jwt_secret_env
+elif _production_environment():
+    # En production, AUCUN repli sur la SECRET_KEY Flask : refus de démarrage.
+    raise RuntimeError(
+        "JWT_SECRET must be explicitly configured in production "
+        "(no fallback on Flask SECRET_KEY)."
+    )
+else:
+    # Développement uniquement : repli toléré sur la SECRET_KEY Flask.
+    JWT_SECRET = app.config["SECRET_KEY"]
 
 
 def create_token(artisan_id):
@@ -474,8 +526,26 @@ def create_token(artisan_id):
         "sub": str(artisan_id),
         "iat": now,
         "exp": now + timedelta(hours=JWT_EXPIRATION_HOURS),
+        "iss": JWT_ISSUER,
+        "aud": JWT_AUDIENCE,
     }
     return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+
+def decode_agent_token(token):
+    """Décode un jeton agent-btp en imposant signature HS256, iss et aud.
+
+    Lève jwt.InvalidTokenError (dont InvalidIssuerError /
+    InvalidAudienceError) si le jeton est invalide, expiré, émis par un
+    autre service (iss) ou destiné à une autre audience (aud).
+    """
+    return jwt.decode(
+        token,
+        JWT_SECRET,
+        algorithms=["HS256"],
+        issuer=JWT_ISSUER,
+        audience=JWT_AUDIENCE,
+    )
 
 
 def require_auth(f):
@@ -490,7 +560,7 @@ def require_auth(f):
             return jsonify({"error": "Token manquant."}), 401
 
         try:
-            payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+            payload = decode_agent_token(token)
             artisan_id = payload.get("sub")
             if not artisan_id:
                 return jsonify({"error": "Token invalide."}), 401
@@ -539,16 +609,20 @@ app.register_blueprint(ai_blueprint, url_prefix="/api/ai")
 
 
 def require_pro(f):
-    """Auth + rôle artisan + abonnement Pro actif (19€/mois)."""
+    """Auth + rôle artisan + droit Pro actif dans le registre central.
+
+    Le registre (Entitlement) est l'unique reference des decisions de droits.
+    Les champs legacy Artisan.plan/subscription_active ne donnent aucun droit.
+    """
     @wraps(f)
     @require_artisan
     def decorated(*args, **kwargs):
         artisan = db.session.get(Artisan, request.artisan_id)
         if not artisan:
             return jsonify({"error": "Compte introuvable."}), 404
-        is_pro = getattr(artisan, "plan", "free") == "pro" and getattr(artisan, "subscription_active", False)
-        if not is_pro:
-            return jsonify({"error": "Cette fonctionnalité est réservée aux abonnés BâtiSwift Pro (19€/mois)."}), 403
+        rights = get_effective_rights(artisan.id)
+        if not rights.get("pro_active"):
+            return jsonify({"error": "Cette fonctionnalité est réservée aux abonnés BâtiSwift Pro."}), 403
         return f(*args, **kwargs)
 
     return decorated
@@ -636,18 +710,39 @@ register_pro_routes(
     lead_price_cents=LEAD_PRICE_CENTS,
 )
 
+register_entitlement_routes(
+    app,
+    user_rate_limit=lambda limit: limiter.limit(
+        limit, key_func=_user_rate_limit_key
+    ),
+)
+
+
+def lead_contact_access_refusal_reason(artisan, lead):
+    """Retourne le motif de refus d'accès aux coordonnées, ou None si autorisé.
+
+    RGPD : l'accès aux coordonnées d'un lead suppose que l'artisan en est
+    l'acheteur exclusif (statut « acheté ») ET que la personne a autorisé
+    la transmission de ses coordonnées (consentement_coordonnees).
+    Les leads historiques sans consentement démontré restent bloqués :
+    aucun faux consentement n'est créé pour les rendre commercialisables.
+    """
+    if not artisan or not lead:
+        return "artisan_ou_lead_invalide"
+    if lead.artisan_id is None:
+        return "lead_non_attribue"
+    if lead.artisan_id != artisan.id:
+        return "lead_appartient_a_un_autre_artisan"
+    if lead.statut != "acheté":
+        return "lead_non_achete"
+    if not getattr(lead, "consentement_coordonnees", False):
+        return "consentement_transmission_absent"
+    return None
+
 
 def artisan_can_access_lead_contact(artisan, lead):
     """Contrôle d'accès centralisé aux coordonnées privées d'un lead."""
-    if not artisan or not lead:
-        return False
-    if lead.artisan_id is None:
-        return False
-    if lead.artisan_id != artisan.id:
-        return False
-    if lead.statut != "acheté":
-        return False
-    return True
+    return lead_contact_access_refusal_reason(artisan, lead) is None
 
 
 def log_lead_access(artisan_id, lead_id):
@@ -669,6 +764,32 @@ def log_lead_access(artisan_id, lead_id):
     except Exception as exc:
         logger.warning(
             "Impossible de tracer l'accès artisan=%s lead=%s : %s",
+            artisan_id, lead_id, exc,
+        )
+
+
+def log_lead_access_refusal(artisan_id, lead_id, motif):
+    """Journalise un REFUS d'accès aux coordonnées (RGPD / sécurité).
+
+    Trace en base (lead_access_logs.refuse=True, motif) et dans les logs
+    applicatifs tout accès refusé, notamment lorsque l'autorisation de
+    transmission des coordonnées est absente. Silencieuse en cas d'erreur.
+    """
+    logger.warning(
+        "Accès coordonnées REFUSÉ artisan=%s lead=%s motif=%s",
+        artisan_id, lead_id, motif,
+    )
+    try:
+        entry = LeadAccessLog(
+            artisan_id=artisan_id,
+            lead_id=lead_id,
+            refuse=True,
+            motif=str(motif)[:120],
+        )
+        db.session.add(entry)
+    except Exception as exc:
+        logger.warning(
+            "Impossible de tracer le refus artisan=%s lead=%s : %s",
             artisan_id, lead_id, exc,
         )
 # ============================================================
@@ -889,6 +1010,11 @@ def send_welcome_email(artisan):
 
 
 def generate_email_content(type_email, artisan, lead=None, extra=None):
+    # RGPD : les coordonnées du client ne sont jamais transmises par email
+    # à un artisan sans autorisation de transmission.
+    contact_autorise = bool(
+        lead is not None and getattr(lead, "consentement_coordonnees", False)
+    )
     if type_email == "new_lead":
         prompt = f"""Rédige un email HTML court pour l'artisan {artisan.nom} concernant un nouveau lead disponible.
 Lead : {lead.client_ville} — {lead.type_travaux} — urgence {lead.urgence} — {(lead.description or '')[:160]}.
@@ -896,13 +1022,22 @@ Invite à consulter le dashboard pour acheter le lead (10€).
 Réponds uniquement avec un JSON valide : {{"subject":"...","html":"..."}}"""
         fallback = ("🔔 Nouveau lead BâtiSwift", f"<p>Nouveau lead à {lead.client_ville} pour {lead.type_travaux}.</p><p><a href=\"{FRONTEND_URL}/dashboard.html\">Voir le lead</a></p>")
     elif type_email == "lead_purchased":
-        prompt = f"""Rédige un email HTML de confirmation pour {artisan.nom} qui vient d'acheter un lead.
+        if contact_autorise:
+            prompt = f"""Rédige un email HTML de confirmation pour {artisan.nom} qui vient d'acheter un lead.
 Client : {lead.client_nom} — téléphone : {lead.client_telephone} — ville : {lead.client_ville} — travaux : {lead.type_travaux} — description : {lead.description}.
 Inclure toutes les coordonnées et les prochaines étapes.
 Réponds uniquement avec un JSON valide : {{"subject":"...","html":"..."}}"""
-        fallback = ("✅ Lead acheté – BâtiSwift", f"<p>Client : {lead.client_nom}</p><p>Téléphone : {lead.client_telephone}</p><p>Ville : {lead.client_ville}</p><p>Travaux : {lead.type_travaux}</p>")
+            fallback = ("✅ Lead acheté – BâtiSwift", f"<p>Client : {lead.client_nom}</p><p>Téléphone : {lead.client_telephone}</p><p>Ville : {lead.client_ville}</p><p>Travaux : {lead.type_travaux}</p>")
+        else:
+            prompt = f"""Rédige un email HTML de confirmation pour {artisan.nom} qui vient d'acheter un lead.
+NE JAMAIS mentionner de nom ou téléphone client (autorisation de transmission absente).
+Ville : {lead.client_ville} — travaux : {lead.type_travaux}.
+Réponds uniquement avec un JSON valide : {{"subject":"...","html":"..."}}"""
+            fallback = ("✅ Lead acheté – BâtiSwift", f"<p>Lead acheté à {lead.client_ville} pour {lead.type_travaux}.</p><p>Coordonnées client non transmissibles (autorisation absente).</p>")
     elif type_email == "relance_devis":
         client_nom = (extra or {}).get("client_nom", "le client")
+        if lead is not None and not contact_autorise:
+            client_nom = "le client"
         days = (extra or {}).get("days", 4)
         prompt = f"""Rédige un email HTML de relance pour l'artisan {artisan.nom} concernant un devis envoyé à {client_nom} il y a {days} jours. Encourage une relance rapide et propose un court modèle de message.
 Réponds uniquement avec un JSON valide : {{"subject":"...","html":"..."}}"""
@@ -1391,27 +1526,39 @@ def send_notification_to_client(artisan, notification_type, lead, event_id, titr
 
 def generate_notification_content(notification_type, artisan, lead):
     """Génère le titre et le message pour une notification."""
+    # RGPD : les coordonnées du client ne sont jamais transmises dans une
+    # notification à un artisan sans autorisation de transmission.
+    contact_autorise = bool(
+        lead is not None and getattr(lead, "consentement_coordonnees", False)
+    )
+    client_nom = lead.client_nom if contact_autorise else "un client"
     if notification_type == 'new_lead':
         titre = "🔔 Nouveau lead disponible"
         message = f"Nouveau lead à {lead.client_ville} pour {lead.type_travaux}. Urgence: {lead.urgence}. {FRONTEND_URL}/dashboard.html"
     elif notification_type == 'direct_request':
         titre = "🎯 Nouvelle demande directe"
-        message = f"Vous avez reçu une demande directe de {lead.client_nom} à {lead.client_ville} pour {lead.type_travaux}. {FRONTEND_URL}/dashboard.html"
+        message = f"Vous avez reçu une demande directe de {client_nom} à {lead.client_ville} pour {lead.type_travaux}. {FRONTEND_URL}/dashboard.html"
     elif notification_type == 'lead_purchased':
         titre = "✅ Lead acheté"
-        message = f"Lead acheté ! Client: {lead.client_nom}, Tél: {lead.client_telephone}, Ville: {lead.client_ville}, Travaux: {lead.type_travaux}"
+        if contact_autorise:
+            message = f"Lead acheté ! Client: {lead.client_nom}, Tél: {lead.client_telephone}, Ville: {lead.client_ville}, Travaux: {lead.type_travaux}"
+        else:
+            message = (
+                "Lead acheté ! Coordonnées client non transmissibles "
+                f"(autorisation absente). Ville: {lead.client_ville}, Travaux: {lead.type_travaux}"
+            )
     elif notification_type == 'status_change':
         titre = "📊 Statut du lead mis à jour"
-        message = f"Le statut du lead pour {lead.client_nom} ({lead.type_travaux}) a été mis à jour."
+        message = f"Le statut du lead pour {client_nom} ({lead.type_travaux}) a été mis à jour."
     elif notification_type == 'relance_artisan':
         titre = "📧 Relance"
-        message = f"Pensez à relancer votre client {lead.client_nom} pour le devis."
+        message = f"Pensez à relancer votre client {client_nom} pour le devis."
     elif notification_type == 'relance_client':
         titre = "📧 Relance devis"
         message = f"Bonjour, concernant le devis de {artisan.nom_entreprise or artisan.nom} pour vos travaux ({lead.type_travaux}), avez-vous des questions ?"
     elif notification_type == 'avis_request':
         titre = "⭐ Demande d'avis"
-        message = f"Pensez à demander un avis à {lead.client_nom} après le chantier."
+        message = f"Pensez à demander un avis à {client_nom} après le chantier."
     else:
         titre = "BâtiSwift Notification"
         message = "Vous avez une nouvelle notification de BâtiSwift."
@@ -2178,6 +2325,8 @@ def _process_client_request(data):
     lead_id = None
     complete = qualification.get("qualification_complete") is True
     ville = str(qualification.get("localisation") or "").strip()
+    contact_fourni = False
+    consent_donne = False
 
     # Tarification déterministe côté serveur ; l'IA ne décide jamais du prix.
     pricing_result = classify_and_price_lead(data, qualification)
@@ -2185,10 +2334,60 @@ def _process_client_request(data):
 
     if complete and ville:
         lat, lon = geocode_ville(ville)
+        # ─── RGPD : consentement à la TRANSMISSION des coordonnées ───
+        # La demande elle-même (description + ville) est le service rendu au
+        # client (mesures précontractuelles). En revanche, transmettre son
+        # nom/téléphone à des artisans tiers payants est un traitement
+        # DISTINCT qui requiert une autorisation explicite.
+        # Sans cette autorisation : la demande est enregistrée mais les
+        # coordonnées ne sont PAS stockées (lead anonymisé) et le lead
+        # n'est pas commercialisable (voir create_payment_intent).
+        raw_nom = str(data.get("nom", "")).strip()
+        raw_telephone = str(
+            data.get("telephone", qualification.get("contact", ""))
+        ).strip()
+        contact_fourni = bool(raw_nom or raw_telephone)
+        consent_flag = data.get("consentement_coordonnees")
+        consent_donne = consent_flag is True
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        if contact_fourni and not consent_donne:
+            logger.info(
+                "Demande générale sans autorisation de transmission : "
+                "coordonnées non stockées (lead anonymisé)."
+            )
+            client_nom_value = "Anonyme"
+            client_telephone_value = ""
+        else:
+            client_nom_value = raw_nom or "Anonyme"
+            client_telephone_value = raw_telephone
+
+        # Preuves du choix : date + version du texte présenté + finalité +
+        # destinataires, tracés dans l'historique du lead.
+        consent_traces = []
+        if contact_fourni and consent_flag is not None:
+            consent_traces.append({
+                "type": (
+                    "consentement_transmission_accorde"
+                    if consent_donne
+                    else "consentement_transmission_refuse"
+                ),
+                "date": now_naive.replace(tzinfo=timezone.utc).isoformat(),
+                "version": GENERAL_REQUEST_CONSENT_VERSION,
+                "finalite": "transmission_coordonnees_artisans",
+                "destinataires": "artisans_payants_marketplace",
+            })
+        elif contact_fourni:
+            consent_traces.append({
+                "type": "coordonnees_non_stockees_consentement_absent",
+                "date": now_naive.replace(tzinfo=timezone.utc).isoformat(),
+                "finalite": "transmission_coordonnees_artisans",
+            })
+
         lead = Lead(
             client_id=data.get("_client_id"),
-            client_nom=str(data.get("nom", "Anonyme")).strip() or "Anonyme",
-            client_telephone=str(data.get("telephone", qualification.get("contact", ""))).strip(),
+            client_nom=client_nom_value,
+            client_telephone=client_telephone_value,
             client_ville=ville,
             description=str(qualification.get("description_qualifiee") or description).strip(),
             type_travaux=qualification.get("type_travaux", "autre"),
@@ -2205,9 +2404,18 @@ def _process_client_request(data):
             quality_score=quality_result.get("quality_score", 50),
             quality_level=quality_result.get("quality_level", "moyenne"),
             needs_human_review=pricing_result.get("needs_human_review", False),
+            consentement_coordonnees=bool(contact_fourni and consent_donne),
+            consentement_at=(
+                now_naive if (contact_fourni and consent_flag is not None) else None
+            ),
+            consentement_version=(
+                GENERAL_REQUEST_CONSENT_VERSION
+                if (contact_fourni and consent_flag is not None)
+                else None
+            ),
         )
         lead.set_project_details(pricing_result.get("project_details", {}))
-        lead.set_historique(historique)
+        lead.set_historique(historique + consent_traces)
         try:
             db.session.add(lead)
             db.session.commit()
@@ -2234,6 +2442,13 @@ def _process_client_request(data):
         "historique": historique,
         "lead_created": lead_id is not None,
         "lead_id": lead_id,
+        # Information RGPD : les coordonnées ne sont transmises aux
+        # artisans que si l'utilisateur a explicitement autorisé cette
+        # transmission (sinon le lead est enregistré anonymisé).
+        "contact_transmission_authorized": bool(contact_fourni and consent_donne),
+        "consentement_version": (
+            GENERAL_REQUEST_CONSENT_VERSION if contact_fourni else None
+        ),
         "project_category": pricing_result.get("project_category"),
         "project_category_label": pricing_result.get("project_category_label"),
         "price_eur": pricing_result.get("price_eur"),
@@ -2252,7 +2467,7 @@ def client_request():
     auth = request.headers.get("Authorization", "")
     if auth.startswith("Bearer "):
         try:
-            payload = jwt.decode(auth[7:].strip(), JWT_SECRET, algorithms=["HS256"])
+            payload = decode_agent_token(auth[7:].strip())
             account_id = payload.get("sub")
             if account_id is not None:
                 data["_client_id"] = int(account_id)
@@ -2298,10 +2513,8 @@ def create_direct_artisan_request(artisan_id):
         if scheme.lower() != "bearer" or not separator or not token.strip():
             return jsonify({"error": "Token invalide."}), 401
         try:
-            payload = jwt.decode(
+            payload = decode_agent_token(
                 token.strip(),
-                JWT_SECRET,
-                algorithms=["HS256"],
             )
             client_id = int(payload.get("sub"))
         except (jwt.InvalidTokenError, TypeError, ValueError):
@@ -2580,6 +2793,7 @@ def artisan_leads():
     # les leads effectivement payés. Un lead attribué sans statut "acheté"
     # est anormal : on le filtre et on le signale dans les logs.
     purchased = []
+    refusals_logged = 0
     for lead in purchased_all:
         if artisan_can_access_lead_contact(artisan, lead):
             purchased.append(lead)
@@ -2587,12 +2801,16 @@ def artisan_leads():
             # coordonnées de ce lead.
             log_lead_access(artisan.id, lead.id)
         else:
-            logger.warning(
-                "Lead %s attribué à l'artisan %s mais filtré (statut=%s)",
-                lead.id, artisan.id, lead.statut,
+            # Refus journalisé (RGPD : consentement de transmission
+            # absent, lead non acheté, ou lead d'un autre artisan).
+            log_lead_access_refusal(
+                artisan.id,
+                lead.id,
+                lead_contact_access_refusal_reason(artisan, lead),
             )
+            refusals_logged += 1
 
-    if purchased:
+    if purchased or refusals_logged:
         try:
             db.session.commit()
         except Exception as exc:
@@ -2627,33 +2845,46 @@ def artisan_purchases():
         .order_by(Lead.date_creation.desc())
         .all()
     )
-    purchased = [
-        lead for lead in purchased_all
-        if artisan_can_access_lead_contact(artisan, lead)
-    ]
+    purchased = []
+    refusals_logged = 0
+    for lead in purchased_all:
+        if artisan_can_access_lead_contact(artisan, lead):
+            purchased.append(lead)
+            # Traçabilité : on note chaque consultation de coordonnées
+            # via cette route.
+            log_lead_access(artisan.id, lead.id)
+        else:
+            # Refus journalisé (RGPD : consentement de transmission
+            # absent, lead non acheté, ou lead d'un autre artisan).
+            log_lead_access_refusal(
+                artisan.id,
+                lead.id,
+                lead_contact_access_refusal_reason(artisan, lead),
+            )
+            refusals_logged += 1
 
-    # Traçabilité : on note chaque consultation de coordonnées
-    # via cette route.
-    for lead in purchased:
-        log_lead_access(artisan.id, lead.id)
-
-    if purchased:
+    if purchased or refusals_logged:
         try:
             db.session.commit()
         except Exception as exc:
             db.session.rollback()
             logger.warning("Impossible d'enregistrer les logs d'accès : %s", exc)
 
+    # Abonnement Pro affiché depuis le registre central (source de verite).
+    rights = get_effective_rights(artisan.id)
+    plan_code = rights.get("plan")
+    plan_definition = catalogue_by_code().get(plan_code) or {}
+    plan_price_cents = plan_definition.get("price_cents")
     subscription = {
-        "active": bool(getattr(artisan, "subscription_active", False)),
-        "plan": getattr(artisan, "plan", "standard"),
+        "active": rights["pro_active"],
+        "plan": plan_code or "standard",
         "subscription_id": getattr(artisan, "stripe_subscription_id", None),
         "customer_id": getattr(artisan, "stripe_customer_id", None),
-        "price_eur": 19,
-        "interval": "month",
-        "current_period_end": None,
-        "cancel_at_period_end": False,
-        "status": "inactive",
+        "price_eur": (plan_price_cents / 100) if plan_price_cents else None,
+        "interval": plan_definition.get("interval"),
+        "current_period_end": rights["current_period_end"],
+        "cancel_at_period_end": rights["cancel_at_period_end"],
+        "status": "active" if rights["pro_active"] else "inactive",
     }
 
     subscription_id = getattr(artisan, "stripe_subscription_id", None)
@@ -3180,6 +3411,19 @@ def artisan_roi():
     return jsonify({"success": True, "roi": report})
 
 
+def _pro_artisans_from_registry():
+    """Artisans titulaires d'un droit Pro actif dans le registre central."""
+    artisans = []
+    entitlements = Entitlement.query.filter_by(right="pro", status="active").all()
+    for entitlement in entitlements:
+        artisan = db.session.get(Artisan, entitlement.artisan_id)
+        if artisan is None:
+            continue
+        if get_effective_rights(artisan.id).get("pro_active"):
+            artisans.append(artisan)
+    return artisans
+
+
 def send_monthly_roi_reports():
     """Envoie par email le rapport ROI du mois écoulé à chaque artisan Pro actif."""
     with app.app_context():
@@ -3188,7 +3432,7 @@ def send_monthly_roi_reports():
         last_month_end = this_month_start
         last_month_start = (this_month_start - timedelta(days=1)).replace(day=1)
 
-        pro_artisans = Artisan.query.filter_by(plan="pro", subscription_active=True).all()
+        pro_artisans = _pro_artisans_from_registry()
         for artisan in pro_artisans:
             try:
                 report = build_roi_report(artisan, last_month_start, last_month_end)
@@ -3752,6 +3996,21 @@ def create_payment_intent():
     ):
         return jsonify({"error": "Cette demande est réservée à l'artisan ciblé."}), 403
 
+    # RGPD : un lead n'est commercialisable que si la personne a autorisé
+    # la transmission de ses coordonnées à des artisans partenaires.
+    # L'achat du lead par un artisan ne vaut JAMAIS autorisation de la
+    # personne concernée.
+    if not getattr(lead, "consentement_coordonnees", False):
+        logger.info(
+            "Achat refusé lead %s artisan %s : autorisation de transmission "
+            "des coordonnées absente.",
+            lead_id, artisan.id,
+        )
+        return jsonify({
+            "error": "Ce lead n'est pas commercialisable : l'autorisation de "
+                     "transmission des coordonnées est absente."
+        }), 409
+
     if (
         artisan.latitude is not None
         and artisan.longitude is not None
@@ -3950,42 +4209,23 @@ def cancel_artisan_lead_purchase(request_key):
 @app.route("/api/create-subscription", methods=["POST"])
 @require_artisan
 def create_subscription():
-    artisan = db.session.get(Artisan, request.artisan_id)
-    if artisan and artisan.plan == "pro" and artisan.subscription_active:
-        return jsonify({"error": "An existing subscription is already active.", "already_active": True}), 409
-    new_pro = ProSubscription.query.filter_by(
-        artisan_id=artisan.id, status="active"
-    ).first() if artisan else None
-    if new_pro:
-        return jsonify({"error": "The integrated Pro subscription is already active.", "new_pro_subscription": True}), 409
-    if not stripe.api_key:
-        return jsonify({"error": "Stripe n'est pas configuré."}), 503
+    """Alias de route vers le catalogue central BâtiSwift Pro.
 
-    try:
-        session = stripe.checkout.Session.create(
-            payment_method_types=["card"],
-            line_items=[{
-                "price_data": {
-                    "currency": "eur",
-                    "product_data": {
-                        "name": "BâtiSwift Pro - Agent IA 24h/24",
-                        "description": "Abonnement mensuel sans engagement.",
-                    },
-                    "recurring": {"interval": "month", "interval_count": 1},
-                    "unit_amount": 1900,
-                },
-                "quantity": 1,
-            }],
-            mode="subscription",
-            success_url=f"{FRONTEND_URL}/dashboard.html?session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url=f"{FRONTEND_URL}/tarifs.html",
-            client_reference_id=str(artisan.id),
-            metadata={"artisan_id": str(artisan.id)},
-        )
-        return jsonify({"checkout_url": session.url, "session_id": session.id})
-    except Exception as exc:
-        logger.exception("Erreur création abonnement Stripe: %s", exc)
-        return jsonify({"error": "Erreur lors de la création de l'abonnement."}), 502
+    Cette route est un simple alias de POST /api/pro/v1/checkout : une seule
+    logique de checkout existe (offre par defaut pro_independant) et les droits
+    restent centralises dans le registre Entitlement. La vue Flask enregistree
+    est appelee dans le contexte de la requete courante (le corps JSON, vide
+    ou absent, est gere par le checkout central qui retient le plan par
+    defaut). Si la vue centrale est introuvable, on repond 503 avec un
+    pointeur.
+    """
+    checkout_view = current_app.view_functions.get("pro_checkout_create")
+    if checkout_view is None:
+        return jsonify({
+            "error": "Le checkout central n'est pas disponible.",
+            "use": "/api/pro/v1/checkout",
+        }), 503
+    return checkout_view()
 
 # ============================================================
 # FACTURATION / PORTAIL STRIPE
@@ -4325,6 +4565,85 @@ def _refund_lead_payment(attempt, payment_intent_id, reason):
     return True
 
 
+def _sync_lead_to_laz(lead, artisan):
+    """Synchronise un lead acheté vers Laz comme contact (lot E).
+
+    Conditions :
+    - Une LazConnection existe pour l'artisan avec sync_enabled=True
+    - Le jeton Laz n'est pas expiré
+    - lead.consentement_coordonnees=True
+    - Le lead est bien attribué à cet artisan (acheté)
+
+    Toute erreur est journalisée et NE BLOQUE JAMAIS le paiement.
+    Aucun appel IA. Idempotence via Idempotency-Key marketplace-lead-{lead.id}.
+    """
+    if not getattr(lead, "consentement_coordonnees", False):
+        return
+    if lead.statut != "acheté" or lead.artisan_id != artisan.id:
+        return
+    connection = LazConnection.query.filter_by(
+        artisan_id=artisan.id,
+        sync_enabled=True,
+    ).first()
+    if connection is None:
+        return
+    if connection.is_token_expired():
+        logger.warning(
+            "Synchro Laz lead=%s : jeton expiré pour artisan=%s, synchro ignorée.",
+            lead.id, artisan.id,
+        )
+        return
+    try:
+        access_token = decrypt_delegated_token(connection.delegated_token)
+    except LazConnectorError as exc:
+        logger.error(
+            "Synchro Laz lead=%s : jeton illisible (%s), synchro ignorée.",
+            lead.id, exc,
+        )
+        return
+    delegated = LazDelegatedToken(
+        access_token=access_token,
+        company_id=connection.laz_company_id,
+        user_id="",
+        scopes=connection.scopes(),
+        expires_at=connection.expires_at.replace(tzinfo=timezone.utc),
+    )
+    if not delegated.has_scope("contacts:write"):
+        logger.warning(
+            "Synchro Laz lead=%s : scope contacts:write absent, synchro ignorée.",
+            lead.id,
+        )
+        return
+    # Notes limitées aux infos autorisées (coordonnées + ville + source).
+    notes_parts = [
+        "Lead Marketplace BâtiSwift",
+        f"Ville : {lead.client_ville}" if lead.client_ville else "",
+        f"Type de travaux : {lead.type_travaux}" if lead.type_travaux else "",
+    ]
+    contact_data = {
+        "name": lead.client_nom or "Anonyme",
+        "phone": lead.client_telephone or "",
+        "address": lead.client_ville or "",
+        "contact_type": "client",
+        "source": "marketplace",
+        "marketplace_lead_id": str(lead.id),
+        "notes": " | ".join(p for p in notes_parts if p),
+    }
+    idempotency_key = f"marketplace-lead-{lead.id}"
+    try:
+        laz_create_contact(delegated, contact_data, idempotency_key)
+        logger.info(
+            "Synchro Laz lead=%s -> contact créé/mis à jour (company=%s).",
+            lead.id, connection.laz_company_id,
+        )
+    except LazConnectorError as exc:
+        # Ne JAMAIS bloquer le paiement/l'attribution à cause de la synchro.
+        logger.error(
+            "Synchro Laz lead=%s échouée (non bloquante) : %s",
+            lead.id, exc,
+        )
+
+
 def _handle_lead_payment_intent_event(event_type, intent):
     payment_intent_id = _payment_intent_value(intent, "id")
     if not payment_intent_id:
@@ -4454,6 +4773,22 @@ def _handle_lead_payment_intent_event(event_type, intent):
             "lead_target_mismatch",
         )
 
+    # RGPD backstop : même si une réservation a été créée avant durcissement
+    # (ou par une anomalie), un paiement abouti sur un lead dont l'autorisation
+    # de transmission des coordonnées est absente est REMBOURSÉ et le lead
+    # n'est pas attribué. L'achat ne vaut jamais autorisation de la personne.
+    if not getattr(lead, "consentement_coordonnees", False):
+        logger.warning(
+            "Paiement %s remboursé : lead %s sans autorisation de transmission "
+            "des coordonnées.",
+            payment_intent_id, attempt.lead_id,
+        )
+        return _refund_lead_payment(
+            attempt,
+            payment_intent_id,
+            "lead_transmission_not_authorized",
+        )
+
     if (
         lead.statut == "acheté"
         and lead.artisan_id == attempt.artisan_id
@@ -4461,6 +4796,12 @@ def _handle_lead_payment_intent_event(event_type, intent):
     ):
         attempt.status = "succeeded"
         db.session.commit()
+        # Lot E : réjeu du webhook (même event id) — synchro Laz idempotente
+        # grâce à Idempotency-Key marketplace-lead-{lead.id}.
+        try:
+            _sync_lead_to_laz(lead, artisan)
+        except Exception:
+            logger.exception("Erreur inattendue lors de la synchro Laz lead=%s.", lead.id)
         return True
 
     result = Lead.query.filter(
@@ -4521,7 +4862,14 @@ def _handle_lead_payment_intent_event(event_type, intent):
         lead,
         event_id=payment_intent_id  # Utiliser le PaymentIntent ID comme event_id pour éviter les doublons
     )
-    
+
+    # Lot E : synchro Marketplace→Laz après attribution confirmed.
+    # Non bloquante : toute erreur est journalisée, jamais le paiement.
+    try:
+        _sync_lead_to_laz(lead, artisan)
+    except Exception:
+        logger.exception("Erreur inattendue lors de la synchro Laz lead=%s.", lead.id)
+
     return True
 
 
@@ -4549,6 +4897,56 @@ def _handle_lead_refund_event(charge):
         _clear_lead_payment_lock(attempt)
     db.session.commit()
     return True
+
+
+def _stripe_ts_to_datetime(value):
+    """Convertit un timestamp Unix Stripe en datetime UTC naive (ou None)."""
+    if value is None:
+        return None
+    try:
+        return datetime.fromtimestamp(int(value), tz=timezone.utc).replace(tzinfo=None)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _sync_pro_subscription_periods(pro_subscription, stripe_object):
+    """Synchronise current_period_start/end d'un abonnement Stripe.
+
+    Ne met à jour que les champs présents dans l'objet Stripe ; les
+    valeurs absentes sont ignorées (les événements de test notamment).
+    """
+    if pro_subscription is None or not isinstance(stripe_object, dict):
+        return
+    period_start = _stripe_ts_to_datetime(stripe_object.get("current_period_start"))
+    period_end = _stripe_ts_to_datetime(stripe_object.get("current_period_end"))
+    if period_start is not None:
+        pro_subscription.current_period_start = period_start
+    if period_end is not None:
+        pro_subscription.current_period_end = period_end
+
+
+def _ack_stripe_event(event_id, event_type):
+    """Accuse réception d'un webhook Stripe en enregistrant son idempotence.
+
+    L'event id n'est enregistré qu'APRÈS un traitement réussi : en cas
+    d'erreur (500), Stripe peut renvoyer l'événement et il sera retraité.
+    Silencieux si l'enregistrement échoue (les handlers ont leurs propres
+    mécanismes d'idempotence).
+    """
+    if event_id:
+        try:
+            db.session.add(StripeProcessedEvent(
+                event_id=event_id,
+                event_type=event_type,
+            ))
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.warning(
+                "Impossible d'enregistrer l'idempotence du webhook %s : %s",
+                event_id, exc,
+            )
+    return jsonify({"received": True})
 
 
 @app.route("/api/webhook/stripe", methods=["POST"])
@@ -4579,6 +4977,23 @@ def stripe_webhook():
 
     event_type = event["type"]
     obj = event["data"]["object"]
+    event_id = str(event.get("id") or "").strip()
+
+    # Idempotence : un événement Stripe déjà traité avec succès est refusé
+    # sans nouveau traitement (évite les doubles activations / notifications).
+    # Les événements sans id (payloads synthétiques de test) passent.
+    if event_id:
+        try:
+            already_processed = db.session.get(StripeProcessedEvent, event_id)
+        except Exception:
+            db.session.rollback()
+            already_processed = None
+        if already_processed is not None:
+            logger.info(
+                "Webhook Stripe dupliqué ignoré (%s, type=%s).",
+                event_id, event_type,
+            )
+            return jsonify({"received": True, "duplicate": True}), 200
 
     try:
         if event_type in {
@@ -4603,11 +5018,11 @@ def stripe_webhook():
             # jamais être interprétée comme un abonnement marketplace.
             if metadata.get("type") == "batiswift_pro":
                 if session.get("mode") != "subscription":
-                    return jsonify({"received": True})
+                    return _ack_stripe_event(event_id, event_type)
                 try:
                     artisan_id = int(metadata.get("artisan_id") or session.get("client_reference_id"))
                 except (TypeError, ValueError):
-                    return jsonify({"received": True})
+                    return _ack_stripe_event(event_id, event_type)
                 checkout_id = session.get("id")
                 subscription = ProSubscription.query.filter_by(
                     artisan_id=artisan_id,
@@ -4620,13 +5035,39 @@ def stripe_webhook():
                 if subscription.status != "checkout_pending":
                     if subscription.stripe_subscription_id != stripe_subscription_id:
                         logger.warning("Ignoring stale Pro checkout webhook %s", checkout_id)
-                    return jsonify({"received": True})
+                    return _ack_stripe_event(event_id, event_type)
                 subscription.stripe_subscription_id = stripe_subscription_id
                 subscription.stripe_customer_id = session.get("customer")
                 if session.get("payment_status") in ("paid", "no_payment_required"):
                     subscription.status = "active"
+                # Synchronisation des périodes de facturation depuis
+                # l'objet Subscription Stripe (requête serveur-à-serveur,
+                # désactivée en mode test pour rester hermétique).
+                if stripe_subscription_id and not IS_TEST_MODE and stripe.api_key:
+                    try:
+                        stripe_sub = stripe.Subscription.retrieve(stripe_subscription_id)
+                        _sync_pro_subscription_periods(subscription, stripe_sub)
+                    except Exception as exc:
+                        logger.warning(
+                            "Impossible de synchroniser les périodes de "
+                            "l'abonnement %s : %s",
+                            stripe_subscription_id, exc,
+                        )
+                # Une seule écriture des droits : le registre central alimente
+                # l'entitlement Pro dès que le paiement est confirmé.
+                if subscription.status == "active":
+                    upsert_pro_entitlement(
+                        artisan_id,
+                        status="active",
+                        plan_code=subscription.plan_code or "pro_independant",
+                        period_start=subscription.current_period_start,
+                        period_end=subscription.current_period_end,
+                        stripe_subscription_id=subscription.stripe_subscription_id,
+                        cancel_at_period_end=subscription.cancel_at_period_end,
+                        stripe_event_id=event_id,
+                    )
                 db.session.commit()
-                return jsonify({"received": True})
+                return _ack_stripe_event(event_id, event_type)
 
             if metadata.get("type") == "ai_module":
                 artisan_id = (
@@ -4665,7 +5106,7 @@ def stripe_webhook():
                     # Accuser réception pour éviter une boucle de retries,
                     # mais ne rien activer et surtout ne pas tomber dans le
                     # traitement des abonnements marketplace ci-dessous.
-                    return jsonify({"received": True})
+                    return _ack_stripe_event(event_id, event_type)
 
                 # Une session « terminée » n'est pas forcément payée : on
                 # n'active les modules que si Stripe confirme l'encaissement.
@@ -4678,10 +5119,33 @@ def stripe_webhook():
                         "activation différée.",
                         session.get("id"), session.get("payment_status"),
                     )
-                    return jsonify({"received": True})
+                    return _ack_stripe_event(event_id, event_type)
 
                 try:
                     artisan_id_int = int(artisan_id)
+                    # Périodes de facturation depuis l'abonnement Stripe
+                    # (requête serveur-à-serveur, désactivée en mode test
+                    # pour rester hermétique).
+                    stripe_subscription_id = session.get("subscription")
+                    period_start = None
+                    period_end = None
+                    if stripe_subscription_id and not IS_TEST_MODE and stripe.api_key:
+                        try:
+                            stripe_sub = stripe.Subscription.retrieve(
+                                stripe_subscription_id
+                            )
+                            period_start = _stripe_ts_to_datetime(
+                                stripe_sub.get("current_period_start")
+                            )
+                            period_end = _stripe_ts_to_datetime(
+                                stripe_sub.get("current_period_end")
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Impossible de synchroniser les périodes de "
+                                "l'abonnement IA %s : %s",
+                                stripe_subscription_id, exc,
+                            )
                     activated = []
                     for module_id in module_ids:
                         sub = ArtisanAISubscription.query.filter_by(
@@ -4704,6 +5168,17 @@ def stripe_webhook():
                         sub.date_fin = None
                         sub.auto_renew = True
                         activated.append(module_id)
+                        # Écriture miroir dans le registre central : le droit
+                        # ai_module:<name> décide désormais de l'accès.
+                        upsert_ai_module_entitlement(
+                            artisan_id_int,
+                            module_id,
+                            status="active",
+                            period_start=period_start or sub.date_debut,
+                            period_end=period_end,
+                            stripe_subscription_id=stripe_subscription_id,
+                            stripe_event_id=event_id,
+                        )
                     db.session.commit()
                     logger.info(
                         "Modules IA activés avec succès : %s (artisan_id=%s)",
@@ -4719,24 +5194,11 @@ def stripe_webhook():
                         "error": "Erreur lors de l'activation des modules IA."
                     }), 500
 
-                return jsonify({"received": True})
+                return _ack_stripe_event(event_id, event_type)
 
-            # ─── Cas B : Abonnement BâtiSwift Pro marketplace classique ─
-            artisan_id = metadata.get("artisan_id") or session.get("client_reference_id")
-            if artisan_id:
-                artisan = db.session.get(Artisan, int(artisan_id))
-                if artisan:
-                    artisan.plan = "pro"
-                    artisan.subscription_active = True
-                    artisan.stripe_subscription_id = session.get("subscription")
-                    artisan.stripe_customer_id = session.get("customer")
-                    db.session.commit()
-
-                    welcome_msg = "🎉 *Bienvenue chez BâtiSwift Pro !*\n\nVotre Agent IA est maintenant activé."
-                    if getattr(artisan, "notif_whatsapp", True):
-                        send_whatsapp(artisan.telephone, welcome_msg)
-                    if getattr(artisan, "notif_sms", True):
-                        send_sms(artisan.telephone, "🎉 BâtiSwift Pro activé ! Bienvenue parmi nous.")
+            # Les sessions Checkout sans type reconnu (offre legacy retiree du
+            # catalogue de lancement) sont accusees sans effet : elles ne
+            # creent aucun droit et ne modifient aucun champ legacy.
 
         elif event_type in ("customer.subscription.deleted", "customer.subscription.paused"):
             subscription = obj
@@ -4748,8 +5210,19 @@ def stripe_webhook():
             if pro_subscription:
                 pro_subscription.status = "canceled"
                 pro_subscription.cancel_at_period_end = bool(subscription.get("cancel_at_period_end"))
+                _sync_pro_subscription_periods(pro_subscription, subscription)
+                upsert_pro_entitlement(
+                    pro_subscription.artisan_id,
+                    status="canceled",
+                    plan_code=pro_subscription.plan_code,
+                    period_start=pro_subscription.current_period_start,
+                    period_end=pro_subscription.current_period_end,
+                    stripe_subscription_id=sub_id,
+                    cancel_at_period_end=pro_subscription.cancel_at_period_end,
+                    stripe_event_id=event_id,
+                )
                 db.session.commit()
-                return jsonify({"received": True})
+                return _ack_stripe_event(event_id, event_type)
 
             # 1. Vérification si abonnement de modules IA.
             #    Un abonnement multi-lignes Stripe partage le même
@@ -4767,13 +5240,22 @@ def stripe_webhook():
                     ai_sub.status = "canceled"
                     if not ai_sub.date_fin:
                         ai_sub.date_fin = datetime.utcnow()
+                    # Révocation miroir dans le registre central.
+                    upsert_ai_module_entitlement(
+                        ai_sub.artisan_id,
+                        ai_sub.module_id,
+                        status="canceled",
+                        period_end=ai_sub.date_fin,
+                        stripe_subscription_id=sub_id,
+                        stripe_event_id=event_id,
+                    )
                 db.session.commit()
                 logger.info(
                     "Modules IA résiliés : %s (artisan_id=%s)",
                     [s.module_id for s in ai_subs],
                     ai_subs[0].artisan_id,
                 )
-                return jsonify({"received": True})
+                return _ack_stripe_event(event_id, event_type)
 
             # Abonnement IA introuvable en base : ne surtout pas rétrograder
             # le plan marketplace.
@@ -4782,15 +5264,12 @@ def stripe_webhook():
                     "Abonnement IA %s supprimé côté Stripe mais absent de la base.",
                     sub_id,
                 )
-                return jsonify({"received": True})
+                return _ack_stripe_event(event_id, event_type)
 
-            # 2. Sinon, abonnement marketplace legacy.
-            customer_id = subscription.get("customer")
-            artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
-            if artisan and artisan.stripe_subscription_id == sub_id:
-                artisan.subscription_active = False
-                artisan.plan = "free"
-                db.session.commit()
+            # Abonnement sans ProSubscription ni ArtisanAISubscription
+            # correspondant : « unknown subscription », accuse sans effet.
+            # Les champs legacy Artisan ne sont ni lus ni modifies : ils ne
+            # donnent aucun droit (registre central = unique reference).
 
         elif event_type == "customer.subscription.updated":
             sub_id = obj.get("id")
@@ -4807,8 +5286,19 @@ def stripe_webhook():
                 if mapped:
                     pro_subscription.status = mapped
                     pro_subscription.cancel_at_period_end = bool(obj.get("cancel_at_period_end"))
+                    _sync_pro_subscription_periods(pro_subscription, obj)
+                    upsert_pro_entitlement(
+                        pro_subscription.artisan_id,
+                        status=mapped,
+                        plan_code=pro_subscription.plan_code,
+                        period_start=pro_subscription.current_period_start,
+                        period_end=pro_subscription.current_period_end,
+                        stripe_subscription_id=sub_id,
+                        cancel_at_period_end=pro_subscription.cancel_at_period_end,
+                        stripe_event_id=event_id,
+                    )
                     db.session.commit()
-                return jsonify({"received": True})
+                return _ack_stripe_event(event_id, event_type)
             # Un abonnement multi-lignes partage le même sub_id :
             # on synchronise toutes les lignes IA associées.
             ai_subs = (
@@ -4825,6 +5315,12 @@ def stripe_webhook():
                 }
                 new_status = status_map.get(obj.get("status"))
                 if new_status:
+                    period_start = _stripe_ts_to_datetime(
+                        obj.get("current_period_start")
+                    )
+                    period_end = _stripe_ts_to_datetime(
+                        obj.get("current_period_end")
+                    )
                     for ai_sub in ai_subs:
                         ai_sub.status = new_status
                         if new_status == "active":
@@ -4832,6 +5328,19 @@ def stripe_webhook():
                         elif new_status == "canceled" and not ai_sub.date_fin:
                             ai_sub.date_fin = datetime.utcnow()
                         ai_sub.auto_renew = not bool(obj.get("cancel_at_period_end"))
+                        # Synchronisation miroir dans le registre central.
+                        upsert_ai_module_entitlement(
+                            ai_sub.artisan_id,
+                            ai_sub.module_id,
+                            status=new_status,
+                            period_start=period_start,
+                            period_end=period_end,
+                            stripe_subscription_id=sub_id,
+                            cancel_at_period_end=bool(
+                                obj.get("cancel_at_period_end")
+                            ),
+                            stripe_event_id=event_id,
+                        )
                     db.session.commit()
                     logger.info(
                         "Abonnement IA multi-modules synchronisé "
@@ -4840,6 +5349,9 @@ def stripe_webhook():
                         ai_subs[0].artisan_id,
                         [s.module_id for s in ai_subs],
                     )
+            # Abonnement sans ProSubscription ni ArtisanAISubscription
+            # correspondant : « unknown subscription », accuse sans effet.
+            # Les champs legacy Artisan ne sont ni lus ni modifies.
 
         elif event_type == "invoice.payment_failed":
             invoice = obj
@@ -4850,8 +5362,15 @@ def stripe_webhook():
             ).first() if sub_id else None
             if pro_subscription:
                 pro_subscription.status = "past_due"
+                upsert_pro_entitlement(
+                    pro_subscription.artisan_id,
+                    status="past_due",
+                    plan_code=pro_subscription.plan_code,
+                    stripe_subscription_id=sub_id,
+                    stripe_event_id=event_id,
+                )
                 db.session.commit()
-                return jsonify({"received": True})
+                return _ack_stripe_event(event_id, event_type)
 
             # Multi-lignes IA : on passe toutes les lignes en past_due.
             ai_subs = (
@@ -4863,18 +5382,24 @@ def stripe_webhook():
             if ai_subs:
                 for ai_sub in ai_subs:
                     ai_sub.status = "past_due"
+                    # Synchronisation miroir dans le registre central.
+                    upsert_ai_module_entitlement(
+                        ai_sub.artisan_id,
+                        ai_sub.module_id,
+                        status="past_due",
+                        stripe_subscription_id=sub_id,
+                        stripe_event_id=event_id,
+                    )
                 db.session.commit()
                 logger.warning(
                     "Paiement échoué sur %d module(s) IA (sub=%s)",
                     len(ai_subs), sub_id,
                 )
-                return jsonify({"received": True})
+                return _ack_stripe_event(event_id, event_type)
 
-            customer_id = invoice.get("customer")
-            artisan = Artisan.query.filter_by(stripe_customer_id=customer_id).first()
-            if artisan and artisan.stripe_subscription_id == sub_id:
-                artisan.subscription_active = False
-                db.session.commit()
+            # Abonnement sans ProSubscription ni ArtisanAISubscription
+            # correspondant : « unknown subscription », accuse sans effet.
+            # Les champs legacy Artisan ne sont ni lus ni modifies.
 
         elif event_type == "invoice.payment_succeeded":
             invoice = obj
@@ -4885,8 +5410,17 @@ def stripe_webhook():
                 ).first()
                 if pro_subscription:
                     pro_subscription.status = "active"
+                    upsert_pro_entitlement(
+                        pro_subscription.artisan_id,
+                        status="active",
+                        plan_code=pro_subscription.plan_code,
+                        period_start=pro_subscription.current_period_start,
+                        period_end=pro_subscription.current_period_end,
+                        stripe_subscription_id=sub_id,
+                        stripe_event_id=event_id,
+                    )
                     db.session.commit()
-                    return jsonify({"received": True})
+                    return _ack_stripe_event(event_id, event_type)
                 # Multi-lignes IA : on remet toutes les lignes en active.
                 ai_subs = ArtisanAISubscription.query.filter_by(
                     stripe_subscription_id=sub_id
@@ -4894,6 +5428,14 @@ def stripe_webhook():
                 for ai_sub in ai_subs:
                     ai_sub.status = "active"
                     ai_sub.date_fin = None
+                    # Réactivation miroir dans le registre central.
+                    upsert_ai_module_entitlement(
+                        ai_sub.artisan_id,
+                        ai_sub.module_id,
+                        status="active",
+                        stripe_subscription_id=sub_id,
+                        stripe_event_id=event_id,
+                    )
                 if ai_subs:
                     db.session.commit()
                     logger.info(
@@ -4901,13 +5443,16 @@ def stripe_webhook():
                         "(sub=%s, artisan_id=%s)",
                         len(ai_subs), sub_id, ai_subs[0].artisan_id,
                     )
+            # Abonnement sans ProSubscription ni ArtisanAISubscription
+            # correspondant : « unknown subscription », accuse sans effet.
+            # Les champs legacy Artisan ne sont ni lus ni modifies.
 
     except Exception as exc:
         db.session.rollback()
         logger.exception("Erreur traitement webhook Stripe %s: %s", event_type, exc)
         return jsonify({"error": "Erreur interne webhook."}), 500
 
-    return jsonify({"received": True})
+    return _ack_stripe_event(event_id, event_type)
 
 # ============================================================
 # INFOBIP WEBHOOK
@@ -4970,7 +5515,7 @@ def infobip_missed_call_webhook():
         if not artisan:
             logger.info("Appel manqué reçu pour un numéro non reconnu: %s", callee)
             continue
-        if getattr(artisan, "plan", "free") != "pro" or not getattr(artisan, "subscription_active", False):
+        if not get_effective_rights(artisan.id).get("pro_active"):
             logger.info("Appel manqué pour %s ignoré (pas abonné Pro).", artisan.email)
             continue
 
@@ -5914,7 +6459,7 @@ def check_relances():
                 continue
 
             artisan = db.session.get(Artisan, lead.artisan_id) if lead.artisan_id else None
-            if not artisan or getattr(artisan, "plan", "free") != "pro" or not getattr(artisan, "subscription_active", False):
+            if not artisan or not get_effective_rights(artisan.id).get("pro_active"):
                 continue
             if not lead.client_telephone:
                 continue

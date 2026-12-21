@@ -24,8 +24,15 @@ from ai_models import (
 from ai_services import AIUnavailable, check_quota, run_json, run_text
 from ai_utils import IMAGE_MIMES, MAX_DOC_BYTES, budget_summary, clean_filename
 from database import Artisan, ArtisanAISubscription, Lead, db
+from entitlements import (
+    PlanDefinition,
+    ensure_catalogue_seeded,
+    get_effective_rights,
+    resolve_stripe_price_id,
+)
 from pro_documents import ProDocumentError, extract_document
 from pro_models import (
+    LazConnection,
     MarketplaceSearchPreference,
     ProAgentSettings,
     ProAgentTask,
@@ -37,10 +44,10 @@ from pro_models import (
 from laz_connector import (
     LazConnectorError,
     LazDelegatedToken,
-    clear_token_cache,
-    get_delegated_token,
+    decrypt_delegated_token,
+    encrypt_delegated_token,
     get_delegated_token_from_code,
-    get_laz_capabilities,
+    laz_create_contact,
     laz_create_expense,
     laz_create_quote,
     laz_create_task,
@@ -56,6 +63,7 @@ from laz_connector import (
     laz_list_tasks,
     laz_search,
     laz_update_project,
+    token_encryption_available,
 )
 
 logger = logging.getLogger("batiswift.pro")
@@ -627,6 +635,36 @@ def _search_marketplace(criteria, artisan, geocode_city, haversine, lead_price_c
     }
 
 
+def _upsert_laz_connection(artisan_id, delegated, sync_enabled=False):
+    """Crée ou met à jour une LazConnection pour un artisan (lot E).
+
+    Le jeton délégué est CHIFFRÉ (Fernet) avant stockage en base.
+    Ne change pas sync_enabled si la connexion existe déjà (autorisation
+    explicite de l'artisan conservée).
+    """
+    connection = LazConnection.query.filter_by(
+        artisan_id=artisan_id,
+        laz_company_id=delegated.company_id,
+    ).first()
+    if connection is None:
+        connection = LazConnection(
+            artisan_id=artisan_id,
+            laz_company_id=delegated.company_id,
+            delegated_token=encrypt_delegated_token(delegated.access_token),
+            delegated_scopes_json=json.dumps(delegated.scopes),
+            expires_at=delegated.expires_at.replace(tzinfo=None),
+            sync_enabled=sync_enabled,
+        )
+        db.session.add(connection)
+    else:
+        connection.delegated_token = encrypt_delegated_token(delegated.access_token)
+        connection.delegated_scopes_json = json.dumps(delegated.scopes)
+        connection.expires_at = delegated.expires_at.replace(tzinfo=None)
+        connection.updated_at = _utcnow()
+    db.session.commit()
+    return connection
+
+
 def register_pro_routes(
     app,
     require_artisan,
@@ -640,19 +678,18 @@ def register_pro_routes(
     user_rate_limit = user_rate_limit or (lambda _limit: lambda view: view)
 
     def require_pro_agent(view):
+        """Acces Pro Agent : droit Pro actif verifie dans le registre central.
+
+        Le registre (Entitlement) est l'unique reference : un droit Pro actif
+        ET non expire a la date courante est requis. Les champs legacy
+        Artisan.plan/subscription_active ne donnent aucun droit.
+        """
         @wraps(view)
         @user_rate_limit("60 per hour")
         @require_artisan
         def decorated(*args, **kwargs):
-            subscription = (
-                ProSubscription.query.filter_by(
-                    artisan_id=request.artisan_id,
-                    status="active",
-                )
-                .order_by(ProSubscription.updated_at.desc())
-                .first()
-            )
-            if not subscription:
+            rights = get_effective_rights(request.artisan_id)
+            if not rights.get("pro_active"):
                 return jsonify({
                     "error": "Cette fonctionnalité nécessite un abonnement BâtiSwift Pro actif.",
                     "requires_pro_subscription": True,
@@ -660,13 +697,6 @@ def register_pro_routes(
             return view(*args, **kwargs)
 
         return decorated
-
-    def legacy_plan_is_active(artisan):
-        return bool(
-            artisan
-            and artisan.plan == "pro"
-            and artisan.subscription_active
-        )
 
     @app.get("/api/pro/v1/status")
     @user_rate_limit("60 per hour")
@@ -683,13 +713,21 @@ def register_pro_routes(
             .order_by(ProSubscription.updated_at.desc())
             .first()
         )
-        price_id = os.environ.get("STRIPE_PRICE_BATISWIFT_PRO", "").strip()
+        rights = get_effective_rights(artisan.id)
+        checkout_available = bool(
+            stripe_client.api_key
+            and any(
+                resolve_stripe_price_id(code)
+                for code in ("pro_independant", "pro_equipe")
+            )
+        )
         return jsonify(
             {
-                "access": subscription is not None,
+                "access": rights["pro_active"],
                 "subscription_status": subscription.status if subscription else None,
-                "legacy_plan_access": legacy_plan_is_active(artisan),
-                "checkout_available": bool(price_id and stripe_client.api_key),
+                "plan": rights["plan"],
+                "current_period_end": rights["current_period_end"],
+                "checkout_available": checkout_available,
                 "skills": _skill_statuses(artisan.id),
             }
         )
@@ -701,31 +739,52 @@ def register_pro_routes(
         artisan = db.session.get(Artisan, request.artisan_id)
         if not artisan:
             return jsonify({"error": "Compte introuvable."}), 404
+
+        # Offer demandée (défaut : pro_independant pour compatibilité).
+        data = request.get_json(silent=True)
+        if data is not None and not isinstance(data, dict):
+            return jsonify({"error": "Un objet JSON est requis."}), 400
+        data = data or {}
+        raw_plan = data.get("plan")
+        if raw_plan is None:
+            plan_code = "pro_independant"
+        elif isinstance(raw_plan, str) and raw_plan.strip():
+            plan_code = raw_plan.strip()
+        else:
+            return jsonify({"error": "Offre invalide."}), 400
+
+        ensure_catalogue_seeded()
+        plan = PlanDefinition.query.filter_by(code=plan_code).first()
+        if plan is None:
+            return jsonify({
+                "error": "Offre inconnue.",
+                "plan": plan_code,
+            }), 400
+        if not plan.active_for_sale:
+            # Les offres Laz (prix non fixé) et le marketplace ne peuvent pas
+            # être souscrits : refus 409, aucun price ID Stripe inventé.
+            return jsonify({
+                "error": f"L'offre {plan.code} n'est pas commercialisable pour le moment.",
+                "plan": plan.code,
+                "active_for_sale": False,
+            }), 409
+
         if not stripe_client.api_key:
             return jsonify({"error": "Stripe n'est pas configuré."}), 503
-        price_id = os.environ.get("STRIPE_PRICE_BATISWIFT_PRO", "").strip()
+        price_id = resolve_stripe_price_id(plan.code)
         if not price_id:
             return jsonify({
                 "error": "Le tarif BâtiSwift Pro doit être validé et configuré avant l'ouverture des souscriptions.",
                 "checkout_not_configured": True,
             }), 503
 
-        active_subscription = ProSubscription.query.filter_by(
-            artisan_id=artisan.id,
-            status="active",
-        ).first()
-        if active_subscription:
+        # Double facturation impossible : le registre central est la source de
+        # vérité — un droit Pro actif (non expiré) bloque tout nouveau checkout.
+        rights = get_effective_rights(artisan.id)
+        if rights.get("pro_active"):
             return jsonify({
                 "error": "Un abonnement BâtiSwift Pro est déjà actif.",
                 "already_active": True,
-            }), 409
-        if legacy_plan_is_active(artisan):
-            return jsonify({
-                "error": (
-                    "Votre abonnement historique est actif. "
-                    "Une transition vers la nouvelle offre doit être définie avant toute nouvelle facturation."
-                ),
-                "legacy_subscription_active": True,
             }), 409
 
         pending = (
@@ -756,6 +815,7 @@ def register_pro_routes(
         metadata = {
             "type": "batiswift_pro",
             "artisan_id": str(artisan.id),
+            "plan": plan.code,
         }
         checkout_params = {
             "mode": "subscription",
@@ -796,6 +856,7 @@ def register_pro_routes(
             stripe_checkout_session_id=checkout.id,
             stripe_customer_id=artisan.stripe_customer_id,
             status="checkout_pending",
+            plan_code=plan.code,
             checkout_expires_at=expires_at,
         )
         db.session.add(subscription)
@@ -1824,6 +1885,10 @@ def register_pro_routes(
         # Paramètres d'intégration Laz (optionnels)
         # Sécurisé : on reçoit un code d'autorisation (usage unique, 10 min)
         # au lieu du JWT utilisateur. Pro l'échange server-to-server.
+        # Lot E : si laz_company_id seul (sans laz_auth_code), utilise la
+        # LazConnection en cache si son jeton n'est pas expiré (déchiffré
+        # à la volée). Cela rend la connexion Pro persistante pendant la
+        # validité du jeton (1h) sans resaisir le code à chaque message.
         laz_auth_code = body.get("laz_auth_code")
         laz_company_id = body.get("laz_company_id")
         laz_context = None
@@ -1833,6 +1898,10 @@ def register_pro_routes(
                 return jsonify({"error": "Paramètres Laz invalides."}), 400
             try:
                 delegated = get_delegated_token_from_code(laz_auth_code, laz_company_id)
+                # Lot E : mettre à jour le cache LazConnection
+                _upsert_laz_connection(
+                    request.artisan_id, delegated, sync_enabled=False
+                )
                 laz_context = {
                     "projects": laz_list_projects(delegated),
                     "dashboard": laz_get_dashboard_summary(delegated),
@@ -1840,6 +1909,31 @@ def register_pro_routes(
             except LazConnectorError as exc:
                 logger.warning("Laz connector error: %s", exc)
                 laz_context = {"error": str(exc)}
+        elif laz_company_id and not laz_auth_code:
+            # Lot E : utiliser la connexion en cache (jeton déchiffré à la volée)
+            if not isinstance(laz_company_id, str):
+                return jsonify({"error": "laz_company_id invalide."}), 400
+            connection = LazConnection.query.filter_by(
+                artisan_id=request.artisan_id,
+                laz_company_id=laz_company_id,
+            ).first()
+            if connection is not None and not connection.is_token_expired():
+                try:
+                    access_token = decrypt_delegated_token(connection.delegated_token)
+                    delegated = LazDelegatedToken(
+                        access_token=access_token,
+                        company_id=connection.laz_company_id,
+                        user_id="",
+                        scopes=connection.scopes(),
+                        expires_at=connection.expires_at.replace(tzinfo=timezone.utc),
+                    )
+                    laz_context = {
+                        "projects": laz_list_projects(delegated),
+                        "dashboard": laz_get_dashboard_summary(delegated),
+                    }
+                except LazConnectorError as exc:
+                    logger.warning("Laz cache connector error: %s", exc)
+                    laz_context = {"error": str(exc)}
 
         mode = body.get("mode", "plan")
         if not isinstance(mode, str) or mode not in {"plan", "synthesize_results"}:
@@ -2457,13 +2551,19 @@ def register_pro_routes(
             if not isinstance(laz_params, dict):
                 laz_params = {}
 
-            # Mapper l'opération IA vers un type d'action supporté
+            # Mapper l'opération IA vers un type d'action supporté.
+            # add_project_note RETIRÉ (lot D) : le backend Laz n'expose aucune
+            # route de note de projet (backend/app/api/v1/projects.py : pas
+            # d'endpoint /notes, modèle Project sans champ note). La seule
+            # approximation, POST /comments (collaboration), exige la
+            # permission collaboration:create, non mappable depuis un scope
+            # de jeton délégué Pro (PRO_SCOPE_TO_MODULE n'a pas de module
+            # notes). Aucune action non exécutable n'est donc propuesta.
             ACTION_MAP = {
                 "create_task": "create_task",
                 "create_quote": "create_quote",
                 "create_expense": "create_expense",
                 "update_project": "update_project",
-                "add_project_note": "add_project_note",
             }
             action_type = ACTION_MAP.get(laz_operation)
             if action_type is None:
@@ -2473,12 +2573,13 @@ def register_pro_routes(
                 })
 
             # Vérifier que le jeton délégué a le scope d'écriture requis
+            # Correction lot E (audit connecteur) : create_expense exige
+            # finance:write côté Laz (POST /expenses), pas purchases:write.
             required_scope = {
                 "create_task": "tasks:write",
                 "create_quote": "quotes:write",
-                "create_expense": "purchases:write",
+                "create_expense": "finance:write",
                 "update_project": "projects:write",
-                "add_project_note": "projects:write",
             }.get(action_type)
             if required_scope and not delegated.has_scope(required_scope):
                 return finish({
@@ -2486,12 +2587,23 @@ def register_pro_routes(
                     "reply": f"Tu n'as pas les droits d'écriture nécessaires ({required_scope}) dans Laz pour cette action.",
                 })
 
-            # Créer l'action en attente avec expiration courte (15 min)
+            # Créer l'action en attente avec expiration courte (15 min).
+            # RGPD/sécurité : le jeton délégué n'est JAMAIS stocké en clair —
+            # il est chiffré au repos (Fernet, clé PRO_TOKEN_ENC_KEY).
+            if not token_encryption_available():
+                return jsonify({
+                    "error": "Chiffrement des jetons délégués indisponible "
+                             "(PRO_TOKEN_ENC_KEY) : action Laz refusée."
+                }), 503
             import uuid
             pending = ProPendingAction(
                 artisan_id=request.artisan_id,
                 laz_company_id=laz_company_id,
-                delegated_token=delegated.access_token,
+                delegated_token=encrypt_delegated_token(delegated.access_token),
+                # Vraie expiration du jeton délégué, telle que retournée par
+                # Laz à l'échange du code (lot D) : la route confirm l'utilise
+                # pour refuser une action dont le jeton a expiré.
+                delegated_expires_at=delegated.expires_at.replace(tzinfo=None),
                 delegated_scopes_json=json.dumps(delegated.scopes),
                 action_type=action_type,
                 params_json=json.dumps(laz_params, ensure_ascii=False),
@@ -2607,6 +2719,115 @@ def register_pro_routes(
             return jsonify({"success": False, "error": str(exc)}), 502
 
     # ------------------------------------------------------------------
+    # Synchro Marketplace→Laz (lot E) — routes sans Pro obligatoire
+    # Utilisent require_artisan SEUL (pas require_pro_agent).
+    # ------------------------------------------------------------------
+
+    @app.post("/api/artisan/laz-sync/connection")
+    @user_rate_limit("30 per hour")
+    @require_artisan
+    def artisan_laz_sync_connection():
+        """Connecte un compte Laz via code d'autorisation (lot E).
+
+        Body : {laz_auth_code, laz_company_id}
+        Échange le code contre un jeton délégué, stocke/met à jour la
+        LazConnection chiffrée. Retourne le statut sans jamais le jeton.
+        Utilisable SANS abonnement Pro.
+        """
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Un objet JSON est requis."}), 400
+        laz_auth_code = body.get("laz_auth_code")
+        laz_company_id = body.get("laz_company_id")
+        if not isinstance(laz_auth_code, str) or not laz_auth_code.strip():
+            return jsonify({"error": "laz_auth_code requis."}), 400
+        if not isinstance(laz_company_id, str) or not laz_company_id.strip():
+            return jsonify({"error": "laz_company_id requis."}), 400
+        if not token_encryption_available():
+            return jsonify({
+                "error": "Chiffrement des jetons délégués indisponible "
+                         "(PRO_TOKEN_ENC_KEY) : connexion Laz refusée."
+            }), 503
+        try:
+            delegated = get_delegated_token_from_code(laz_auth_code, laz_company_id)
+        except LazConnectorError as exc:
+            logger.warning("Échange code Laz refusé artisan=%s: %s", request.artisan_id, exc)
+            return jsonify({"error": f"Code d'autorisation Laz invalide ou expiré: {exc}"}), 400
+
+        expires_at_naive = delegated.expires_at.replace(tzinfo=None)
+        connection = LazConnection.query.filter_by(
+            artisan_id=request.artisan_id,
+            laz_company_id=delegated.company_id,
+        ).first()
+        if connection is None:
+            connection = LazConnection(
+                artisan_id=request.artisan_id,
+                laz_company_id=delegated.company_id,
+                delegated_token=encrypt_delegated_token(delegated.access_token),
+                delegated_scopes_json=json.dumps(delegated.scopes),
+                expires_at=expires_at_naive,
+                sync_enabled=False,
+            )
+            db.session.add(connection)
+        else:
+            connection.delegated_token = encrypt_delegated_token(delegated.access_token)
+            connection.delegated_scopes_json = json.dumps(delegated.scopes)
+            connection.expires_at = expires_at_naive
+            connection.updated_at = _utcnow()
+        db.session.commit()
+        return jsonify(connection.to_dict())
+
+    @app.get("/api/artisan/laz-sync")
+    @user_rate_limit("60 per hour")
+    @require_artisan
+    def artisan_laz_sync_status():
+        """Statut de la connexion Laz de l'artisan (lot E).
+
+        Retourne {connected, company_id, scopes, expires_at, sync_enabled}.
+        Ne JAMAIS retourner le jeton (chiffré ou non).
+        """
+        connections = LazConnection.query.filter_by(
+            artisan_id=request.artisan_id,
+        ).all()
+        if not connections:
+            return jsonify({"connected": False, "connections": []})
+        return jsonify({
+            "connected": True,
+            "connections": [c.to_dict() for c in connections],
+        })
+
+    @app.post("/api/artisan/laz-sync/enable")
+    @user_rate_limit("30 per hour")
+    @require_artisan
+    def artisan_laz_sync_enable():
+        """Active/désactive la synchro auto Marketplace→Laz (lot E).
+
+        Body : {enabled: bool, laz_company_id: str (optionnel)}
+        Autorisation explicite de l'artisan. Utilisable SANS Pro.
+        """
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Un objet JSON est requis."}), 400
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return jsonify({"error": "enabled (bool) requis."}), 400
+        laz_company_id = body.get("laz_company_id")
+        query = LazConnection.query.filter_by(artisan_id=request.artisan_id)
+        if isinstance(laz_company_id, str) and laz_company_id.strip():
+            query = query.filter_by(laz_company_id=laz_company_id.strip())
+        connections = query.all()
+        if not connections:
+            return jsonify({"error": "Aucune connexion Laz trouvée. Connecte d'abord un compte Laz."}), 404
+        for connection in connections:
+            connection.sync_enabled = enabled
+            connection.updated_at = _utcnow()
+        db.session.commit()
+        return jsonify({
+            "sync_enabled": enabled,
+            "connections": [c.to_dict() for c in connections],
+        })
+
+    # ------------------------------------------------------------------
     # Actions en attente de confirmation (écriture Laz)
     # ------------------------------------------------------------------
 
@@ -2662,14 +2883,45 @@ def register_pro_routes(
             db.session.commit()
             return jsonify({"error": "Action expirée (validité 15 minutes)."}), 410
 
-        # Reconstruire le jeton délégué
-        from datetime import timezone as _tz
+        # Expiration RÉELLE du jeton délégué (lot D) : si le jeton Laz a
+        # atteint sa véritable expiration (expires_in côté Laz), l'action ne
+        # peut plus être exécutée — reconnexion Laz requise. Avant l'ajout de
+        # delegated_expires_at (actions existantes), on laisse Laz répondre.
+        if action.is_delegated_token_expired():
+            action.status = "expired"
+            action.error_message = "Jeton délégué Laz expiré : reconnexion Laz requise."
+            db.session.commit()
+            return jsonify({
+                "error": "Jeton délégué Laz expiré : reconnexion Laz requise."
+            }), 410
+
+        # Reconstruire le jeton délégué (déchiffrement du jeton stocké
+        # chiffré au repos — jamais de jeton en clair en base).
+        try:
+            access_token = decrypt_delegated_token(action.delegated_token)
+        except LazConnectorError as exc:
+            logger.error(
+                "Jeton délégué illisible pour l'action %s (%s) : reconnexion "
+                "Laz requise.",
+                action_id, exc,
+            )
+            return jsonify({
+                "error": "Jeton délégué illisible (clé de chiffrement absente "
+                         "ou changée) : reconnexion Laz requise."
+            }), 503
         delegated = LazDelegatedToken(
-            access_token=action.delegated_token,
+            access_token=access_token,
             company_id=action.laz_company_id,
             user_id="",
             scopes=action.scopes(),
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            # Vraie expiration stockée à la création de l'action (lot D) :
+            # plus de now+1h fabriqué. Repli sur now+1h pour les actions
+            # créées avant la colonne delegated_expires_at.
+            expires_at=(
+                action.delegated_expires_at.replace(tzinfo=timezone.utc)
+                if action.delegated_expires_at is not None
+                else datetime.now(timezone.utc) + timedelta(hours=1)
+            ),
         )
 
         params = action.params()
@@ -2701,6 +2953,17 @@ def register_pro_routes(
             })
 
         except LazConnectorError as exc:
+            if exc.code == "EXPIRED_TOKEN":
+                # Jeton Laz expiré ou révoqué côté serveur Laz : l'action ne
+                # peut plus aboutir, reconnexion Laz requise (lot D).
+                action.status = "expired"
+                action.error_message = "Jeton Laz expiré ou révoqué : reconnexion Laz requise."
+                db.session.commit()
+                return jsonify({
+                    "success": False,
+                    "error": "Jeton Laz expiré ou révoqué : reconnexion Laz requise.",
+                    "action": action.to_dict(include_params=False),
+                }), 410
             action.status = "failed"
             action.error_message = str(exc)
             db.session.commit()
