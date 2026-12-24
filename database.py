@@ -21,6 +21,9 @@ class Artisan(db.Model):
         db.Index('idx_artisan_plan', 'plan'),
         db.Index('idx_artisan_date', 'date_inscription'),
         db.Index('idx_artisan_role', 'role'),
+        db.UniqueConstraint(
+            'auth0_issuer', 'auth0_sub', name='uq_artisan_auth0_identity'
+        ),
     )
 
     id               = db.Column(db.Integer, primary_key=True)
@@ -50,6 +53,13 @@ class Artisan(db.Model):
     # ─── RÉINITIALISATION MOT DE PASSE ──────────────────────
     reset_token       = db.Column(db.String(100), unique=True, nullable=True)
     reset_token_expiry = db.Column(db.DateTime, nullable=True)
+
+    # ─── IDENTITÉ AUTH0 (association explicite uniquement) ───
+    # Couple (issuer, sub) de l'Access Token Auth0 validé. NULL tant que le
+    # compte n'a pas été lié via /api/auth/link avec preuve de propriété.
+    # Artisan.id reste l'identifiant métier interne, inchangé.
+    auth0_issuer      = db.Column(db.String(255), nullable=True)
+    auth0_sub         = db.Column(db.String(255), nullable=True)
 
     # ─── ABONNEMENT ──────────────────────────────────────────
     plan                    = db.Column(db.String(20), default='standard')
