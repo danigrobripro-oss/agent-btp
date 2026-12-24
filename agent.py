@@ -73,6 +73,13 @@ from entitlements import (
     upsert_pro_entitlement,
 )
 from lead_pricing import classify_and_price_lead, evaluate_lead_quality
+from auth0_security import (
+    Auth0Error,
+    Auth0NotConfiguredError,
+    Auth0TokenError,
+    Auth0UserinfoError,
+    Auth0TokenValidator,
+)
 
 load_dotenv()
 
@@ -548,6 +555,19 @@ def decode_agent_token(token):
     )
 
 
+def get_auth0_validator() -> Auth0TokenValidator:
+    """Validateur Auth0 paresseux, partagé via ``current_app.extensions``.
+
+    Les tests peuvent injecter un validateur factice dans
+    ``current_app.extensions["auth0_token_validator"]``.
+    """
+    validator = current_app.extensions.get("auth0_token_validator")
+    if validator is None:
+        validator = Auth0TokenValidator.from_env()
+        current_app.extensions["auth0_token_validator"] = validator
+    return validator
+
+
 def require_auth(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -559,22 +579,86 @@ def require_auth(f):
         if not token:
             return jsonify({"error": "Token manquant."}), 401
 
+        # 1. JWT interne Agent BTP (HS256, iss/aud propres) — comportement
+        #    historique inchangé, messages d'erreur conservés.
+        payload = None
+        internal_error = ("Token invalide.", 401)
         try:
             payload = decode_agent_token(token)
+        except jwt.ExpiredSignatureError:
+            internal_error = ("Token expiré.", 401)
+        except jwt.InvalidTokenError:
+            internal_error = ("Token invalide.", 401)
+
+        if payload is not None:
             artisan_id = payload.get("sub")
             if not artisan_id:
                 return jsonify({"error": "Token invalide."}), 401
-            request.artisan_id = int(artisan_id)
-        except (ValueError, TypeError):
-            return jsonify({"error": "Token invalide."}), 401
-        except jwt.ExpiredSignatureError:
-            return jsonify({"error": "Token expiré."}), 401
-        except jwt.InvalidTokenError:
-            return jsonify({"error": "Token invalide."}), 401
+            try:
+                request.artisan_id = int(artisan_id)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Token invalide."}), 401
+            request.auth_method = "internal"
+            return f(*args, **kwargs)
 
-        return f(*args, **kwargs)
+        # 2. Repli : Access Token Auth0 valide (RS256/JWKS, iss + aud Auth0).
+        #    Le compte est résolu par (iss, sub) déjà associé ; AUCUNE
+        #    création ou association automatique n'a lieu ici.
+        try:
+            claims = get_auth0_validator().decode_access_token(token)
+        except Auth0Error:
+            claims = None
+        if claims is not None:
+            artisan = Artisan.query.filter_by(
+                auth0_issuer=claims["iss"], auth0_sub=claims["sub"]
+            ).first()
+            if artisan is not None:
+                request.artisan_id = artisan.id
+                request.auth_method = "auth0"
+                request.auth0_claims = claims
+                return f(*args, **kwargs)
+
+        message, status = internal_error
+        return jsonify({"error": message}), status
 
     return decorated
+
+
+def require_auth0_permission(permission):
+    """Exige un Access Token Auth0 portant la permission ``permission``.
+
+    À appliquer aux routes protégées qui doivent exiger un jeton Auth0
+    (les routes historiques restent compatibles avec le JWT interne via
+    ``require_auth`` / ``require_artisan``).
+    """
+    def decorator(f):
+        @wraps(f)
+        def decorated(*args, **kwargs):
+            auth_header = request.headers.get("Authorization", "")
+            if not auth_header.startswith("Bearer "):
+                return jsonify({"error": "Token manquant."}), 401
+            token = auth_header[7:].strip()
+            try:
+                claims = get_auth0_validator().decode_access_token(token)
+            except Auth0NotConfiguredError:
+                return jsonify({"error": "Authentification Auth0 non configurée."}), 503
+            except Auth0TokenError:
+                return jsonify({"error": "Token invalide."}), 401
+            if permission not in get_auth0_validator().permissions_of(claims):
+                return jsonify({"error": "Permission insuffisante."}), 403
+            artisan = Artisan.query.filter_by(
+                auth0_issuer=claims["iss"], auth0_sub=claims["sub"]
+            ).first()
+            if artisan is None:
+                return jsonify({"error": "Compte introuvable."}), 404
+            request.artisan_id = artisan.id
+            request.auth_method = "auth0"
+            request.auth0_claims = claims
+            return f(*args, **kwargs)
+
+        return decorated
+
+    return decorator
 
 
 def require_artisan(f):
@@ -1968,6 +2052,167 @@ def get_me():
     if not artisan:
         return jsonify({"error": "Compte introuvable.", "authenticated": False}), 404
     return jsonify({"authenticated": True, "artisan": artisan.to_dict(private=True)})
+
+# ============================================================
+# AUTH0 — ÉCHANGE D'ACCESS TOKEN ET ASSOCIATION DE COMPTE
+# ============================================================
+# Principes de sécurité :
+# - Seuls les Access Tokens Auth0 sont validés (RS256/JWKS, iss, aud, exp) ;
+#   les ID Tokens ne sont jamais utilisés comme Access Tokens.
+# - /api/auth/exchange ne CRÉE et ne LIE jamais de compte : il résout
+#   uniquement un couple (iss, sub) déjà associé.
+# - /api/auth/link exige le JWT interne (session mot de passe active) ET
+#   la preuve de propriété : email Auth0 vérifié identical à l'email du
+#   compte BâtiSwift. Aucune association sur la seule égalité des emails.
+# - Artisan.id reste l'identifiant métier ; le JWT interne HS256 et
+#   create_token() sont inchangés.
+
+
+def _auth0_access_token_from_body():
+    data = request.get_json(silent=True) or {}
+    token = str(data.get("access_token", "") or "").strip()
+    if not token:
+        return None, (jsonify({"error": "access_token requis."}), 400)
+    return token, None
+
+
+def _decode_auth0_or_error(access_token):
+    """Retourne ``(claims, error_response)`` pour un Access Token Auth0."""
+    try:
+        return get_auth0_validator().decode_access_token(access_token), None
+    except Auth0NotConfiguredError:
+        return None, (
+            jsonify({"error": "Authentification Auth0 non configurée sur cette instance."}),
+            503,
+        )
+    except Auth0TokenError:
+        # Ne jurnalise jamais le jeton.
+        return None, (
+            jsonify({"error": "Access Token Auth0 invalide ou expiré.", "code": "AUTH0_TOKEN_INVALID"}),
+            401,
+        )
+
+
+@app.route("/api/auth/exchange", methods=["POST"])
+@limiter.limit("10 per 15 minutes")
+def auth0_exchange():
+    """Échange un Access Token Auth0 contre le JWT interne Agent BTP.
+
+    Ne crée aucun compte et n'en associe aucun : si le couple (iss, sub)
+    n'est pas déjà lié à un Artisan, la réponse invite à l'association
+    explicite via /api/auth/link.
+    """
+    access_token, error = _auth0_access_token_from_body()
+    if error:
+        return error
+    claims, error = _decode_auth0_or_error(access_token)
+    if error:
+        return error
+
+    artisan = Artisan.query.filter_by(
+        auth0_issuer=claims["iss"], auth0_sub=claims["sub"]
+    ).first()
+    if artisan is None:
+        return jsonify({
+            "error": (
+                "Aucun compte BâtiSwift n'est associé à cette identité Auth0. "
+                "Connectez-vous avec votre compte existant, puis liez votre "
+                "compte Auth0."
+            ),
+            "code": "AUTH0_ASSOCIATION_REQUIRED",
+        }), 409
+    if not artisan.confirmed:
+        return jsonify({
+            "error": "Veuillez confirmer votre email avant de vous connecter.",
+            "need_confirmation": True,
+            "email": artisan.email,
+        }), 403
+
+    token = create_token(artisan.id)
+    return jsonify({
+        "success": True,
+        "token": token,
+        "artisan": artisan.to_dict(private=True),
+    })
+
+
+@app.route("/api/auth/link", methods=["POST"])
+@limiter.limit("10 per 15 minutes")
+@require_auth
+def auth0_link():
+    """Associe l'identité Auth0 au compte Artisan de la session interne.
+
+    Preuve de propriété exigée :
+    1. la session est authentifiée par le JWT interne (connexion email +
+       mot de passe existante) — jamais par un Access Token Auth0 ;
+    2. l'email retourné par Auth0 /userinfo est ``email_verified`` et
+       identique (normalisé) à l'email du compte BâtiSwift.
+    """
+    if getattr(request, "auth_method", "internal") != "internal":
+        return jsonify({
+            "error": "La liaison exige une session par mot de passe (JWT interne)."
+        }), 403
+
+    access_token, error = _auth0_access_token_from_body()
+    if error:
+        return error
+    claims, error = _decode_auth0_or_error(access_token)
+    if error:
+        return error
+
+    try:
+        userinfo = get_auth0_validator().fetch_userinfo(
+            access_token, expected_sub=claims["sub"]
+        )
+    except Auth0UserinfoError:
+        return jsonify({"error": "Vérification du compte Auth0 impossible."}), 502
+
+    email = str(userinfo.get("email") or "").strip().lower()
+    if userinfo.get("email_verified") is not True or not email:
+        return jsonify({
+            "error": "L'adresse email du compte Auth0 n'est pas vérifiée."
+        }), 403
+
+    artisan = db.session.get(Artisan, request.artisan_id)
+    if artisan is None:
+        return jsonify({"error": "Compte introuvable."}), 404
+    if str(artisan.email or "").strip().lower() != email:
+        return jsonify({
+            "error": (
+                "L'email du compte Auth0 ne correspond pas à celui de votre "
+                "compte BâtiSwift. Aucune association n'a été effectuée."
+            ),
+            "code": "AUTH0_EMAIL_MISMATCH",
+        }), 403
+
+    existing = Artisan.query.filter_by(
+        auth0_issuer=claims["iss"], auth0_sub=claims["sub"]
+    ).first()
+    if existing is not None and existing.id != artisan.id:
+        return jsonify({
+            "error": "Cette identité Auth0 est déjà associée à un autre compte.",
+            "code": "AUTH0_IDENTITY_ALREADY_LINKED",
+        }), 409
+    if artisan.auth0_sub and (
+        artisan.auth0_issuer != claims["iss"] or artisan.auth0_sub != claims["sub"]
+    ):
+        return jsonify({
+            "error": "Ce compte est déjà associé à une autre identité Auth0.",
+            "code": "AUTH0_ACCOUNT_ALREADY_LINKED",
+        }), 409
+
+    artisan.auth0_issuer = claims["iss"]
+    artisan.auth0_sub = claims["sub"]
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({
+            "error": "Cette identité Auth0 est déjà associée à un autre compte.",
+            "code": "AUTH0_IDENTITY_ALREADY_LINKED",
+        }), 409
+
+    return jsonify({"success": True, "artisan": artisan.to_dict(private=True)})
 
 # ============================================================
 # PROFIL & NOTIFICATIONS
