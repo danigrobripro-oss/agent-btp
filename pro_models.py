@@ -401,6 +401,133 @@ class ProPendingAction(db.Model):
         return result
 
 
+class ProMission(db.Model):
+    """Mission Pro multi-étapes ordonnée, persistante et reprenable.
+
+    Une mission orchestre un plan du chatbot Pro (compétences métier et/ou
+    actions d'écriture Laz) sous forme d'étapes ordonnées avec dépendances.
+    Chaque étape porte son propre statut. Les écritures/finances Laz exigent
+    une confirmation humaine via ProPendingAction ; une étape terminée n'est
+    jamais ré-exécutée (prévention des doubles exécutions).
+
+    Schéma d'une étape (steps_json) :
+    {
+        "position": 1,                    # ordre strict dans la mission
+        "kind": "skill" | "laz_action",
+        "skill_id": "qualification",       # kind=skill
+        "operation": "analyze_quote",
+        "action_type": "create_task",      # kind=laz_action
+        "params": {...},
+        "depends_on": [1],                 # positions prérequises
+        "requires_confirmation": True,     # écritures/finances Laz
+        "status": "pending",               # voir STATUTS_ETAPE ci-dessous
+        "pending_action_id": None,         # ProPendingAction liée (laz_action)
+        "result": None,
+        "error": None,
+    }
+    """
+
+    __tablename__ = "pro_missions"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "artisan_id",
+            "idempotency_key",
+            name="uq_pro_mission_artisan_idempotency",
+        ),
+        db.Index("idx_pro_mission_artisan_status", "artisan_id", "status"),
+        db.Index(
+            "idx_pro_mission_artisan_conversation",
+            "artisan_id",
+            "conversation_id",
+        ),
+    )
+
+    # Statuts de mission :
+    # draft | ready | in_progress | waiting_confirmation | partial_error |
+    # failed | completed | canceled
+    # Statuts d'étape :
+    # pending | ready | in_progress | pending_confirmation | completed |
+    # failed | skipped | blocked
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # Références logiquement liées, SANS clé étrangère : la mission survit
+    # à la suppression de la conversation ou de la tâche d'origine
+    # (même pattern que ProDocument).
+    conversation_id = db.Column(db.Integer, nullable=True)
+    task_id = db.Column(db.Integer, nullable=True)
+    title = db.Column(db.String(160), nullable=False)
+    input_text = db.Column(db.Text, nullable=False)
+    steps_json = db.Column(db.Text, nullable=False, default="[]")
+    status = db.Column(db.String(20), nullable=False, default="draft")
+    # Clé d'idempotence unique par artisan : rejouer la même création
+    # retourne la mission existante au lieu d'en dupliquer une.
+    idempotency_key = db.Column(db.String(255), nullable=False)
+    history_json = db.Column(db.Text, nullable=False, default="[]")
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def steps(self):
+        steps = json.loads(self.steps_json or "[]")
+        if not isinstance(steps, list):
+            raise ValueError("Les étapes de la mission stockées sont invalides.")
+        positions = set()
+        for step in steps:
+            if not isinstance(step, dict):
+                raise ValueError("Étape de mission invalide.")
+            position = step.get("position")
+            if (
+                not isinstance(position, int)
+                or isinstance(position, bool)
+                or position < 1
+                or position in positions
+            ):
+                raise ValueError("Position d'étape de mission invalide.")
+            if step.get("kind") not in {"skill", "laz_action"}:
+                raise ValueError("Type d'étape de mission invalide.")
+            depends_on = step.get("depends_on", [])
+            if not isinstance(depends_on, list) or any(
+                not isinstance(dep, int) or isinstance(dep, bool)
+                for dep in depends_on
+            ):
+                raise ValueError("Dépendances d'étape invalides.")
+            positions.add(position)
+        for step in steps:
+            if any(dep not in positions for dep in step.get("depends_on", [])):
+                raise ValueError("Dépendance vers une étape inexistante.")
+        return steps
+
+    def history(self):
+        try:
+            items = json.loads(self.history_json or "[]")
+        except (TypeError, ValueError):
+            return []
+        return items if isinstance(items, list) else []
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "conversation_id": self.conversation_id,
+            "task_id": self.task_id,
+            "title": self.title,
+            "input_text": self.input_text,
+            "steps": self.steps(),
+            "status": self.status,
+            "history": self.history(),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
 class LazConnection(db.Model):
     """Connexion Laz persistante pour la synchro Marketplace→Laz (lot E).
 

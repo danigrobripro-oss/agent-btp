@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import unicodedata
+import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -39,6 +40,7 @@ from pro_models import (
     ProAgentTask,
     ProConversation,
     ProDocument,
+    ProMission,
     ProPendingAction,
     ProSubscription,
 )
@@ -70,6 +72,7 @@ from laz_connector import (
     revoke_laz_delegated_token,
     token_encryption_available,
 )
+from pro_laz_sync import laz_sync_modules_status, run_laz_module_sync
 
 logger = logging.getLogger("batiswift.pro")
 
@@ -298,6 +301,310 @@ def _normalize_due_date(value):
     except ValueError:
         raise ValueError("La date d'échéance doit être au format YYYY-MM-DD.") from None
     return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Missions Pro multi-étapes (helpers partagés routes + chatbot)
+# ---------------------------------------------------------------------------
+
+_MAX_MISSION_STEPS = 10
+_MAX_MISSION_COUNT = 50
+# Toutes les opérations Laz supportées sont des ÉCRITURES (tâches, devis,
+# dépenses/finances, projets, achats, factures, contacts) : chacune exige
+# une confirmation humaine via ProPendingAction, jamais d'exécution auto.
+_LAZ_WRITE_ACTION_TYPES = frozenset(_LAZ_ACTION_SPECS)
+
+
+def _append_mission_history(mission, action, detail=""):
+    items = mission.history()
+    items.append({
+        "at": _utcnow().isoformat(),
+        "action": action,
+        "status": mission.status,
+        "detail": detail[:250] if detail else "",
+    })
+    mission.history_json = json.dumps(items[-25:], ensure_ascii=False)
+
+
+def _derive_mission_status(steps):
+    """Statut global d'une mission à partir des statuts de ses étapes."""
+    statuses = [step.get("status") for step in steps]
+    if statuses and all(status == "completed" for status in statuses):
+        return "completed"
+    has_failed = any(status == "failed" for status in statuses)
+    has_done = any(status == "completed" for status in statuses)
+    if has_failed:
+        # Erreur partielle : au moins une étape a abouti, d'autres non.
+        return "partial_error" if has_done else "failed"
+    if any(status == "pending_confirmation" for status in statuses):
+        return "waiting_confirmation"
+    if has_done or any(status == "in_progress" for status in statuses):
+        return "in_progress"
+    return "ready"
+
+
+def _refresh_mission(mission):
+    """Recalcule la lisibilité des étapes (ready/blocked) et le statut global.
+
+    Une étape en attente n'est « ready » que si TOUTES ses dépendances sont
+    terminées ; sinon elle reste « blocked ». Ne touche jamais une mission
+    annulée ni une étape déjà terminée/en échec/en confirmation.
+    Retourne True si quelque chose a changé.
+    """
+    steps = mission.steps()
+    by_position = {step["position"]: step for step in steps}
+    changed = False
+    for step in steps:
+        if step.get("status") in {"pending", "blocked"}:
+            deps_done = all(
+                by_position[dep].get("status") == "completed"
+                for dep in step.get("depends_on", [])
+            )
+            target = "ready" if deps_done else "blocked"
+            if step["status"] != target:
+                step["status"] = target
+                changed = True
+    if changed:
+        mission.steps_json = json.dumps(steps, ensure_ascii=False)
+    if mission.status != "canceled":
+        mission.status = _derive_mission_status(mission.steps())
+    return changed
+
+
+def _sync_mission_pending_actions(mission):
+    """Resynchronise les étapes laz_action avec leurs ProPendingAction.
+
+    - action exécutée  -> étape completed (résultat Laz conservé) ;
+    - action en échec/expirée/annulée -> étape failed (erreur partielle) ;
+    - action rebinding « pending » après reconnexion Laz -> l'étape redevient
+      pending_confirmation (reprise possible sans double exécution).
+    Retourne True si quelque chose a changé.
+    """
+    steps = mission.steps()
+    changed = False
+    for step in steps:
+        if step.get("kind") != "laz_action":
+            continue
+        pending_action_id = step.get("pending_action_id")
+        if not pending_action_id:
+            continue
+        action = ProPendingAction.query.filter_by(
+            id=pending_action_id,
+            artisan_id=mission.artisan_id,
+        ).first()
+        if action is None:
+            continue
+        if action.status == "executed" and step.get("status") != "completed":
+            try:
+                result = json.loads(action.result_json) if action.result_json else None
+            except (TypeError, ValueError):
+                result = action.result_json
+            step["status"] = "completed"
+            step["result"] = result
+            step["error"] = None
+            changed = True
+        elif action.status in {"failed", "expired", "cancelled"} \
+                and step.get("status") == "pending_confirmation":
+            step["status"] = "failed"
+            step["error"] = action.error_message or f"Action {action.status}."
+            changed = True
+        elif action.status == "pending" and step.get("status") == "failed":
+            # Reconnexion Laz : l'action en attente a été rebinding, l'étape
+            # redevient en confirmation (reprise après interruption).
+            step["status"] = "pending_confirmation"
+            step["error"] = None
+            changed = True
+    if changed:
+        mission.steps_json = json.dumps(steps, ensure_ascii=False)
+    return changed
+
+
+def _sync_missions_for_pending_action(action):
+    """Resynchronise les missions liées à une action en attente (confirm/cancel).
+
+    Appelé après chaque transition d'un ProPendingAction pour que le suivi
+    des missions reflète immédiatement l'exécution Laz. Ne JAMAIS faire
+    échouer la route d'action d'origine à cause d'une synchronisation.
+    """
+    try:
+        changed = False
+        missions = ProMission.query.filter_by(artisan_id=action.artisan_id).all()
+        for mission in missions:
+            if _sync_mission_pending_actions(mission):
+                _refresh_mission(mission)
+                _append_mission_history(
+                    mission,
+                    "pending_action_synced",
+                    f"Action {action.id} -> {action.status}",
+                )
+                changed = True
+        if changed:
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Synchronisation des missions pour l'action %s impossible.",
+            action.id,
+        )
+
+
+def _clean_mission_steps(raw_steps):
+    """Valide et normalise les étapes ordonnées d'une mission.
+
+    Sans dépendances explicites, chaque étape dépend de la précédente
+    (mission ordonnée séquentielle). Les dépendances doivent référencer des
+    positions existantes et le graphe ne doit contenir aucun cycle.
+    """
+    if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= _MAX_MISSION_STEPS:
+        raise ValueError(
+            f"Une mission doit contenir entre 1 et {_MAX_MISSION_STEPS} étapes."
+        )
+    steps = []
+    for index, item in enumerate(raw_steps, start=1):
+        if not isinstance(item, dict):
+            raise ValueError("Étape de mission invalide.")
+        raw_deps = item.get("depends_on")
+        if raw_deps is None:
+            depends_on = [index - 1] if index > 1 else []
+        else:
+            if not isinstance(raw_deps, list) or any(
+                not isinstance(dep, int)
+                or isinstance(dep, bool)
+                or dep < 1
+                or dep > len(raw_steps)
+                or dep == index
+                for dep in raw_deps
+            ):
+                raise ValueError(f"Dépendances invalides pour l'étape {index}.")
+            if len(set(raw_deps)) != len(raw_deps):
+                raise ValueError(f"Dépendances répétées pour l'étape {index}.")
+            depends_on = sorted(raw_deps)
+        kind = item.get("kind")
+        if kind == "skill":
+            skill_id = item.get("skill_id")
+            if not isinstance(skill_id, str) or skill_id not in _SKILLS:
+                raise ValueError(f"Compétence non reconnue : {skill_id}.")
+            operation = item.get("operation")
+            if operation is None:
+                operation = next(iter(_SKILLS[skill_id]["operations"]))
+            if not isinstance(operation, str) \
+                    or operation not in _SKILLS[skill_id]["operations"]:
+                raise ValueError(f"Opération non autorisée pour {skill_id}.")
+            step = {
+                "position": index,
+                "kind": "skill",
+                "skill_id": skill_id,
+                "operation": operation,
+                # Les compétences s'exécutent dans les modules métier par
+                # l'artisan ; la mission ne fait que suivre leur avancement.
+                "requires_confirmation": False,
+            }
+        elif kind == "laz_action":
+            action_type = item.get("action_type")
+            if action_type not in _LAZ_WRITE_ACTION_TYPES:
+                raise ValueError(f"Action Laz non supportée : {action_type}.")
+            params = item.get("params") or {}
+            if not isinstance(params, dict):
+                raise ValueError("Paramètres d'action Laz invalides.")
+            # Écriture/finance Laz : confirmation humaine obligatoire.
+            params = _validate_laz_action_params(action_type, params)
+            step = {
+                "position": index,
+                "kind": "laz_action",
+                "action_type": action_type,
+                "params": params,
+                "requires_confirmation": True,
+            }
+        else:
+            raise ValueError(f"Type d'étape invalide : {kind}.")
+        step["depends_on"] = depends_on
+        step["status"] = "pending"
+        step["pending_action_id"] = None
+        step["result"] = None
+        step["error"] = None
+        steps.append(step)
+
+    # Détection de cycles dans le graphe de dépendances.
+    by_position = {step["position"]: step for step in steps}
+    visiting = set()
+    visited = set()
+
+    def _visit(position):
+        if position in visited:
+            return
+        if position in visiting:
+            raise ValueError("Les dépendances de la mission forment un cycle.")
+        visiting.add(position)
+        for dep in by_position[position]["depends_on"]:
+            _visit(dep)
+        visiting.discard(position)
+        visited.add(position)
+
+    for step in steps:
+        _visit(step["position"])
+    return steps
+
+
+def _mission_from_chat_plan(artisan_id, conversation, task_id, message, result):
+    """Persiste le plan du chatbot Pro comme mission ordonnée (lorsque possible).
+
+    - plan « skills » : une étape compétence par compétence proposée, dans
+      l'ordre du plan, chaînées séquentiellement ;
+    - action « laz_action » : une étape laz_action liée à la ProPendingAction
+      déjà créée (confirmation humaine conservée).
+    Ne JAMAIS faire échouer le chat si la mission ne peut pas être persistée.
+    """
+    try:
+        steps = []
+        for index, item in enumerate(result.get("skills") or [], start=1):
+            steps.append({
+                "position": index,
+                "kind": "skill",
+                "skill_id": item["id"],
+                "operation": item.get("operation"),
+                "depends_on": [index - 1] if index > 1 else [],
+                "requires_confirmation": False,
+                "status": "pending",
+                "pending_action_id": None,
+                "result": None,
+                "error": None,
+            })
+        pending_action = result.get("pending_action") or {}
+        if pending_action.get("id"):
+            position = len(steps) + 1
+            steps.append({
+                "position": position,
+                "kind": "laz_action",
+                "action_type": pending_action.get("action_type"),
+                "params": pending_action.get("params") or {},
+                "depends_on": [position - 1] if steps else [],
+                "requires_confirmation": True,
+                "status": "pending_confirmation",
+                "pending_action_id": pending_action["id"],
+                "result": None,
+                "error": None,
+            })
+        if not steps:
+            return None
+        title = " ".join((message or "").split())[:160] or "Mission Pro"
+        mission = ProMission(
+            artisan_id=artisan_id,
+            conversation_id=conversation.id if conversation is not None else None,
+            task_id=task_id,
+            title=title,
+            input_text=(message or "").strip()[:6000],
+            steps_json=json.dumps(steps, ensure_ascii=False),
+            status="ready",
+            idempotency_key=f"pro-mission-chat-{uuid.uuid4().hex}",
+        )
+        _append_mission_history(
+            mission, "created_from_chat", f"{len(steps)} étape(s)"
+        )
+        _refresh_mission(mission)
+        return mission
+    except Exception:
+        logger.exception("Persistance de la mission issue du chat Pro impossible.")
+        return None
 
 
 def _normalise(value: str) -> str:
@@ -2215,6 +2522,19 @@ def register_pro_routes(
                     db.session.add(task)
                     db.session.flush()
                     result["task"] = task.to_dict()
+                # Intègre le plan du chatbot comme mission ordonnée persistante
+                # (compétences proposées et/ou action Laz en confirmation).
+                if conversation.id is None:
+                    db.session.flush()
+                mission = _mission_from_chat_plan(
+                    request.artisan_id,
+                    conversation,
+                    result["task"]["id"] if result.get("task") else None,
+                    message,
+                    result,
+                )
+                if mission is not None:
+                    db.session.add(mission)
                 db.session.commit()
             except SQLAlchemyError:
                 db.session.rollback()
@@ -2862,6 +3182,61 @@ def register_pro_routes(
             return jsonify({"success": False, "error": str(exc)}), 502
 
     # ------------------------------------------------------------------
+    # Synchronisation en LECTURE des modules Pro depuis Laz (chantier 3)
+    # Réutilise LazConnection + scopes. AUCUNE écriture ici : les
+    # écritures Laz restent portées par ProPendingAction + confirmation
+    # humaine (/api/pro/v1/actions/<id>/confirm).
+    # ------------------------------------------------------------------
+
+    @app.get("/api/pro/v1/laz/modules")
+    @require_pro_agent
+    def pro_laz_sync_modules():
+        """Liste les modules Pro synchronisables depuis Laz (lecture seule).
+
+        Signale aussi les modules indisponibles — notamment « documents »,
+        pour lequel l'API Laz n'expose pas d'endpoint (seuls les scopes
+        documents:read/documents:write sont déclarés côté connecteur).
+        """
+        return jsonify(laz_sync_modules_status(request.artisan_id))
+
+    @app.get("/api/pro/v1/laz/sync/<module_key>")
+    @require_pro_agent
+    def pro_laz_sync_module(module_key):
+        """Synchronise en LECTURE un module Pro depuis l'API Laz.
+
+        Query laz_company_id obligatoire si plusieurs entreprises sont connectées.
+        Mapping centimes/unités : les montants Laz (unités EUR) sont
+        convertis en centimes Pro (<champ>_cents), les quantités restent
+        en unités Laz. Le module « documents » est signalé indisponible
+        (501) : aucune API Laz documents n'existe à appeler.
+        """
+        laz_company_id = request.args.get("laz_company_id")
+        result = run_laz_module_sync(
+            request.artisan_id, module_key, laz_company_id
+        )
+        if result.get("ok"):
+            return jsonify(result)
+        code = (result.get("error") or {}).get("code")
+        status = {
+            "UNKNOWN_MODULE": 404,
+            "MODULE_NOT_AVAILABLE": 501,
+            "NO_CONNECTION": 409,
+            "COMPANY_REQUIRED": 409,
+            "TOKEN_EXPIRED": 410,
+            "TOKEN_UNREADABLE": 503,
+        }.get(code, 502)
+        payload = {
+            key: value for key, value in result.items() if key != "error"
+        }
+        payload["error"] = result["error"]["message"]
+        payload["error_code"] = code
+        if code in {"NO_CONNECTION", "TOKEN_EXPIRED", "TOKEN_UNREADABLE"}:
+            payload["requires_laz_reconnection"] = True
+        if code == "COMPANY_REQUIRED":
+            payload["requires_company_selection"] = True
+        return jsonify(payload), status
+
+    # ------------------------------------------------------------------
     # Synchro Marketplace→Laz (lot E) — routes sans Pro obligatoire
     # Utilisent require_artisan SEUL (pas require_pro_agent).
     # ------------------------------------------------------------------
@@ -3087,6 +3462,7 @@ def register_pro_routes(
         if action.is_expired():
             action.status = "expired"
             db.session.commit()
+            _sync_missions_for_pending_action(action)
             return jsonify({"error": "Action expirée (validité 15 minutes)."}), 410
 
         # Expiration RÉELLE du jeton délégué (lot D) : si le jeton Laz a
@@ -3097,6 +3473,7 @@ def register_pro_routes(
             action.status = "expired"
             action.error_message = "Jeton délégué Laz expiré : reconnexion Laz requise."
             db.session.commit()
+            _sync_missions_for_pending_action(action)
             return jsonify({
                 "error": "Jeton délégué Laz expiré : reconnexion Laz requise."
             }), 410
@@ -3139,6 +3516,7 @@ def register_pro_routes(
             action.status = "failed"
             action.error_message = str(exc)
             db.session.commit()
+            _sync_missions_for_pending_action(action)
             return jsonify({"error": str(exc), "action": action.to_dict(include_params=False)}), 400
 
         try:
@@ -3167,6 +3545,7 @@ def register_pro_routes(
             action.status = "executed"
             action.result_json = json.dumps(result, ensure_ascii=False, default=str)
             db.session.commit()
+            _sync_missions_for_pending_action(action)
             return jsonify({
                 "success": True,
                 "action": action.to_dict(),
@@ -3180,6 +3559,7 @@ def register_pro_routes(
                 action.status = "expired"
                 action.error_message = "Jeton Laz expiré ou révoqué : reconnexion Laz requise."
                 db.session.commit()
+                _sync_missions_for_pending_action(action)
                 return jsonify({
                     "success": False,
                     "error": "Jeton Laz expiré ou révoqué : reconnexion Laz requise.",
@@ -3188,6 +3568,7 @@ def register_pro_routes(
             action.status = "failed"
             action.error_message = str(exc)
             db.session.commit()
+            _sync_missions_for_pending_action(action)
             return jsonify({
                 "success": False,
                 "error": str(exc),
@@ -3198,6 +3579,7 @@ def register_pro_routes(
             action.status = "failed"
             action.error_message = str(exc)[:500]
             db.session.commit()
+            _sync_missions_for_pending_action(action)
             return jsonify({"error": "Erreur interne lors de l'exécution."}), 500
 
     @app.post("/api/pro/v1/actions/<int:action_id>/cancel")
@@ -3213,7 +3595,529 @@ def register_pro_routes(
 
         action.status = "cancelled"
         db.session.commit()
+        _sync_missions_for_pending_action(action)
         return jsonify({
             "success": True,
             "action": action.to_dict(include_params=False),
         })
+
+    # ------------------------------------------------------------------
+    # Missions Pro multi-étapes (ordonnées, dépendances, reprenables)
+    # ------------------------------------------------------------------
+
+    @app.route("/api/pro/v1/missions", methods=["GET", "POST"])
+    @require_pro_agent
+    def pro_missions():
+        """Liste les missions ou en crée une nouvelle (plan ordonné d'étapes).
+
+        POST body : {title?, input_text?, conversation_id?, steps: [...]}.
+        Chaque étape : {kind: "skill", skill_id, operation?} ou
+        {kind: "laz_action", action_type, params?}, avec depends_on facultatif
+        (défaut : chaîne séquentielle). Une clé Idempotency-Key d'en-tête
+        évite de dupliquer une mission (rejeu idempotent).
+        """
+        if request.method == "GET":
+            rows = (
+                ProMission.query.filter_by(artisan_id=request.artisan_id)
+                .order_by(ProMission.updated_at.desc())
+                .limit(_MAX_MISSION_COUNT)
+                .all()
+            )
+            try:
+                return jsonify({"missions": [row.to_dict() for row in rows]})
+            except (TypeError, ValueError):
+                logger.exception("Mission Pro illisible artisan=%s.", request.artisan_id)
+                return jsonify({"error": "Une mission est illisible."}), 500
+
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Un objet JSON est requis."}), 400
+        input_text = body.get("input_text", "")
+        if not isinstance(input_text, str) or len(input_text) > 6000:
+            return jsonify({"error": "Le texte d'entrée est invalide."}), 400
+        raw_title = body.get("title")
+        if raw_title is None:
+            title = " ".join(input_text.split())[:160] or "Mission Pro"
+        elif (
+            not isinstance(raw_title, str)
+            or not raw_title.strip()
+            or len(raw_title.strip()) > 160
+        ):
+            return jsonify({"error": "Le titre doit contenir entre 1 et 160 caractères."}), 400
+        else:
+            title = " ".join(raw_title.strip().split())
+
+        conversation_id = body.get("conversation_id")
+        if conversation_id is not None:
+            if (
+                isinstance(conversation_id, bool)
+                or not isinstance(conversation_id, int)
+                or conversation_id < 1
+            ):
+                return jsonify({"error": "Identifiant de conversation invalide."}), 400
+            conversation = ProConversation.query.filter_by(
+                id=conversation_id,
+                artisan_id=request.artisan_id,
+            ).first()
+            if not conversation:
+                return jsonify({"error": "Conversation introuvable."}), 404
+
+        try:
+            steps = _clean_mission_steps(body.get("steps"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        # Prévention des doubles créations : même clé Idempotency-Key ->
+        # la mission existante est retournée, jamais dupliquée.
+        idempotency_key = (request.headers.get("Idempotency-Key") or "").strip()
+        if not idempotency_key:
+            idempotency_key = f"pro-mission-{uuid.uuid4().hex}"
+        if len(idempotency_key) > 255:
+            return jsonify({"error": "Clé d'idempotence invalide."}), 400
+        existing = ProMission.query.filter_by(
+            artisan_id=request.artisan_id,
+            idempotency_key=idempotency_key,
+        ).first()
+        if existing is not None:
+            return jsonify({"mission": existing.to_dict(), "idempotent_replay": True})
+
+        mission = ProMission(
+            artisan_id=request.artisan_id,
+            conversation_id=conversation_id,
+            title=title,
+            input_text=input_text.strip(),
+            steps_json=json.dumps(steps, ensure_ascii=False),
+            status="ready",
+            idempotency_key=idempotency_key,
+        )
+        _append_mission_history(mission, "created", f"{len(steps)} étape(s)")
+        _refresh_mission(mission)
+        db.session.add(mission)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            existing = ProMission.query.filter_by(
+                artisan_id=request.artisan_id,
+                idempotency_key=idempotency_key,
+            ).first()
+            if existing is not None:
+                return jsonify({"mission": existing.to_dict(), "idempotent_replay": True})
+            return jsonify({"error": "La mission n'a pas pu être enregistrée."}), 500
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception(
+                "Échec de création d'une mission Pro artisan=%s.",
+                request.artisan_id,
+            )
+            return jsonify({"error": "La mission n'a pas pu être enregistrée."}), 500
+        return jsonify({"mission": mission.to_dict()}), 201
+
+    @app.route("/api/pro/v1/missions/<int:mission_id>", methods=["GET", "DELETE"])
+    @require_pro_agent
+    def pro_mission(mission_id):
+        """Suit une mission (étapes + actions en attente liées) ou la supprime."""
+        mission = ProMission.query.filter_by(
+            id=mission_id,
+            artisan_id=request.artisan_id,
+        ).first()
+        if not mission:
+            return jsonify({"error": "Mission introuvable."}), 404
+        if request.method == "DELETE":
+            try:
+                steps = mission.steps()
+            except ValueError:
+                steps = []
+            # Annule les actions Laz en attente liées avant suppression.
+            for step in steps:
+                if step.get("kind") != "laz_action" or not step.get("pending_action_id"):
+                    continue
+                action = ProPendingAction.query.filter_by(
+                    id=step["pending_action_id"],
+                    artisan_id=request.artisan_id,
+                ).first()
+                if action is not None and action.status == "pending":
+                    action.status = "cancelled"
+                    action.error_message = "Mission supprimée."
+            db.session.delete(mission)
+            try:
+                db.session.commit()
+            except SQLAlchemyError:
+                db.session.rollback()
+                logger.exception(
+                    "Échec de suppression d'une mission Pro artisan=%s mission=%s.",
+                    request.artisan_id,
+                    mission_id,
+                )
+                return jsonify({"error": "La mission n'a pas pu être supprimée."}), 500
+            return jsonify({"success": True})
+
+        # Suivi : resynchronise l'état depuis les actions en attente.
+        try:
+            changed = _sync_mission_pending_actions(mission)
+            changed = _refresh_mission(mission) or changed
+        except ValueError:
+            logger.exception(
+                "Étapes de mission Pro illisibles artisan=%s mission=%s.",
+                request.artisan_id,
+                mission_id,
+            )
+            return jsonify({"error": "Les étapes de la mission sont illisibles."}), 500
+        if changed:
+            _append_mission_history(mission, "synced", "")
+            try:
+                db.session.commit()
+            except SQLAlchemyError:
+                db.session.rollback()
+                logger.exception(
+                    "Échec de synchronisation d'une mission Pro artisan=%s mission=%s.",
+                    request.artisan_id,
+                    mission_id,
+                )
+                return jsonify({"error": "La mission n'a pas pu être synchronisée."}), 500
+        payload = mission.to_dict()
+        pending_actions = []
+        for step in payload["steps"]:
+            pending_action_id = step.get("pending_action_id")
+            if not pending_action_id:
+                continue
+            action = ProPendingAction.query.filter_by(
+                id=pending_action_id,
+                artisan_id=request.artisan_id,
+            ).first()
+            if action is not None:
+                pending_actions.append(action.to_dict(include_params=False))
+        payload["pending_actions"] = pending_actions
+        return jsonify({"mission": payload})
+
+    @app.post("/api/pro/v1/missions/<int:mission_id>/resume")
+    @require_pro_agent
+    def pro_mission_resume(mission_id):
+        """Reprend une mission interrompue ou en erreur partielle.
+
+        - resynchronise les étapes depuis leurs actions en attente (une action
+          rebinding « pending » après reconnexion Laz réactive l'étape) ;
+        - les étapes en échec redeviennent rejouables (nouvelle tentative) ;
+        - les étapes interromposes « in_progress » repartent de zéro ;
+        - JAMAIS une étape terminée n'est réinitialisée (double exécution
+          empêchée).
+        """
+        mission = ProMission.query.filter_by(
+            id=mission_id,
+            artisan_id=request.artisan_id,
+        ).first()
+        if not mission:
+            return jsonify({"error": "Mission introuvable."}), 404
+        if mission.status in {"completed", "canceled"}:
+            return jsonify({
+                "error": f"Une mission {mission.status} ne peut pas être reprise."
+            }), 409
+        try:
+            _sync_mission_pending_actions(mission)
+            steps = mission.steps()
+        except ValueError:
+            logger.exception(
+                "Étapes de mission Pro illisibles artisan=%s mission=%s.",
+                request.artisan_id,
+                mission_id,
+            )
+            return jsonify({"error": "Les étapes de la mission sont illisibles."}), 500
+
+        resumed = 0
+        for step in steps:
+            if step.get("status") == "failed":
+                if step.get("kind") == "laz_action" and step.get("pending_action_id"):
+                    action = ProPendingAction.query.filter_by(
+                        id=step["pending_action_id"],
+                        artisan_id=request.artisan_id,
+                    ).first()
+                    if action is not None and action.status == "pending":
+                        # Action rebinding après reconnexion Laz : la synchro
+                        # a déjà réactivé l'étape en pending_confirmation.
+                        continue
+                    # Action terminale (failed/expired/cancelled) : nouvelle
+                    # tentative avec une action en attente neuve.
+                    step["pending_action_id"] = None
+                step["status"] = "pending"
+                step["error"] = None
+                resumed += 1
+            elif step.get("status") == "in_progress":
+                step["status"] = "pending"
+                resumed += 1
+        if resumed:
+            mission.steps_json = json.dumps(steps, ensure_ascii=False)
+        _refresh_mission(mission)
+        _append_mission_history(
+            mission, "resumed", f"{resumed} étape(s) réinitialisée(s)"
+        )
+        try:
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception(
+                "Échec de reprise d'une mission Pro artisan=%s mission=%s.",
+                request.artisan_id,
+                mission_id,
+            )
+            return jsonify({"error": "La mission n'a pas pu être reprise."}), 500
+        return jsonify({"mission": mission.to_dict(), "resumed_steps": resumed})
+
+    @app.post("/api/pro/v1/missions/<int:mission_id>/steps/<int:position>/execute")
+    @require_pro_agent
+    def pro_mission_step_execute(mission_id, position):
+        """Exécute (ou fait avancer) une étape de mission.
+
+        - skill : marque l'étape en cours ; avec « summary », l'artisan rapporte
+          le résultat de l'opération faite dans le module métier (étape
+          terminée, résultat non vérifié) ;
+        - laz_action (écriture/finance) : crée une ProPendingAction et exige
+          la confirmation humaine via /api/pro/v1/actions/<id>/confirm —
+          aucune exécution directe, jamais de double action en attente.
+
+        Préventions : dépendances terminées obligatoires, étape terminée
+        jamais ré-exécutée (retour idempotent), étape en échec à reprendre
+        via /resume.
+        """
+        mission = ProMission.query.filter_by(
+            id=mission_id,
+            artisan_id=request.artisan_id,
+        ).first()
+        if not mission:
+            return jsonify({"error": "Mission introuvable."}), 404
+        if mission.status == "canceled":
+            return jsonify({"error": "Une mission annulée ne peut pas être exécutée."}), 409
+        try:
+            changed = _sync_mission_pending_actions(mission)
+            changed = _refresh_mission(mission) or changed
+            steps = mission.steps()
+        except ValueError:
+            logger.exception(
+                "Étapes de mission Pro illisibles artisan=%s mission=%s.",
+                request.artisan_id,
+                mission_id,
+            )
+            return jsonify({"error": "Les étapes de la mission sont illisibles."}), 500
+        if changed:
+            # Persiste la resynchronisation avant toute nouvelle transition.
+            _append_mission_history(mission, "synced", "")
+            try:
+                db.session.commit()
+            except SQLAlchemyError:
+                db.session.rollback()
+                logger.exception(
+                    "Échec de synchronisation d'une mission Pro artisan=%s mission=%s.",
+                    request.artisan_id,
+                    mission_id,
+                )
+                return jsonify({"error": "La mission n'a pas pu être synchronisée."}), 500
+        step = next(
+            (item for item in steps if item["position"] == position),
+            None,
+        )
+        if step is None:
+            return jsonify({"error": "Étape introuvable."}), 404
+
+        body = request.get_json(silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "Un objet JSON est requis."}), 400
+
+        # Double exécution empêchée : une étape terminée est jamais rejouée.
+        if step.get("status") == "completed":
+            return jsonify({
+                "mission": mission.to_dict(),
+                "step": step,
+                "already_completed": True,
+            })
+        if step.get("status") == "failed":
+            return jsonify({
+                "error": "Cette étape est en échec : reprends la mission via /resume."
+            }), 409
+
+        by_position = {item["position"]: item for item in steps}
+        not_done = [
+            dep
+            for dep in step.get("depends_on", [])
+            if by_position[dep].get("status") != "completed"
+        ]
+        if not_done:
+            return jsonify({
+                "error": "Les dépendances de cette étape ne sont pas terminées.",
+                "blocked_by": not_done,
+            }), 409
+
+        if step.get("kind") == "skill":
+            summary = body.get("summary")
+            if summary is not None and (
+                not isinstance(summary, str)
+                or not summary.strip()
+                or len(summary) > 1400
+            ):
+                return jsonify({"error": "Le résumé d'étape est invalide."}), 400
+            if step.get("status") == "in_progress" and summary is None:
+                # Déjà en cours : retour idempotent en attendant le résultat.
+                return jsonify({"mission": mission.to_dict(), "step": step})
+            step["status"] = "in_progress"
+            step["error"] = None
+            _append_mission_history(mission, "step_started", f"Étape {position}")
+            if summary is not None:
+                # L'artisan a exécuté l'opération dans le module métier et en
+                # rapporte le résultat : étape terminée (résultat non vérifié).
+                step["status"] = "completed"
+                step["result"] = {
+                    "summary": summary.strip(),
+                    "verified": False,
+                    "source": "artisan_report",
+                }
+                _append_mission_history(
+                    mission, "step_completed", f"Étape {position}"
+                )
+            mission.steps_json = json.dumps(steps, ensure_ascii=False)
+            _refresh_mission(mission)
+            try:
+                db.session.commit()
+            except SQLAlchemyError:
+                db.session.rollback()
+                logger.exception(
+                    "Échec d'exécution d'étape Pro artisan=%s mission=%s.",
+                    request.artisan_id,
+                    mission_id,
+                )
+                return jsonify({"error": "L'étape n'a pas pu être mise à jour."}), 500
+            return jsonify({"mission": mission.to_dict(), "step": step})
+
+        # kind == "laz_action" : écriture/finance Laz -> confirmation humaine.
+        action_type = step.get("action_type")
+        if action_type not in _LAZ_WRITE_ACTION_TYPES:
+            return jsonify({"error": "Action Laz non supportée."}), 400
+        params = step.get("params") or {}
+        try:
+            params = _validate_laz_action_params(action_type, params)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        # Idempotence : une action en attente déjà liée n'est JAMAIS dupliquée.
+        pending_action = None
+        if step.get("pending_action_id"):
+            pending_action = ProPendingAction.query.filter_by(
+                id=step["pending_action_id"],
+                artisan_id=request.artisan_id,
+            ).first()
+        if (
+            pending_action is not None
+            and pending_action.status == "pending"
+            and not pending_action.is_expired()
+            and not pending_action.is_delegated_token_expired()
+        ):
+            return jsonify({
+                "mission": mission.to_dict(),
+                "pending_action": pending_action.to_dict(),
+                "confirm_url": f"/api/pro/v1/actions/{pending_action.id}/confirm",
+                "cancel_url": f"/api/pro/v1/actions/{pending_action.id}/cancel",
+            })
+
+        # Résolution du jeton délégué via la connexion Laz en cache (lot E).
+        raw_company = body.get("laz_company_id")
+        connection_query = LazConnection.query.filter_by(
+            artisan_id=request.artisan_id
+        )
+        has_company_filter = isinstance(raw_company, str) and bool(raw_company.strip())
+        if has_company_filter:
+            connection_query = connection_query.filter_by(
+                laz_company_id=raw_company.strip()
+            )
+        connections = connection_query.order_by(
+            LazConnection.updated_at.desc()
+        ).all()
+        if len(connections) > 1 and not has_company_filter:
+            return jsonify({
+                "error": "Précise laz_company_id : plusieurs entreprises Laz sont connectées.",
+                "requires_company_selection": True,
+            }), 409
+        connection = connections[0] if connections else None
+        if connection is None or connection.is_token_expired():
+            return jsonify({
+                "error": "Connecte ton compte Laz pour exécuter cette étape.",
+                "requires_laz_reconnection": True,
+            }), 409
+        required_scope = _LAZ_ACTION_SPECS[action_type]["scope"]
+        if (
+            required_scope not in connection.scopes()
+            and "admin" not in connection.scopes()
+        ):
+            return jsonify({
+                "error": f"Scope Laz requis : {required_scope}.",
+                "requires_laz_reconnection": True,
+            }), 403
+        if not token_encryption_available():
+            return jsonify({
+                "error": "Chiffrement des jetons délégués indisponible "
+                         "(PRO_TOKEN_ENC_KEY) : action Laz refusée."
+            }), 503
+        try:
+            access_token = decrypt_delegated_token(connection.delegated_token)
+        except LazConnectorError:
+            logger.error(
+                "Jeton Laz illisible artisan=%s : reconnexion requise.",
+                request.artisan_id,
+            )
+            return jsonify({
+                "error": "Jeton Laz illisible : reconnexion Laz requise."
+            }), 503
+        delegated = LazDelegatedToken(
+            access_token=access_token,
+            company_id=connection.laz_company_id,
+            user_id="",
+            scopes=connection.scopes(),
+            expires_at=connection.expires_at.replace(tzinfo=timezone.utc),
+        )
+        pending = ProPendingAction(
+            artisan_id=request.artisan_id,
+            laz_company_id=connection.laz_company_id,
+            delegated_token=encrypt_delegated_token(delegated.access_token),
+            delegated_expires_at=connection.expires_at,
+            delegated_scopes_json=json.dumps(delegated.scopes),
+            action_type=action_type,
+            params_json=json.dumps(params, ensure_ascii=False),
+            idempotency_key=(
+                f"pro-mission-{mission.id}-step-{position}-{uuid.uuid4().hex}"
+            ),
+            status="pending",
+            expires_at=_utcnow() + timedelta(minutes=15),
+        )
+        db.session.add(pending)
+        try:
+            db.session.flush()
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception(
+                "Échec de création d'action en attente Pro artisan=%s.",
+                request.artisan_id,
+            )
+            return jsonify({"error": "L'action en attente n'a pas pu être créée."}), 500
+        step["pending_action_id"] = pending.id
+        step["status"] = "pending_confirmation"
+        step["error"] = None
+        mission.steps_json = json.dumps(steps, ensure_ascii=False)
+        mission.status = "waiting_confirmation"
+        _append_mission_history(
+            mission,
+            "step_confirmation_requested",
+            f"Étape {position} -> action {pending.id}",
+        )
+        try:
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception(
+                "Échec de création d'action en attente Pro artisan=%s.",
+                request.artisan_id,
+            )
+            return jsonify({"error": "L'action en attente n'a pas pu être créée."}), 500
+        return jsonify({
+            "mission": mission.to_dict(),
+            "pending_action": pending.to_dict(),
+            "confirm_url": f"/api/pro/v1/actions/{pending.id}/confirm",
+            "cancel_url": f"/api/pro/v1/actions/{pending.id}/cancel",
+        }), 202

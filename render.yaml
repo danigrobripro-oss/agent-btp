@@ -71,6 +71,14 @@ services:
         sync: false
       - key: RATELIMIT_STORAGE_URI
         sync: false
+      - key: LAZ_API_URL
+        sync: false
+      - key: LAZ_CLIENT_ID
+        sync: false
+      - key: LAZ_CLIENT_SECRET
+        sync: false
+      - key: PRO_TOKEN_ENC_KEY
+        sync: false
       - key: RUN_SCHEDULER
         value: "false"
       - key: RENDER_API_KEY
