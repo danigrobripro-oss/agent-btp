@@ -22,6 +22,7 @@ import threading
 import time
 import unittest
 import uuid
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -40,6 +41,7 @@ from database import Artisan, ArtisanAISubscription, Lead, db
 from entitlements import Entitlement, SubscriptionEvent
 from laz_connector import LazConnectorError
 from pro_models import (
+    LazConnection,
     MarketplaceSearchPreference,
     ProAgentSettings,
     ProAgentTask,
@@ -182,14 +184,18 @@ class _FakeLazState:
                 if self.path == "/api/v1/integrations/pro/token":
                     self._exchange_token()
                     return
-                if self.path == "/api/v1/tasks":
-                    self._write(self.path, "tasks:write", self._create_task)
-                    return
-                if self.path == "/api/v1/quotes":
-                    self._write(self.path, "quotes:write", self._create_quote)
-                    return
-                if self.path == "/api/v1/expenses":
-                    self._write(self.path, "finance:write", self._create_expense)
+                routes = {
+                    "/api/v1/tasks": ("tasks:write", self._create_task),
+                    "/api/v1/quotes": ("quotes:write", self._create_quote),
+                    "/api/v1/expenses": ("finance:write", self._create_expense),
+                    "/api/v1/projects": ("projects:write", self._create_project),
+                    "/api/v1/purchases": ("purchases:write", self._create_purchase),
+                    "/api/v1/invoices": ("invoices:write", self._create_invoice),
+                    "/api/v1/contacts": ("contacts:write", self._create_contact),
+                }
+                route = routes.get(self.path)
+                if route is not None:
+                    self._write(self.path, route[0], route[1])
                     return
                 self._send_json(404, {"detail": {"code": "NOT_FOUND",
                                                  "message": "Route inconnue."}})
@@ -266,6 +272,18 @@ class _FakeLazState:
             def _create_expense(self, body):
                 return 201, {"id": "expense_1", **body}
 
+            def _create_project(self, body):
+                return 201, {"id": "proj_new", **body}
+
+            def _create_purchase(self, body):
+                return 201, {"id": "purchase_1", **body}
+
+            def _create_invoice(self, body):
+                return 201, {"id": "invoice_1", **body}
+
+            def _create_contact(self, body):
+                return 201, {"id": "contact_1", **body}
+
             def _update_project(self, body):
                 return 200, {"id": self.path.rsplit("/", 1)[-1], **body}
 
@@ -314,6 +332,7 @@ class ProLazFlowTests(unittest.TestCase):
         self.client = agent.app.test_client()
         with agent.app.app_context():
             ProPendingAction.query.delete()
+            LazConnection.query.delete()
             AIQuotaUsage.query.delete()
             ProSubscription.query.delete()
             ProAgentSettings.query.delete()
@@ -614,6 +633,143 @@ class ProLazFlowTests(unittest.TestCase):
         data = response.get_json()
         self.assertIn("laz_error", data)
         self.assertIn("Impossible de consulter Laz", data["reply"])
+
+    def test_new_laz_actions_use_the_real_laz_contracts(self):
+        cases = [
+            ("create_expense", {"label": "Ciment", "amount": "125.50", "expense_date": "2026-01-15"}, "/api/v1/expenses", "finance:write"),
+            ("create_project", {"name": "Chantier Martin"}, "/api/v1/projects", "projects:write"),
+            ("create_purchase", {"description": "Sac de ciment", "amount": "80.00"}, "/api/v1/purchases", "purchases:write"),
+            ("create_invoice", {"object": "Facture Martin", "lines": [{"description": "Main d’œuvre", "qty": "1", "unit_price": "500"}]}, "/api/v1/invoices", "invoices:write"),
+            ("create_contact", {"name": "Client Martin", "contact_type": "client"}, "/api/v1/contacts", "contacts:write"),
+        ]
+        for operation, params, path, scope in cases:
+            with self.subTest(operation=operation):
+                code = self.laz.state.make_code(CHAT_READ_SCOPES + [scope])
+                response = self.chat({
+                    "action": "laz_action",
+                    "reply": "Action préparée.",
+                    "laz_operation": operation,
+                    "laz_params": params,
+                }, laz_code=code)
+                self.assertEqual(response.status_code, 200, response.get_json())
+                pending_id = response.get_json()["pending_action"]["id"]
+                confirm = self.client.post(
+                    f"/api/pro/v1/actions/{pending_id}/confirm", headers=self.headers()
+                )
+                self.assertEqual(confirm.status_code, 200, confirm.get_json())
+                calls = self.laz.requests_to("POST", path)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["body"], params)
+
+    def test_laz_action_rejects_sensitive_status_and_unknown_fields(self):
+        code = self.laz.state.make_code(CHAT_READ_SCOPES + ["invoices:write"])
+        response = self.chat({
+            "action": "laz_action",
+            "reply": "Je prépare la facture.",
+            "laz_operation": "create_invoice",
+            "laz_params": {"object": "Facture", "status": "Envoyée"},
+        }, laz_code=code)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["action"], "respond")
+        self.assertIn("brouillon", response.get_json()["reply"])
+        self.assertEqual(self.pending_actions(), [])
+        self.assertEqual(self.laz.requests_to("POST", "/api/v1/invoices"), [])
+
+        code = self.laz.state.make_code(CHAT_READ_SCOPES + ["tasks:write"])
+        response = self.chat({
+            "action": "laz_action",
+            "reply": "Je prépare la tâche.",
+            "laz_operation": "create_task",
+            "laz_params": {"title": "Tâche", "amount_ht": 100},
+        }, laz_code=code)
+        self.assertEqual(response.get_json()["action"], "respond")
+        self.assertIn("non supporté", response.get_json()["reply"])
+        self.assertEqual(self.pending_actions(), [])
+
+    def test_reconnection_rebinds_expired_action_without_automatic_execution(self):
+        first_code = self.laz.state.make_code(CHAT_READ_SCOPES + ["tasks:write"])
+        response = self.chat({
+            "action": "laz_action",
+            "reply": "Je prépare la tâche.",
+            "laz_operation": "create_task",
+            "laz_params": {"title": "Action reprise"},
+        }, laz_code=first_code)
+        pending_id = response.get_json()["pending_action"]["id"]
+        with agent.app.app_context():
+            pending = db.session.get(ProPendingAction, pending_id)
+            old_token = pending.delegated_token
+            pending.status = "expired"
+            pending.delegated_expires_at = datetime_now_naive() - timedelta(minutes=1)
+            db.session.commit()
+
+        second_code = self.laz.state.make_code(CHAT_READ_SCOPES + ["tasks:write"])
+        reconnected = self.client.post(
+            "/api/artisan/laz-sync/connection",
+            json={"laz_auth_code": second_code, "laz_company_id": "cmp_test"},
+            headers=self.headers(),
+        )
+        self.assertEqual(reconnected.status_code, 200, reconnected.get_json())
+        with agent.app.app_context():
+            pending = db.session.get(ProPendingAction, pending_id)
+            self.assertEqual(pending.status, "pending")
+            self.assertNotEqual(pending.delegated_token, old_token)
+        self.assertEqual(self.laz.requests_to("POST", "/api/v1/tasks"), [])
+        confirm = self.client.post(
+            f"/api/pro/v1/actions/{pending_id}/confirm", headers=self.headers()
+        )
+        self.assertEqual(confirm.status_code, 200, confirm.get_json())
+        self.assertEqual(len(self.laz.requests_to("POST", "/api/v1/tasks")), 1)
+
+    def test_reconnection_with_reduced_scopes_invalidates_pending_action(self):
+        first_code = self.laz.state.make_code(CHAT_READ_SCOPES + ["tasks:write"])
+        response = self.chat({
+            "action": "laz_action",
+            "reply": "Je prépare la tâche.",
+            "laz_operation": "create_task",
+            "laz_params": {"title": "Action sans nouveau scope"},
+        }, laz_code=first_code)
+        pending_id = response.get_json()["pending_action"]["id"]
+        second_code = self.laz.state.make_code(CHAT_READ_SCOPES)
+        reconnected = self.client.post(
+            "/api/artisan/laz-sync/connection",
+            json={"laz_auth_code": second_code, "laz_company_id": "cmp_test"},
+            headers=self.headers(),
+        )
+        self.assertEqual(reconnected.status_code, 200)
+        with agent.app.app_context():
+            self.assertEqual(db.session.get(ProPendingAction, pending_id).status, "failed")
+        confirm = self.client.post(
+            f"/api/pro/v1/actions/{pending_id}/confirm", headers=self.headers()
+        )
+        self.assertEqual(confirm.status_code, 409)
+        self.assertEqual(self.laz.requests_to("POST", "/api/v1/tasks"), [])
+
+    def test_revoke_connection_cancels_pending_actions(self):
+        code = self.laz.state.make_code(CHAT_READ_SCOPES + ["tasks:write"])
+        response = self.chat({
+            "action": "laz_action",
+            "reply": "Je prépare la tâche.",
+            "laz_operation": "create_task",
+            "laz_params": {"title": "Action à révoquer"},
+        }, laz_code=code)
+        pending_id = response.get_json()["pending_action"]["id"]
+        with patch.object(pro_routes, "revoke_laz_delegated_token", return_value={"revoked": 1}) as revoke:
+            revoked = self.client.post(
+                "/api/artisan/laz-sync/revoke",
+                json={"laz_company_id": "cmp_test"},
+                headers=self.headers(),
+            )
+        self.assertEqual(revoked.status_code, 200, revoked.get_json())
+        revoke.assert_called_once()
+        self.assertNotIn("delegated_token", revoked.get_json())
+        with agent.app.app_context():
+            self.assertIsNone(LazConnection.query.filter_by(artisan_id=self.artisan_id).first())
+            self.assertEqual(db.session.get(ProPendingAction, pending_id).status, "cancelled")
+        confirm = self.client.post(
+            f"/api/pro/v1/actions/{pending_id}/confirm", headers=self.headers()
+        )
+        self.assertEqual(confirm.status_code, 409)
+        self.assertEqual(self.laz.requests_to("POST", "/api/v1/tasks"), [])
 
 
 def datetime_now_naive():

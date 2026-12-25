@@ -42,7 +42,8 @@ os.environ["PRO_TOKEN_ENC_KEY"] = Fernet.generate_key().decode()
 import agent
 import laz_connector
 from database import Artisan, Lead, LeadPaymentAttempt, db
-from pro_models import LazConnection, ProSubscription
+from entitlements import Entitlement, SubscriptionEvent
+from pro_models import LazConnection, MarketplaceSyncJob, ProSubscription
 import pro_routes
 
 
@@ -250,9 +251,12 @@ class LotETests(unittest.TestCase):
         self.client = agent.app.test_client()
         with agent.app.app_context():
             LazConnection.query.delete()
+            MarketplaceSyncJob.query.delete()
             LeadPaymentAttempt.query.delete()
             Lead.query.delete()
             ProSubscription.query.delete()
+            SubscriptionEvent.query.delete()
+            Entitlement.query.delete()
             Artisan.query.delete()
             db.session.commit()
         self.artisan_id = self.create_artisan()
@@ -419,7 +423,10 @@ class LotETests(unittest.TestCase):
         self.assertEqual(body["marketplace_lead_id"], str(lead_id))
         self.assertEqual(body["name"], "Jean Test")
         # Idempotency-Key correct
-        self.assertEqual(contact_calls[0]["idempotency_key"], f"marketplace-lead-{lead_id}")
+        self.assertEqual(
+            contact_calls[0]["idempotency_key"],
+            f"marketplace-lead-{lead_id}-cmp_test",
+        )
 
     def test_webhook_replay_no_duplicate_contact(self):
         """Rejeu du webhook (même event id) → PAS de doublon de contact."""
@@ -509,6 +516,49 @@ class LotETests(unittest.TestCase):
         contact_calls = self.laz.requests_to("POST", "/api/v1/contacts")
         self.assertEqual(len(contact_calls), 0)
 
+    def test_expired_token_is_retried_after_reconnection(self):
+        self.connect_laz(sync_enabled=True)
+        lead_id = self.create_lead(consent=True)
+        with agent.app.app_context():
+            connection = LazConnection.query.filter_by(artisan_id=self.artisan_id).first()
+            connection.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)
+            db.session.commit()
+        result, _ = self.simulate_payment_succeeded(lead_id, self.artisan_id)
+        self.assertTrue(result)
+        with agent.app.app_context():
+            job = MarketplaceSyncJob.query.filter_by(lead_id=lead_id).one()
+            self.assertEqual(job.status, "pending")
+            self.assertIsNotNone(job.next_attempt_at)
+            connection = LazConnection.query.filter_by(artisan_id=self.artisan_id).first()
+            connection.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
+            db.session.commit()
+        response = self.client.post("/api/artisan/laz-sync/retry", headers=self.headers())
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(len(self.laz.requests_to("POST", "/api/v1/contacts")), 1)
+        with agent.app.app_context():
+            self.assertEqual(MarketplaceSyncJob.query.filter_by(lead_id=lead_id).one().status, "succeeded")
+
+    def test_multiple_companies_require_an_explicit_mapping(self):
+        self.connect_laz(sync_enabled=True)
+        code = self.laz.state.make_code(["contacts:write", "contacts:read"], company_id="cmp_other")
+        response = self.client.post(
+            "/api/artisan/laz-sync/connection",
+            json={"laz_auth_code": code, "laz_company_id": "cmp_other"},
+            headers=self.headers(),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.client.post(
+            "/api/artisan/laz-sync/enable",
+            json={"enabled": True, "laz_company_id": "cmp_other"},
+            headers=self.headers(),
+        )
+        lead_id = self.create_lead(consent=True)
+        result, _ = self.simulate_payment_succeeded(lead_id, self.artisan_id)
+        self.assertTrue(result)
+        self.assertEqual(self.laz.requests_to("POST", "/api/v1/contacts"), [])
+        with agent.app.app_context():
+            self.assertEqual(MarketplaceSyncJob.query.filter_by(lead_id=lead_id).count(), 0)
+
     def test_pro_chat_with_company_id_only_uses_cache(self):
         """pro_chat avec laz_company_id seul utilise la connexion en cache."""
         # Connecter Laz d'abord
@@ -597,6 +647,75 @@ class LotETests(unittest.TestCase):
             headers=self.headers(),
         )
         self.assertEqual(response.status_code, 200)
+
+    def test_retry_isolates_job_errors(self):
+        self.connect_laz(sync_enabled=True)
+        lead_ids = [
+            self.create_lead(
+                consent=True,
+                statut="acheté",
+                artisan_id=self.artisan_id,
+            )
+            for _ in range(2)
+        ]
+        with agent.app.app_context():
+            for lead_id in lead_ids:
+                db.session.add(MarketplaceSyncJob(
+                    artisan_id=self.artisan_id,
+                    lead_id=lead_id,
+                    laz_company_id="cmp_test",
+                    status="pending",
+                ))
+            db.session.commit()
+
+        with patch.object(
+            agent,
+            "_sync_lead_to_laz",
+            side_effect=[Exception("erreur de test"), None],
+        ) as sync:
+            response = self.client.post(
+                "/api/artisan/laz-sync/retry",
+                headers=self.headers(),
+            )
+
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(sync.call_count, 2)
+        with agent.app.app_context():
+            jobs = MarketplaceSyncJob.query.filter_by(artisan_id=self.artisan_id).all()
+            self.assertEqual(len(jobs), 2)
+            self.assertTrue(all(job.status == "pending" for job in jobs))
+            self.assertTrue(all(job.next_attempt_at is not None for job in jobs))
+
+    def test_revoke_cancels_pending_sync_jobs(self):
+        self.connect_laz(sync_enabled=True)
+        lead_id = self.create_lead(
+            consent=True,
+            statut="acheté",
+            artisan_id=self.artisan_id,
+        )
+        with agent.app.app_context():
+            db.session.add(MarketplaceSyncJob(
+                artisan_id=self.artisan_id,
+                lead_id=lead_id,
+                laz_company_id="cmp_test",
+                status="pending",
+                next_attempt_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            ))
+            db.session.commit()
+
+        with patch.object(pro_routes, "revoke_laz_delegated_token", return_value={"revoked": 1}):
+            response = self.client.post(
+                "/api/artisan/laz-sync/revoke",
+                json={"laz_company_id": "cmp_test"},
+                headers=self.headers(),
+            )
+
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["cancelled_sync_jobs"], 1)
+        with agent.app.app_context():
+            job = MarketplaceSyncJob.query.filter_by(lead_id=lead_id).one()
+            self.assertEqual(job.status, "cancelled")
+            self.assertIsNone(job.next_attempt_at)
 
 
 if __name__ == "__main__":

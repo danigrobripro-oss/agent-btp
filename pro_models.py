@@ -466,3 +466,53 @@ class LazConnection(db.Model):
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
+
+
+class MarketplaceSyncJob(db.Model):
+    """File persistante de synchronisation Marketplace → Laz."""
+
+    __tablename__ = "pro_marketplace_sync_jobs"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "lead_id",
+            "laz_company_id",
+            name="uq_marketplace_sync_lead_company",
+        ),
+        db.Index("idx_marketplace_sync_status_next", "status", "next_attempt_at"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    lead_id = db.Column(
+        db.Integer,
+        db.ForeignKey("leads.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    laz_company_id = db.Column(db.String(64), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="pending")
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    last_error = db.Column(db.Text, nullable=True)
+    next_attempt_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "lead_id": self.lead_id,
+            "company_id": self.laz_company_id,
+            "status": self.status,
+            "attempts": self.attempts,
+            "last_error": self.last_error,
+            "next_attempt_at": self.next_attempt_at.isoformat() if self.next_attempt_at else None,
+            "updated_at": self.updated_at.isoformat(),
+        }

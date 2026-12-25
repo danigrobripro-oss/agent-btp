@@ -6,6 +6,7 @@ délégués courts avec scopes limités, émis par Laz.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -225,6 +226,13 @@ def get_delegated_token_from_code(authorization_code: str, company_id: str) -> L
     raw_token = token_result.get("access_token")
     if not raw_token:
         raise LazConnectorError("Pas de jeton reçu de Laz.")
+    returned_company_id = token_result.get("company_id")
+    if returned_company_id and returned_company_id != company_id:
+        raise LazConnectorError(
+            "L'entreprise du jeton Laz ne correspond pas à la demande.",
+            status_code=403,
+            code="COMPANY_MISMATCH",
+        )
 
     expires_in = token_result.get("expires_in", 3600)
     return LazDelegatedToken(
@@ -242,6 +250,8 @@ def get_delegated_token_from_code(authorization_code: str, company_id: str) -> L
 
 def _laz_get(delegated: LazDelegatedToken, path: str, params: dict | None = None) -> Any:
     """Appel GET à Laz avec jeton délégué."""
+    if delegated.is_expired():
+        raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
     try:
         response = requests.get(
             f"{LAZ_API_URL}/api/v1{path}",
@@ -266,6 +276,8 @@ def _laz_post(
     idempotency_key: str | None = None,
 ) -> Any:
     """Appel POST à Laz avec jeton délégué et clé d'idempotence."""
+    if delegated.is_expired():
+        raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
     headers = {"Authorization": f"Bearer {delegated.access_token}"}
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
@@ -304,6 +316,13 @@ def laz_list_projects(delegated: LazDelegatedToken, status: str | None = None) -
     return _laz_get(delegated, "/projects", params)
 
 
+def laz_create_project(delegated: LazDelegatedToken, project_data: dict, idempotency_key: str) -> dict:
+    """Crée un chantier Laz après confirmation explicite de l'utilisateur."""
+    if not delegated.has_scope("projects:write"):
+        raise LazConnectorError("Scope projects:write requis.", status_code=403, code="FORBIDDEN")
+    return _laz_post(delegated, "/projects", project_data, idempotency_key)
+
+
 def laz_get_project(delegated: LazDelegatedToken, project_id: str) -> dict:
     """Récupère un chantier Laz par ID."""
     return _laz_get(delegated, f"/projects/{project_id}")
@@ -335,6 +354,13 @@ def laz_list_invoices(delegated: LazDelegatedToken, status: str | None = None) -
     """Liste les factures Laz."""
     params = {"status": status} if status else None
     return _laz_get(delegated, "/invoices", params)
+
+
+def laz_create_invoice(delegated: LazDelegatedToken, invoice_data: dict, idempotency_key: str) -> dict:
+    """Crée une facture Laz en brouillon après confirmation explicite."""
+    if not delegated.has_scope("invoices:write"):
+        raise LazConnectorError("Scope invoices:write requis.", status_code=403, code="FORBIDDEN")
+    return _laz_post(delegated, "/invoices", invoice_data, idempotency_key)
 
 
 def laz_list_purchases(delegated: LazDelegatedToken, project_id: str | None = None) -> list[dict]:
@@ -380,6 +406,8 @@ def laz_update_project(delegated: LazDelegatedToken, project_id: str, update_dat
     """Modifie un chantier Laz (nécessite validation utilisateur)."""
     if not delegated.has_scope("projects:write"):
         raise LazConnectorError("Scope projects:write requis.", status_code=403, code="FORBIDDEN")
+    if delegated.is_expired():
+        raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
     try:
         response = requests.patch(
             f"{LAZ_API_URL}/api/v1/projects/{project_id}",
@@ -432,3 +460,29 @@ def laz_create_contact(delegated: LazDelegatedToken, contact_data: dict, idempot
     if not delegated.has_scope("contacts:write"):
         raise LazConnectorError("Scope contacts:write requis.", status_code=403, code="FORBIDDEN")
     return _laz_post(delegated, "/contacts", contact_data, idempotency_key)
+
+
+def revoke_laz_delegated_token(delegated: LazDelegatedToken) -> dict:
+    """Révoque un jeton via le contrôle serveur Laz, sans JWT utilisateur.
+
+    Seul le hash du jeton transite. L'endpoint serveur Laz authentifie Pro avec
+    son client_secret et refuse toute réautorisation depuis un jeton délégué.
+    """
+    if not LAZ_CLIENT_SECRET:
+        raise LazConnectorError("LAZ_CLIENT_SECRET non configuré.", code="NOT_CONFIGURED")
+    token_hash = hashlib.sha256(delegated.access_token.encode("utf-8")).hexdigest()
+    try:
+        response = requests.post(
+            f"{LAZ_API_URL}/api/v1/integrations/pro/server/revoke",
+            json={
+                "client_id": LAZ_CLIENT_ID,
+                "client_secret": LAZ_CLIENT_SECRET,
+                "token_hash": token_hash,
+            },
+            timeout=LAZ_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as exc:
+        logger.error("Erreur révocation jeton Laz: %s", exc)
+        raise LazConnectorError(f"Révocation Laz refusée: {exc}") from exc

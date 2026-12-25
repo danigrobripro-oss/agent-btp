@@ -57,7 +57,7 @@ from ai_models import AIUsageEvent
 from ai_services import AIUnavailable, run_json, run_text, set_usage_sink
 from ai_providers import provider_configurations, selected_provider_names
 from pro_routes import register_pro_routes
-from pro_models import ProSubscription, LazConnection
+from pro_models import ProSubscription, LazConnection, MarketplaceSyncJob
 from laz_connector import (
     LazConnectorError,
     LazDelegatedToken,
@@ -3818,6 +3818,11 @@ def _run_roi_slot():
     slot = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return run_scheduled_job("roi_monthly_job", slot, check_monthly_roi_job)
 
+
+def _run_marketplace_sync_retry_slot():
+    slot = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    return run_scheduled_job("marketplace_sync_retry", slot, retry_marketplace_sync_jobs)
+
 # ============================================================
 # FAQ
 # ============================================================
@@ -4810,41 +4815,95 @@ def _refund_lead_payment(attempt, payment_intent_id, reason):
     return True
 
 
+def _utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _get_marketplace_sync_job(lead, connection):
+    job = MarketplaceSyncJob.query.filter_by(
+        lead_id=lead.id,
+        laz_company_id=connection.laz_company_id,
+    ).first()
+    if job is None:
+        job = MarketplaceSyncJob(
+            artisan_id=lead.artisan_id,
+            lead_id=lead.id,
+            laz_company_id=connection.laz_company_id,
+            status="pending",
+        )
+        db.session.add(job)
+        db.session.flush()
+    return job
+
+
 def _sync_lead_to_laz(lead, artisan):
-    """Synchronise un lead acheté vers Laz comme contact (lot E).
+    """Synchronise un lead acheté sans bloquer le paiement.
 
-    Conditions :
-    - Une LazConnection existe pour l'artisan avec sync_enabled=True
-    - Le jeton Laz n'est pas expiré
-    - lead.consentement_coordonnees=True
-    - Le lead est bien attribué à cet artisan (acheté)
-
-    Toute erreur est journalisée et NE BLOQUE JAMAIS le paiement.
-    Aucun appel IA. Idempotence via Idempotency-Key marketplace-lead-{lead.id}.
+    Une seule connexion activée est acceptée. Si plusieurs entreprises sont
+    connectées, la synchronisation est refusée plutôt que choisie arbitrairement.
+    Les erreurs temporaires restent dans une file persistante de reprise.
     """
     if not getattr(lead, "consentement_coordonnees", False):
         return
     if lead.statut != "acheté" or lead.artisan_id != artisan.id:
         return
-    connection = LazConnection.query.filter_by(
+    connections = LazConnection.query.filter_by(
         artisan_id=artisan.id,
         sync_enabled=True,
-    ).first()
-    if connection is None:
+    ).all()
+    if not connections or len(connections) > 1:
+        # Ne jamais laisser une file orpheline tourner indéfiniment lorsqu'aucune
+        # connexion unique ne permet de déterminer l'entreprise cible.
+        jobs = MarketplaceSyncJob.query.filter_by(
+            lead_id=lead.id,
+            artisan_id=artisan.id,
+        ).all()
+        for job in jobs:
+            job.status = "failed"
+            job.last_error = (
+                "Connexion Laz absente ou révoquée."
+                if not connections
+                else "Mapping multi-entreprises requis."
+            )
+            job.next_attempt_at = None
+        if jobs:
+            db.session.commit()
+        if not connections:
+            return
+        logger.warning(
+            "Synchro Laz lead=%s ignorée : plusieurs entreprises connectées, mapping requis.",
+            lead.id,
+        )
+        return
+    connection = connections[0]
+    job = _get_marketplace_sync_job(lead, connection)
+    if job.status == "succeeded":
         return
     if connection.is_token_expired():
-        logger.warning(
-            "Synchro Laz lead=%s : jeton expiré pour artisan=%s, synchro ignorée.",
-            lead.id, artisan.id,
-        )
+        job.status = "pending"
+        job.attempts += 1
+        job.last_error = "Jeton Laz expiré : reconnexion requise."
+        job.next_attempt_at = _utcnow() + timedelta(minutes=15)
+        db.session.commit()
+        logger.warning("Synchro Laz lead=%s reportée : jeton expiré.", lead.id)
+        return
+    scopes = connection.scopes()
+    if "contacts:write" not in scopes and "admin" not in scopes:
+        job.status = "failed"
+        job.last_error = "Scope contacts:write absent."
+        job.next_attempt_at = None
+        db.session.commit()
+        logger.warning("Synchro Laz lead=%s en échec : contacts:write absent.", lead.id)
         return
     try:
         access_token = decrypt_delegated_token(connection.delegated_token)
     except LazConnectorError as exc:
-        logger.error(
-            "Synchro Laz lead=%s : jeton illisible (%s), synchro ignorée.",
-            lead.id, exc,
-        )
+        job.status = "pending"
+        job.attempts += 1
+        job.last_error = f"Jeton illisible : {exc}"
+        job.next_attempt_at = _utcnow() + timedelta(minutes=15)
+        db.session.commit()
+        logger.error("Synchro Laz lead=%s reportée : jeton illisible.", lead.id)
         return
     delegated = LazDelegatedToken(
         access_token=access_token,
@@ -4853,13 +4912,6 @@ def _sync_lead_to_laz(lead, artisan):
         scopes=connection.scopes(),
         expires_at=connection.expires_at.replace(tzinfo=timezone.utc),
     )
-    if not delegated.has_scope("contacts:write"):
-        logger.warning(
-            "Synchro Laz lead=%s : scope contacts:write absent, synchro ignorée.",
-            lead.id,
-        )
-        return
-    # Notes limitées aux infos autorisées (coordonnées + ville + source).
     notes_parts = [
         "Lead Marketplace BâtiSwift",
         f"Ville : {lead.client_ville}" if lead.client_ville else "",
@@ -4874,19 +4926,113 @@ def _sync_lead_to_laz(lead, artisan):
         "marketplace_lead_id": str(lead.id),
         "notes": " | ".join(p for p in notes_parts if p),
     }
-    idempotency_key = f"marketplace-lead-{lead.id}"
+    job.attempts += 1
+    job.status = "pending"
+    job.last_error = None
+    db.session.commit()
     try:
-        laz_create_contact(delegated, contact_data, idempotency_key)
-        logger.info(
-            "Synchro Laz lead=%s -> contact créé/mis à jour (company=%s).",
-            lead.id, connection.laz_company_id,
+        laz_create_contact(
+            delegated,
+            contact_data,
+            f"marketplace-lead-{lead.id}-{connection.laz_company_id}",
         )
     except LazConnectorError as exc:
-        # Ne JAMAIS bloquer le paiement/l'attribution à cause de la synchro.
-        logger.error(
-            "Synchro Laz lead=%s échouée (non bloquante) : %s",
-            lead.id, exc,
-        )
+        retryable = exc.status_code not in {403, 409}
+        job.status = "pending" if retryable else "failed"
+        job.last_error = str(exc)[:1000]
+        job.next_attempt_at = _utcnow() + timedelta(minutes=15) if retryable else None
+        db.session.commit()
+        logger.error("Synchro Laz lead=%s échouée (non bloquante) : %s", lead.id, exc)
+        return
+    except Exception as exc:
+        job.status = "pending"
+        job.last_error = str(exc)[:1000]
+        job.next_attempt_at = _utcnow() + timedelta(minutes=15)
+        db.session.commit()
+        logger.exception("Synchro Laz lead=%s reportée : erreur inattendue.", lead.id)
+        return
+    job.status = "succeeded"
+    job.last_error = None
+    job.next_attempt_at = None
+    db.session.commit()
+    logger.info(
+        "Synchro Laz lead=%s -> contact créé/mis à jour (company=%s).",
+        lead.id, connection.laz_company_id,
+    )
+
+
+def _process_marketplace_sync_job(job):
+    """Exécute un job sans laisser une erreur SQL invalider tout le lot."""
+    job_id = job.id
+    try:
+        lead = db.session.get(Lead, job.lead_id)
+        artisan = db.session.get(Artisan, job.artisan_id)
+        if lead is None or artisan is None:
+            job.status = "failed"
+            job.last_error = "Lead ou artisan supprimé."
+            job.next_attempt_at = None
+            db.session.commit()
+            return
+        _sync_lead_to_laz(lead, artisan)
+    except Exception:
+        # Une erreur de flush peut invalider la session SQLAlchemy. On la
+        # réinitialise puis on replanifie ce seul job, sans bloquer les autres.
+        db.session.rollback()
+        logger.exception("Erreur inattendue pendant la synchro Laz job=%s.", job_id)
+        try:
+            current = db.session.get(MarketplaceSyncJob, job_id)
+            if current is not None:
+                current.status = "pending"
+                current.last_error = "Erreur interne : nouvelle tentative planifiée."
+                current.next_attempt_at = _utcnow() + timedelta(minutes=15)
+                db.session.commit()
+        except Exception:
+            db.session.rollback()
+            logger.exception("Impossible de replanifier la synchro Laz job=%s.", job_id)
+
+
+def retry_marketplace_sync_jobs():
+    """Traite les synchronisations temporairement en attente."""
+    now = _utcnow()
+    jobs = MarketplaceSyncJob.query.filter(
+        MarketplaceSyncJob.status == "pending",
+        or_(
+            MarketplaceSyncJob.next_attempt_at.is_(None),
+            MarketplaceSyncJob.next_attempt_at <= now,
+        ),
+    ).limit(50).all()
+    for job in jobs:
+        _process_marketplace_sync_job(job)
+
+
+@app.post("/api/artisan/laz-sync/retry")
+@limiter.limit("30 per hour", key_func=_user_rate_limit_key)
+@require_artisan
+def artisan_laz_sync_retry():
+    """Réarme au maximum 50 synchronisations après correction de la connexion."""
+    jobs = MarketplaceSyncJob.query.filter(
+        MarketplaceSyncJob.artisan_id == request.artisan_id,
+        MarketplaceSyncJob.status.in_(["pending", "failed"]),
+    ).order_by(MarketplaceSyncJob.created_at).limit(50).all()
+    job_ids = [job.id for job in jobs]
+    for job in jobs:
+        job.status = "pending"
+        job.next_attempt_at = _utcnow()
+        job.last_error = None
+    db.session.commit()
+    for job_id in job_ids:
+        job = db.session.get(MarketplaceSyncJob, job_id)
+        if job is not None:
+            _process_marketplace_sync_job(job)
+    serialized_jobs = []
+    for job_id in job_ids:
+        job = db.session.get(MarketplaceSyncJob, job_id)
+        if job is not None:
+            serialized_jobs.append(job.to_dict())
+    return jsonify({
+        "retry_scheduled": len(job_ids),
+        "jobs": serialized_jobs,
+    })
 
 
 def _handle_lead_payment_intent_event(event_type, intent):
@@ -6834,6 +6980,14 @@ def start_scheduler():
         func=_run_roi_slot,
         trigger=CronTrigger(hour=0, minute=15),
         id="roi_monthly_job",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        func=_run_marketplace_sync_retry_slot,
+        trigger=CronTrigger(minute="*/15"),
+        id="marketplace_sync_retry",
         replace_existing=True,
         max_instances=1,
         coalesce=True,

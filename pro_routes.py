@@ -34,6 +34,7 @@ from pro_documents import ProDocumentError, extract_document
 from pro_models import (
     LazConnection,
     MarketplaceSearchPreference,
+    MarketplaceSyncJob,
     ProAgentSettings,
     ProAgentTask,
     ProConversation,
@@ -49,6 +50,9 @@ from laz_connector import (
     get_delegated_token_from_code,
     laz_create_contact,
     laz_create_expense,
+    laz_create_invoice,
+    laz_create_project,
+    laz_create_purchase,
     laz_create_quote,
     laz_create_task,
     laz_get_dashboard_summary,
@@ -63,6 +67,7 @@ from laz_connector import (
     laz_list_tasks,
     laz_search,
     laz_update_project,
+    revoke_laz_delegated_token,
     token_encryption_available,
 )
 
@@ -110,6 +115,91 @@ _CONTEXT_SKILLS = {
     "followups": "coordination",
     "documents": "qualification",
 }
+
+_LAZ_QUERY_SCOPES = {
+    "projects": ("projects:read",),
+    "quotes": ("quotes:read",),
+    "invoices": ("invoices:read",),
+    "purchases": ("purchases:read",),
+    "profitability": ("projects:read", "profitability:read"),
+    "tasks": ("tasks:read",),
+    "contacts": ("contacts:read",),
+    "dashboard": ("dashboard:read",),
+    "expenses": ("finance:read",),
+}
+
+_LAZ_ACTION_SPECS = {
+    "create_task": {
+        "scope": "tasks:write",
+        "required": ("title",),
+        "allowed": {"project_id", "assignee_id", "title", "task_date", "task_type", "priority", "status", "notes"},
+    },
+    "create_quote": {
+        "scope": "quotes:write",
+        "required": ("object",),
+        "allowed": {"reference", "client_id", "project_id", "object", "status", "valid_until", "notes", "lines"},
+        "line_fields": {"line_type", "description", "qty", "unit", "unit_price"},
+    },
+    "create_expense": {
+        "scope": "finance:write",
+        "required": ("label", "amount", "expense_date"),
+        "allowed": {"project_id", "supplier_id", "category", "label", "amount", "expense_date", "note"},
+    },
+    "create_project": {
+        "scope": "projects:write",
+        "required": ("name",),
+        "allowed": {"name", "client_id", "project_type", "address", "start_date", "end_date", "status", "progress", "description"},
+    },
+    "update_project": {
+        "scope": "projects:write",
+        "required": ("project_id",),
+        "allowed": {"project_id", "name", "client_id", "manager_id", "project_type", "address", "start_date", "end_date", "status", "progress", "restrict_access", "description", "version"},
+    },
+    "create_purchase": {
+        "scope": "purchases:write",
+        "required": ("description", "amount"),
+        "allowed": {"reference", "supplier_id", "project_id", "description", "qty", "unit", "amount", "status", "purchase_date"},
+    },
+    "create_invoice": {
+        "scope": "invoices:write",
+        "required": ("object",),
+        "allowed": {"reference", "client_id", "project_id", "quote_id", "invoice_type", "object", "status", "issued_at", "due_date", "lines"},
+        "line_fields": {"description", "qty", "unit", "unit_price"},
+    },
+    "create_contact": {
+        "scope": "contacts:write",
+        "required": ("name",),
+        "allowed": {"name", "company_name", "contact_type", "email", "phone", "address", "notes", "source", "marketplace_lead_id"},
+    },
+}
+
+
+def _validate_laz_action_params(action_type, params):
+    """Valide le contrat Laz avant de créer une action en attente."""
+    spec = _LAZ_ACTION_SPECS.get(action_type)
+    if spec is None or not isinstance(params, dict):
+        raise ValueError("Paramètres d’action Laz invalides.")
+    unknown = sorted(set(params) - spec["allowed"])
+    if unknown:
+        raise ValueError(f"Champ(s) non supporté(s) par Laz : {', '.join(unknown)}.")
+    missing = [field for field in spec["required"] if field not in params or params[field] in (None, "")]
+    if missing:
+        raise ValueError(f"Champ(s) obligatoire(s) manquant(s) : {', '.join(missing)}.")
+    if action_type in {"create_quote", "create_invoice"}:
+        if params.get("status", "Brouillon") != "Brouillon":
+            raise ValueError("Les devis et factures préparés par Pro doivent rester en brouillon.")
+        lines = params.get("lines", [])
+        if not isinstance(lines, list):
+            raise ValueError("Les lignes doivent être une liste.")
+        for line in lines:
+            if not isinstance(line, dict) or not isinstance(line.get("description"), str) or not line["description"].strip():
+                raise ValueError("Chaque ligne doit contenir une description.")
+            unknown_line = sorted(set(line) - spec["line_fields"])
+            if unknown_line:
+                raise ValueError(f"Champ(s) de ligne non supporté(s) : {', '.join(unknown_line)}.")
+    return params
+
+
 _MAX_CONVERSATION_MESSAGES = 40
 _MAX_CONVERSATION_COUNT = 50
 _MAX_DOCUMENT_COUNT = 100
@@ -635,6 +725,33 @@ def _search_marketplace(criteria, artisan, geocode_city, haversine, lead_price_c
     }
 
 
+def _rebind_pending_actions(artisan_id, connection, delegated):
+    """Réassocie les actions après reconnexion, sans exécution automatique."""
+    actions = ProPendingAction.query.filter(
+        ProPendingAction.artisan_id == artisan_id,
+        ProPendingAction.laz_company_id == connection.laz_company_id,
+        ProPendingAction.status.in_(["pending", "expired", "failed"]),
+    ).all()
+    for action in actions:
+        spec = _LAZ_ACTION_SPECS.get(action.action_type)
+        if spec is None:
+            continue
+        if not delegated.has_scope(spec["scope"]):
+            action.status = "failed"
+            action.error_message = f"Scope {spec['scope']} absent après reconnexion."
+            continue
+        action.delegated_token = encrypt_delegated_token(delegated.access_token)
+        action.delegated_expires_at = delegated.expires_at.replace(tzinfo=None)
+        action.delegated_scopes_json = json.dumps(delegated.scopes)
+        if action.status == "expired" or (
+            action.status == "failed"
+            and any(term in (action.error_message or "").lower() for term in ("expir", "révoqu", "revok"))
+        ):
+            action.status = "pending"
+            action.expires_at = _utcnow() + timedelta(minutes=15)
+            action.error_message = None
+
+
 def _upsert_laz_connection(artisan_id, delegated, sync_enabled=False):
     """Crée ou met à jour une LazConnection pour un artisan (lot E).
 
@@ -661,8 +778,19 @@ def _upsert_laz_connection(artisan_id, delegated, sync_enabled=False):
         connection.delegated_scopes_json = json.dumps(delegated.scopes)
         connection.expires_at = delegated.expires_at.replace(tzinfo=None)
         connection.updated_at = _utcnow()
+    _rebind_pending_actions(artisan_id, connection, delegated)
     db.session.commit()
     return connection
+
+
+def _load_laz_context(delegated):
+    """Charge uniquement les lectures autorisées par le jeton délégué."""
+    context = {}
+    if delegated.has_scope("projects:read"):
+        context["projects"] = laz_list_projects(delegated)
+    if delegated.has_scope("dashboard:read"):
+        context["dashboard"] = laz_get_dashboard_summary(delegated)
+    return context
 
 
 def register_pro_routes(
@@ -1902,10 +2030,7 @@ def register_pro_routes(
                 _upsert_laz_connection(
                     request.artisan_id, delegated, sync_enabled=False
                 )
-                laz_context = {
-                    "projects": laz_list_projects(delegated),
-                    "dashboard": laz_get_dashboard_summary(delegated),
-                }
+                laz_context = _load_laz_context(delegated)
             except LazConnectorError as exc:
                 logger.warning("Laz connector error: %s", exc)
                 laz_context = {"error": str(exc)}
@@ -2255,11 +2380,15 @@ def register_pro_routes(
             "Pour proposer une action d'écriture dans Laz (créer un devis, une tâche, etc.), choisis laz_action "
             "et précise laz_operation et laz_params. "
             "Opérations laz_action supportées et formats laz_params attendus par Laz : "
-            "create_task : {title (obligatoire), notes, project_id, priority: low|medium|high, status, task_date: AAAA-MM-JJ}; "
-            "create_quote : {client_id, object, notes, lines: [{description, quantity, unit_price_ht}]}; "
-            "create_expense : {project_id, description, amount_ht, date, category}; "
-            "update_project : {project_id (obligatoire), name, status, progress, description}; "
-            "N'invente jamais de champs absents de ces formats. "
+            "create_task : {title (obligatoire), notes, project_id, assignee_id, priority: low|medium|high, status, task_date: AAAA-MM-JJ}; "
+            "create_quote : {client_id, project_id, object (obligatoire), notes, status: Brouillon, lines: [{description, qty, unit, unit_price}]}; "
+            "create_expense : {project_id, supplier_id, label (obligatoire), amount (obligatoire), expense_date: AAAA-MM-JJ, category, note}; "
+            "create_project : {name (obligatoire), client_id, project_type, address, start_date, end_date, status, progress, description}; "
+            "update_project : {project_id (obligatoire), name, client_id, manager_id, project_type, address, start_date, end_date, status, progress, description}; "
+            "create_purchase : {supplier_id, project_id, description (obligatoire), qty, unit, amount (obligatoire), status, purchase_date}; "
+            "create_invoice : {client_id, project_id, quote_id, object (obligatoire), status: Brouillon, issued_at, due_date, lines: [{description, qty, unit, unit_price}]}; "
+            "create_contact : {name (obligatoire), company_name, contact_type, email, phone, address, notes}; "
+            "N'invente jamais de champs absents de ces formats. Les devis et factures doivent rester en brouillon. "
             "Opérations autorisées: qualification/analyze_quote; chantier/add_note, add_photo, "
             "add_audio ou generate_report; achats/analyze_invoice; travaux_sup/compare_scope; "
             "coordination/draft_followup. "
@@ -2494,9 +2623,29 @@ def register_pro_routes(
                     "reply": "Connecte ton compte Laz pour accéder à tes données de gestion.",
                 })
             scopes_requested = plan.get("laz_scopes", ["projects", "dashboard"])
-            if not isinstance(scopes_requested, list):
-                scopes_requested = ["projects"]
+            if (
+                not isinstance(scopes_requested, list)
+                or not scopes_requested
+                or any(not isinstance(scope, str) or scope not in _LAZ_QUERY_SCOPES for scope in scopes_requested)
+                or len(set(scopes_requested)) != len(scopes_requested)
+            ):
+                return jsonify({"error": "Périmètre Laz invalide."}), 502
+            scopes_requested = list(scopes_requested)
+            if "profitability" in scopes_requested and "projects" not in scopes_requested:
+                scopes_requested.append("projects")
             try:
+                missing_scopes = [
+                    required
+                    for scope in scopes_requested
+                    for required in _LAZ_QUERY_SCOPES[scope]
+                    if not delegated.has_scope(required)
+                ]
+                if missing_scopes:
+                    raise LazConnectorError(
+                        "Scope(s) Laz absent(s) : " + ", ".join(dict.fromkeys(missing_scopes)),
+                        status_code=403,
+                        code="FORBIDDEN",
+                    )
                 laz_data = {}
                 for scope in scopes_requested:
                     if scope == "projects":
@@ -2559,12 +2708,7 @@ def register_pro_routes(
             # permission collaboration:create, non mappable depuis un scope
             # de jeton délégué Pro (PRO_SCOPE_TO_MODULE n'a pas de module
             # notes). Aucune action non exécutable n'est donc propuesta.
-            ACTION_MAP = {
-                "create_task": "create_task",
-                "create_quote": "create_quote",
-                "create_expense": "create_expense",
-                "update_project": "update_project",
-            }
+            ACTION_MAP = {name: name for name in _LAZ_ACTION_SPECS}
             action_type = ACTION_MAP.get(laz_operation)
             if action_type is None:
                 return finish({
@@ -2575,17 +2719,16 @@ def register_pro_routes(
             # Vérifier que le jeton délégué a le scope d'écriture requis
             # Correction lot E (audit connecteur) : create_expense exige
             # finance:write côté Laz (POST /expenses), pas purchases:write.
-            required_scope = {
-                "create_task": "tasks:write",
-                "create_quote": "quotes:write",
-                "create_expense": "finance:write",
-                "update_project": "projects:write",
-            }.get(action_type)
-            if required_scope and not delegated.has_scope(required_scope):
+            required_scope = _LAZ_ACTION_SPECS[action_type]["scope"]
+            if not delegated.has_scope(required_scope):
                 return finish({
                     "action": "respond",
                     "reply": f"Tu n'as pas les droits d'écriture nécessaires ({required_scope}) dans Laz pour cette action.",
                 })
+            try:
+                laz_params = _validate_laz_action_params(action_type, laz_params)
+            except ValueError as exc:
+                return finish({"action": "respond", "reply": str(exc)})
 
             # Créer l'action en attente avec expiration courte (15 min).
             # RGPD/sécurité : le jeton délégué n'est JAMAIS stocké en clair —
@@ -2774,6 +2917,7 @@ def register_pro_routes(
             connection.delegated_scopes_json = json.dumps(delegated.scopes)
             connection.expires_at = expires_at_naive
             connection.updated_at = _utcnow()
+        _rebind_pending_actions(request.artisan_id, connection, delegated)
         db.session.commit()
         return jsonify(connection.to_dict())
 
@@ -2827,6 +2971,68 @@ def register_pro_routes(
             "connections": [c.to_dict() for c in connections],
         })
 
+    @app.post("/api/artisan/laz-sync/revoke")
+    @user_rate_limit("30 per hour")
+    @require_artisan
+    def artisan_laz_sync_revoke():
+        """Révoque chez Laz puis retire la connexion locale de l'artisan."""
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Un objet JSON est requis."}), 400
+        laz_company_id = body.get("laz_company_id")
+        if not isinstance(laz_company_id, str) or not laz_company_id.strip():
+            return jsonify({"error": "laz_company_id requis."}), 400
+        connection = LazConnection.query.filter_by(
+            artisan_id=request.artisan_id,
+            laz_company_id=laz_company_id.strip(),
+        ).first()
+        if connection is None:
+            return jsonify({"success": True, "connected": False})
+        try:
+            access_token = decrypt_delegated_token(connection.delegated_token)
+            delegated = LazDelegatedToken(
+                access_token=access_token,
+                company_id=connection.laz_company_id,
+                user_id="",
+                scopes=connection.scopes(),
+                expires_at=connection.expires_at.replace(tzinfo=timezone.utc),
+            )
+            revoke_laz_delegated_token(delegated)
+        except LazConnectorError as exc:
+            logger.error(
+                "Révocation Laz impossible artisan=%s company=%s: %s",
+                request.artisan_id, connection.laz_company_id, exc,
+            )
+            return jsonify({"error": "Révocation Laz impossible. Réessayez ou contactez le support."}), 502
+
+        pending_actions = ProPendingAction.query.filter_by(
+            artisan_id=request.artisan_id,
+            laz_company_id=connection.laz_company_id,
+            status="pending",
+        ).all()
+        for action in pending_actions:
+            action.status = "cancelled"
+            action.error_message = "Connexion Laz révoquée."
+        sync_jobs = MarketplaceSyncJob.query.filter_by(
+            artisan_id=request.artisan_id,
+            laz_company_id=connection.laz_company_id,
+        ).all()
+        cancelled_sync_jobs = 0
+        for job in sync_jobs:
+            if job.status in {"pending", "failed"}:
+                job.status = "cancelled"
+                job.last_error = "Connexion Laz révoquée."
+                job.next_attempt_at = None
+                cancelled_sync_jobs += 1
+        db.session.delete(connection)
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "connected": False,
+            "cancelled_actions": len(pending_actions),
+            "cancelled_sync_jobs": cancelled_sync_jobs,
+        })
+
     # ------------------------------------------------------------------
     # Actions en attente de confirmation (écriture Laz)
     # ------------------------------------------------------------------
@@ -2849,7 +3055,7 @@ def register_pro_routes(
             artisan_id=request.artisan_id,
         ).order_by(ProPendingAction.created_at.desc()).limit(20).all()
         return jsonify({
-            "actions": [a.to_dict(include_params=False) for a in actions],
+            "actions": [a.to_dict(include_params=True) for a in actions],
             "total": len(actions),
         })
 
@@ -2927,6 +3133,13 @@ def register_pro_routes(
         params = action.params()
         action_type = action.action_type
         idempotency_key = action.idempotency_key
+        try:
+            params = _validate_laz_action_params(action_type, params)
+        except ValueError as exc:
+            action.status = "failed"
+            action.error_message = str(exc)
+            db.session.commit()
+            return jsonify({"error": str(exc), "action": action.to_dict(include_params=False)}), 400
 
         try:
             if action_type == "create_task":
@@ -2935,6 +3148,14 @@ def register_pro_routes(
                 result = laz_create_quote(delegated, params, idempotency_key)
             elif action_type == "create_expense":
                 result = laz_create_expense(delegated, params, idempotency_key)
+            elif action_type == "create_project":
+                result = laz_create_project(delegated, params, idempotency_key)
+            elif action_type == "create_purchase":
+                result = laz_create_purchase(delegated, params, idempotency_key)
+            elif action_type == "create_invoice":
+                result = laz_create_invoice(delegated, params, idempotency_key)
+            elif action_type == "create_contact":
+                result = laz_create_contact(delegated, params, idempotency_key)
             elif action_type == "update_project":
                 project_id = params.pop("project_id", None)
                 if not project_id:
