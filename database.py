@@ -436,6 +436,16 @@ class LeadAccessLog(db.Model):
     artisan_id  = db.Column(db.Integer, db.ForeignKey('artisans.id'), nullable=False)
     lead_id     = db.Column(db.Integer, db.ForeignKey('leads.id'), nullable=False)
     accessed_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    # Traçabilité des REFUS d'accès aux coordonnées (RGPD) :
+    # refuse=True quand l'artisan a tenté d'accéder à des coordonnées dont
+    # l'autorisation de transmission est absente ou invalide.
+    refuse      = db.Column(
+        db.Boolean,
+        nullable=False,
+        default=False,
+        server_default=db.false(),
+    )
+    motif       = db.Column(db.String(120), nullable=True)
 
     def to_dict(self):
         return {
@@ -443,6 +453,32 @@ class LeadAccessLog(db.Model):
             'artisan_id': self.artisan_id,
             'lead_id': self.lead_id,
             'accessed_at': self.accessed_at.isoformat() if self.accessed_at else None,
+            'refuse': bool(self.refuse),
+            'motif': self.motif,
+        }
+
+
+class StripeProcessedEvent(db.Model):
+    """Idempotence des webhooks Stripe.
+
+    Chaque événement Stripe reçu avec signature valide est enregistré ici
+    après traitement réussi. Un événement rejoué (même event id) est refusé
+    sans re-treatment, ce qui évite les doubles activations / notifications.
+    Les événements sans traitement réussi (erreur 500) ne sont PAS
+    enregistrés : Stripe peut ainsi les renvoyer.
+    """
+
+    __tablename__ = 'stripe_processed_events'
+
+    event_id     = db.Column(db.String(255), primary_key=True)
+    event_type   = db.Column(db.String(100), nullable=True)
+    processed_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'event_id': self.event_id,
+            'event_type': self.event_type,
+            'processed_at': self.processed_at.isoformat() if self.processed_at else None,
         }
 
 
@@ -874,6 +910,49 @@ def migrate_lead_pricing_columns(engine):
                 raise
 
 
+def migrate_pro_subscription_plan_code_column(engine):
+    """Ajoute plan_code à pro_agent_subscriptions sans perte de données.
+
+    Migration additive du registre central des droits (lot C) : l'offre du
+    catalogue à l'origine de chaque abonnement Pro.
+    """
+    if engine.dialect.name not in ("postgresql", "sqlite"):
+        return
+
+    from sqlalchemy import inspect, text
+    from sqlalchemy.exc import OperationalError
+
+    inspector = inspect(engine)
+    if not inspector.has_table("pro_agent_subscriptions"):
+        return
+
+    preparer = engine.dialect.identifier_preparer
+    table_name = preparer.quote("pro_agent_subscriptions")
+    column_name = preparer.quote("plan_code")
+    existing_columns = {
+        column["name"]
+        for column in inspector.get_columns("pro_agent_subscriptions")
+    }
+    if "plan_code" in existing_columns:
+        return
+
+    statement = (
+        f"ALTER TABLE {table_name} ADD COLUMN "
+        f"{'IF NOT EXISTS ' if engine.dialect.name == 'postgresql' else ''}"
+        f"{column_name} VARCHAR(50)"
+    )
+    try:
+        with engine.begin() as connection:
+            connection.execute(text(statement))
+    except OperationalError:
+        refreshed = {
+            column["name"]
+            for column in inspect(engine).get_columns("pro_agent_subscriptions")
+        }
+        if "plan_code" not in refreshed:
+            raise
+
+
 def init_db(app):
     """Initialise SQLAlchemy, crée les tables manquantes
     et ajoute automatiquement les colonnes manquantes.
@@ -894,6 +973,15 @@ def init_db(app):
         migrate_lead_purchase_columns(engine)
         migrate_notification_idempotency_column(engine)
         migrate_lead_pricing_columns(engine)
+        migrate_pro_subscription_plan_code_column(engine)
+
+        # Catalogue des offres du registre central des droits (idempotent).
+        try:
+            from entitlements import seed_plan_catalogue
+
+            seed_plan_catalogue()
+        except Exception as catalogue_error:
+            print(f"[ERREUR] Initialisation du catalogue des plans : {catalogue_error}")
 
         # Cette synchronisation automatique est destinée à PostgreSQL.
         if engine.dialect.name != "postgresql":

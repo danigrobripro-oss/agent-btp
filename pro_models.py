@@ -291,7 +291,10 @@ class ProSubscription(db.Model):
     stripe_subscription_id = db.Column(db.String(255), nullable=True)
     stripe_customer_id = db.Column(db.String(255), nullable=True)
     status = db.Column(db.String(30), nullable=False, default="checkout_pending")
+    # Offre du catalogue dont decoule cet abonnement (pro_independant/pro_equipe).
+    plan_code = db.Column(db.String(50), nullable=True)
     checkout_expires_at = db.Column(db.DateTime, nullable=True)
+    current_period_start = db.Column(db.DateTime, nullable=True)
     current_period_end = db.Column(db.DateTime, nullable=True)
     cancel_at_period_end = db.Column(db.Boolean, nullable=False, default=False)
     created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
@@ -323,8 +326,13 @@ class ProPendingAction(db.Model):
         nullable=False,
     )
     laz_company_id = db.Column(db.String(64), nullable=False)
-    # Jeton délégué Laz (expire en 1h côté Laz). Stocké pour exécution différée.
+    # Jeton délégué Laz (expire automatiquement). Stocké pour exécution différée.
     delegated_token = db.Column(db.Text, nullable=False)
+    # Expiration RÉELLE du jeton délégué, telle que retournée par Laz à la
+    # création (expires_in). Naive UTC comme expires_at. Permet à la route
+    # confirm de refuser une action dont le jeton a expiré (410 reconnexion)
+    # au lieu de fabrique une expiration now+1h.
+    delegated_expires_at = db.Column(db.DateTime, nullable=True)
     delegated_scopes_json = db.Column(db.Text, nullable=False, default="[]")
     action_type = db.Column(db.String(50), nullable=False)  # create_task, create_quote, etc.
     params_json = db.Column(db.Text, nullable=False, default="{}")
@@ -357,6 +365,14 @@ class ProPendingAction(db.Model):
     def is_expired(self):
         return datetime.now(timezone.utc).replace(tzinfo=None) >= self.expires_at
 
+    def is_delegated_token_expired(self):
+        """True si le jeton délégué Laz stocké a atteint sa vraie expiration."""
+        if self.delegated_expires_at is None:
+            # Actions créées avant l'ajout de la colonne : on ne peut pas
+            # connaître l'expiration réelle, on laisse Laz répondre (401).
+            return False
+        return datetime.now(timezone.utc).replace(tzinfo=None) >= self.delegated_expires_at
+
     def to_dict(self, include_params=True):
         result = {
             "id": self.id,
@@ -365,6 +381,11 @@ class ProPendingAction(db.Model):
             "status": self.status,
             "expires_at": self.expires_at.isoformat(),
             "is_expired": self.is_expired(),
+            "delegated_expires_at": (
+                self.delegated_expires_at.isoformat()
+                if self.delegated_expires_at is not None
+                else None
+            ),
             "created_at": self.created_at.isoformat(),
         }
         if include_params:
@@ -378,3 +399,247 @@ class ProPendingAction(db.Model):
         if self.error_message:
             result["error"] = self.error_message
         return result
+
+
+class ProMission(db.Model):
+    """Mission Pro multi-étapes ordonnée, persistante et reprenable.
+
+    Une mission orchestre un plan du chatbot Pro (compétences métier et/ou
+    actions d'écriture Laz) sous forme d'étapes ordonnées avec dépendances.
+    Chaque étape porte son propre statut. Les écritures/finances Laz exigent
+    une confirmation humaine via ProPendingAction ; une étape terminée n'est
+    jamais ré-exécutée (prévention des doubles exécutions).
+
+    Schéma d'une étape (steps_json) :
+    {
+        "position": 1,                    # ordre strict dans la mission
+        "kind": "skill" | "laz_action",
+        "skill_id": "qualification",       # kind=skill
+        "operation": "analyze_quote",
+        "action_type": "create_task",      # kind=laz_action
+        "params": {...},
+        "depends_on": [1],                 # positions prérequises
+        "requires_confirmation": True,     # écritures/finances Laz
+        "status": "pending",               # voir STATUTS_ETAPE ci-dessous
+        "pending_action_id": None,         # ProPendingAction liée (laz_action)
+        "result": None,
+        "error": None,
+    }
+    """
+
+    __tablename__ = "pro_missions"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "artisan_id",
+            "idempotency_key",
+            name="uq_pro_mission_artisan_idempotency",
+        ),
+        db.Index("idx_pro_mission_artisan_status", "artisan_id", "status"),
+        db.Index(
+            "idx_pro_mission_artisan_conversation",
+            "artisan_id",
+            "conversation_id",
+        ),
+    )
+
+    # Statuts de mission :
+    # draft | ready | in_progress | waiting_confirmation | partial_error |
+    # failed | completed | canceled
+    # Statuts d'étape :
+    # pending | ready | in_progress | pending_confirmation | completed |
+    # failed | skipped | blocked
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # Références logiquement liées, SANS clé étrangère : la mission survit
+    # à la suppression de la conversation ou de la tâche d'origine
+    # (même pattern que ProDocument).
+    conversation_id = db.Column(db.Integer, nullable=True)
+    task_id = db.Column(db.Integer, nullable=True)
+    title = db.Column(db.String(160), nullable=False)
+    input_text = db.Column(db.Text, nullable=False)
+    steps_json = db.Column(db.Text, nullable=False, default="[]")
+    status = db.Column(db.String(20), nullable=False, default="draft")
+    # Clé d'idempotence unique par artisan : rejouer la même création
+    # retourne la mission existante au lieu d'en dupliquer une.
+    idempotency_key = db.Column(db.String(255), nullable=False)
+    history_json = db.Column(db.Text, nullable=False, default="[]")
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def steps(self):
+        steps = json.loads(self.steps_json or "[]")
+        if not isinstance(steps, list):
+            raise ValueError("Les étapes de la mission stockées sont invalides.")
+        positions = set()
+        for step in steps:
+            if not isinstance(step, dict):
+                raise ValueError("Étape de mission invalide.")
+            position = step.get("position")
+            if (
+                not isinstance(position, int)
+                or isinstance(position, bool)
+                or position < 1
+                or position in positions
+            ):
+                raise ValueError("Position d'étape de mission invalide.")
+            if step.get("kind") not in {"skill", "laz_action"}:
+                raise ValueError("Type d'étape de mission invalide.")
+            depends_on = step.get("depends_on", [])
+            if not isinstance(depends_on, list) or any(
+                not isinstance(dep, int) or isinstance(dep, bool)
+                for dep in depends_on
+            ):
+                raise ValueError("Dépendances d'étape invalides.")
+            positions.add(position)
+        for step in steps:
+            if any(dep not in positions for dep in step.get("depends_on", [])):
+                raise ValueError("Dépendance vers une étape inexistante.")
+        return steps
+
+    def history(self):
+        try:
+            items = json.loads(self.history_json or "[]")
+        except (TypeError, ValueError):
+            return []
+        return items if isinstance(items, list) else []
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "conversation_id": self.conversation_id,
+            "task_id": self.task_id,
+            "title": self.title,
+            "input_text": self.input_text,
+            "steps": self.steps(),
+            "status": self.status,
+            "history": self.history(),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+class LazConnection(db.Model):
+    """Connexion Laz persistante pour la synchro Marketplace→Laz (lot E).
+
+    Stocke le jeton délégué Laz CHIFFRÉ (Fernet, clé PRO_TOKEN_ENC_KEY) pour
+    permettre la synchro automatique des leads achetés sans resaisir le code
+    d'autorisation à chaque message. La connexion est utilisable SANS
+    abonnement Pro (routes /api/artisan/laz-sync/* avec require_artisan seul).
+    """
+
+    __tablename__ = "pro_laz_connections"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "artisan_id",
+            "laz_company_id",
+            name="uq_laz_connection_artisan_company",
+        ),
+        db.Index("idx_laz_connection_artisan", "artisan_id"),
+        db.Index("idx_laz_connection_sync_enabled", "sync_enabled"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    laz_company_id = db.Column(db.String(64), nullable=False)
+    # Jeton délégué Laz CHIFFRÉ (Fernet). Jamais de clair en base.
+    delegated_token = db.Column(db.Text, nullable=False)
+    delegated_scopes_json = db.Column(db.Text, nullable=False, default="[]")
+    # Expiration RÉELLE du jeton Laz (1h typiquement), naive UTC.
+    expires_at = db.Column(db.DateTime, nullable=False)
+    # Autorisation explicite de l'artisan pour la synchro auto Marketplace→Laz.
+    sync_enabled = db.Column(db.Boolean, nullable=False, default=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def scopes(self):
+        try:
+            items = json.loads(self.delegated_scopes_json or "[]")
+            return items if isinstance(items, list) else []
+        except (TypeError, ValueError):
+            return []
+
+    def is_token_expired(self):
+        """True si le jeton délégué Laz a atteint sa vraie expiration."""
+        return datetime.now(timezone.utc).replace(tzinfo=None) >= self.expires_at
+
+    def to_dict(self):
+        """Statut public : NE JAMAIS retourner le jeton (chiffré ou non)."""
+        return {
+            "connected": True,
+            "company_id": self.laz_company_id,
+            "scopes": self.scopes(),
+            "expires_at": self.expires_at.isoformat(),
+            "sync_enabled": self.sync_enabled,
+            "token_expired": self.is_token_expired(),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+class MarketplaceSyncJob(db.Model):
+    """File persistante de synchronisation Marketplace → Laz."""
+
+    __tablename__ = "pro_marketplace_sync_jobs"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "lead_id",
+            "laz_company_id",
+            name="uq_marketplace_sync_lead_company",
+        ),
+        db.Index("idx_marketplace_sync_status_next", "status", "next_attempt_at"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    artisan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("artisans.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    lead_id = db.Column(
+        db.Integer,
+        db.ForeignKey("leads.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    laz_company_id = db.Column(db.String(64), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="pending")
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    last_error = db.Column(db.Text, nullable=True)
+    next_attempt_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "lead_id": self.lead_id,
+            "company_id": self.laz_company_id,
+            "status": self.status,
+            "attempts": self.attempts,
+            "last_error": self.last_error,
+            "next_attempt_at": self.next_attempt_at.isoformat() if self.next_attempt_at else None,
+            "updated_at": self.updated_at.isoformat(),
+        }

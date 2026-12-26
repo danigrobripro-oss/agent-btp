@@ -12,6 +12,7 @@ from flask import Blueprint, request, jsonify
 import stripe
 
 from database import db, Artisan, ArtisanAISubscription
+from entitlements import ai_module_access, get_active_ai_modules
 import ai_models  # noqa: F401  (enregistre les tables IA avant init_db)
 from ai_module_routes import register_module_routes
 
@@ -118,9 +119,14 @@ def get_stripe_price_id(module_id: str) -> str:
 # DÉCORATEUR DE SÉCURITÉ SERVER-SIDE : @require_ai_module
 # ============================================================
 def require_ai_module(module_id: str):
-    """Vérifie que l'artisan authentifié possède un abonnement actif pour le module demandé.
+    """Vérifie que l'artisan authentifié possède un droit actif pour le module demandé.
+
+    Décision d'accès REGISTRE-ONLY : l'entitlement `ai_module:<module_id>`
+    du registre central doit être « active » et non expiré à la date
+    courante. ArtisanAISubscription reste synchronisé par les webhooks
+    pour les autres lecteurs, mais ne décide plus d'accès.
     Dépend de request.artisan_id (injecté par @require_artisan).
-    L'accès est refusé côté serveur (403) si aucun abonnement actif n'est trouvé.
+    L'accès est refusé côté serveur (403) si le droit est absent/expiré.
     """
     def decorator(f):
         @wraps(f)
@@ -129,21 +135,20 @@ def require_ai_module(module_id: str):
             if not artisan_id:
                 return jsonify({"error": "Authentification requise."}), 401
 
-            # Recherche d'un abonnement actif en base
-            sub = (
-                ArtisanAISubscription.query
-                .filter_by(artisan_id=artisan_id, module_id=module_id, status="active")
-                .first()
-            )
-
-            if not sub or not sub.is_active():
+            # Décision d'accès : registre central uniquement.
+            if not ai_module_access(artisan_id, module_id):
                 return jsonify({
                     "error": f"Accès refusé : le module '{module_id}' n'est pas activé sur votre compte.",
                     "module_id": module_id,
                     "requires_subscription": True,
                 }), 403
 
-            request.ai_subscription = sub
+            # ArtisanAISubscription reste synchronisé pour les autres lecteurs.
+            request.ai_subscription = (
+                ArtisanAISubscription.query
+                .filter_by(artisan_id=artisan_id, module_id=module_id, status="active")
+                .first()
+            )
             return f(*args, **kwargs)
         return decorated_function
     return decorator
@@ -165,7 +170,9 @@ def init_ai_blueprint(require_artisan_func, services=None):
         """Retourne la liste des modules avec le statut d'activation pour l'artisan connecté."""
         artisan_id = request.artisan_id
 
-        # Récupère tous les abonnements actifs de l'artisan
+        # Statut d'activation selon le registre central (droits effectifs).
+        active_module_ids = set(get_active_ai_modules(artisan_id))
+        # Abonnements conserves pour le détail affiché (synchronisés par webhooks).
         active_subs = {
             s.module_id: s
             for s in ArtisanAISubscription.query.filter_by(artisan_id=artisan_id).all()
@@ -174,7 +181,7 @@ def init_ai_blueprint(require_artisan_func, services=None):
         result = []
         for mod_id, mod in MODULES_CATALOG.items():
             sub = active_subs.get(mod_id)
-            is_active = sub.is_active() if sub else False
+            is_active = mod_id in active_module_ids
             result.append({
                 "id": mod_id,
                 "name": mod["name"],
@@ -220,8 +227,8 @@ def init_ai_blueprint(require_artisan_func, services=None):
         if not artisan:
             return jsonify({"error": "Artisan introuvable."}), 404
 
-        subs = ArtisanAISubscription.query.filter_by(artisan_id=artisan_id).all()
-        active_modules = [s.module_id for s in subs if s.is_active()]
+        # Modules actifs selon le registre central (droits effectifs).
+        active_modules = get_active_ai_modules(artisan_id)
 
         return jsonify({
             "artisan_id": artisan.id,

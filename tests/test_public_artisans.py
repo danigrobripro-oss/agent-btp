@@ -21,6 +21,7 @@ from database import (
     migrate_direct_request_columns,
     migrate_public_profile_column,
 )
+from entitlements import Entitlement, SubscriptionEvent
 
 
 class PublicArtisanApiTests(unittest.TestCase):
@@ -42,6 +43,8 @@ class PublicArtisanApiTests(unittest.TestCase):
         with agent.app.app_context():
             LeadPaymentAttempt.query.delete()
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
         self.client = agent.app.test_client()

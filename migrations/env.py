@@ -21,6 +21,7 @@ sys.path.insert(0, str(project_root))
 from database import db  # noqa: E402
 import ai_models  # noqa: E402,F401
 import pro_models  # noqa: E402,F401
+import entitlements  # noqa: E402,F401
 
 target_metadata = db.metadata
 database_url = os.environ.get("DATABASE_URL") or config.get_main_option("sqlalchemy.url")

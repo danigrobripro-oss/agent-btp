@@ -223,9 +223,9 @@ class Auth0IntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         data = response.get_json()
         self.assertEqual(data["artisan"]["id"], artisan_id)
-        # Le JWT interne reste lisible en HS256 avec le secret Agent BTP
-        # (sur main, les jetons internes n'ont pas de claims iss/aud).
-        payload = jwt.decode(data["token"], agent.JWT_SECRET, algorithms=["HS256"])
+        # Le decodeur compatible accepte les nouveaux jetons iss/aud et les
+        # anciens jetons HS256 portant une expiration valide.
+        payload = agent.decode_agent_token(data["token"])
         self.assertEqual(int(payload["sub"]), artisan_id)
 
     def test_exchange_unconfirmed_account_is_forbidden(self):
@@ -353,6 +353,20 @@ class Auth0IntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["artisan"]["id"], artisan_id)
 
+    def test_legacy_internal_jwt_with_expiration_is_accepted(self):
+        artisan_id = self._create_artisan()
+        now = datetime.now(timezone.utc)
+        legacy_token = jwt.encode(
+            {"sub": str(artisan_id), "iat": now, "exp": now + timedelta(hours=1)},
+            agent.JWT_SECRET,
+            algorithm="HS256",
+        )
+        response = self.client.get(
+            "/api/me", headers={"Authorization": f"Bearer {legacy_token}"}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["artisan"]["id"], artisan_id)
+
     def test_me_with_linked_auth0_access_token(self):
         artisan_id = self._create_artisan()
         with agent.app.app_context():
@@ -475,7 +489,7 @@ class Auth0MigrationTests(unittest.TestCase):
             # N'applique que la nouvelle revision sur ce schéma minimal en
             # stampant la tête précédente.
             command.stamp(config, "3a9d8e6c1f42")
-            command.upgrade(config, "head")
+            command.upgrade(config, "8f3a2b1c9d04")
 
             columns = {
                 row[1] for row in connection.execute(text("PRAGMA table_info(artisans)"))

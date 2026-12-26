@@ -47,10 +47,8 @@ class SchedulerCoordinationTests(unittest.TestCase):
     def test_roi_delivery_is_deduplicated_when_monthly_report_runs_twice(self):
         recipient_id = uuid.uuid4().int % 2_000_000_000
         artisan = SimpleNamespace(id=recipient_id, email="artisan@example.test")
-        query = Mock()
-        query.filter_by.return_value.all.return_value = [artisan]
         with agent.app.app_context():
-            with patch.object(agent.Artisan, "query", new=query), \
+            with patch.object(agent, "_pro_artisans_from_registry", return_value=[artisan]), \
                  patch.object(agent, "build_roi_report", return_value={
                      "appels_recuperes": 1,
                      "devis_generes": 2,

@@ -22,11 +22,13 @@ import agent
 from database import (
     Artisan,
     Lead,
+    LeadAccessLog,
     LeadPaymentAttempt,
     Notification,
     db,
     migrate_lead_purchase_columns,
 )
+from entitlements import Entitlement, SubscriptionEvent
 
 
 class LeadPaymentApiTests(unittest.TestCase):
@@ -51,6 +53,8 @@ class LeadPaymentApiTests(unittest.TestCase):
         with agent.app.app_context():
             LeadPaymentAttempt.query.delete()
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
         self.artisan_id = self.create_artisan()
@@ -75,7 +79,14 @@ class LeadPaymentApiTests(unittest.TestCase):
             db.session.commit()
             return artisan.id
 
-    def create_lead(self, direct_artisan_id=None):
+    def create_lead(self, direct_artisan_id=None, consent=True):
+        """Crée un lead de test.
+
+        Par défaut le lead est AUTORISÉ (consentement de transmission des
+        coordonnées) : c'est la condition pour qu'il soit commercialisable
+        et que ses coordonnées soient transmises à l'acheteur (RGPD).
+        Passer consent=False simule un lead sans autorisation de transmission.
+        """
         with agent.app.app_context():
             lead = Lead(
                 client_nom="Client fictif",
@@ -89,7 +100,7 @@ class LeadPaymentApiTests(unittest.TestCase):
                 statut="disponible",
                 demande_type="directe" if direct_artisan_id else "generale",
                 direct_artisan_id=direct_artisan_id,
-                consentement_coordonnees=bool(direct_artisan_id),
+                consentement_coordonnees=consent,
             )
             db.session.add(lead)
             db.session.commit()
@@ -301,6 +312,57 @@ class LeadPaymentApiTests(unittest.TestCase):
             ).status_code,
             404,
         )
+
+    def test_general_purchase_without_transmission_consent_is_refused(self):
+        """RGPD : un lead « générale » sans autorisation de transmission
+        n'est pas commercialisable — aucun PaymentIntent n'est créé."""
+        lead_id = self.create_lead(consent=False)
+        with patch.object(agent.stripe, "api_key", "sk_test_local"), patch.object(
+            agent.stripe.PaymentIntent,
+            "create",
+        ) as create_intent:
+            response = self.client.post(
+                "/api/create-payment-intent",
+                json=self.payment_payload(lead_id),
+                headers=self.headers(self.artisan_id),
+            )
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("commercialisable", response.get_json()["error"])
+        create_intent.assert_not_called()
+        with agent.app.app_context():
+            lead = db.session.get(Lead, lead_id)
+            self.assertEqual(lead.statut, "disponible")
+            self.assertIsNone(lead.artisan_id)
+
+    def test_purchased_lead_without_consent_never_exposes_contact(self):
+        """RGPD : même attribué/acheté (lead historique ou anomalie), un lead
+        sans autorisation de transmission ne révèle jamais nom/téléphone
+        à l'acheteur — et chaque refus d'accès est journalisé."""
+        lead_id = self.create_lead(consent=False)
+        with agent.app.app_context():
+            lead = db.session.get(Lead, lead_id)
+            lead.statut = "acheté"
+            lead.artisan_id = self.artisan_id
+            lead.stripe_payment_id = "pi_historical_no_consent"
+            db.session.commit()
+
+        owned = self.client.get(
+            "/api/artisan/leads",
+            headers=self.headers(self.artisan_id),
+        ).get_json()
+        self.assertEqual(owned["purchased"], [])
+        self.assertNotIn("client_telephone", json.dumps(owned))
+        self.assertNotIn("client_nom", json.dumps(owned["purchased"]))
+
+        with agent.app.app_context():
+            refusals = LeadAccessLog.query.filter_by(
+                lead_id=lead_id, refuse=True
+            ).all()
+            self.assertTrue(refusals)
+            self.assertIn(
+                "consentement_transmission_absent",
+                {r.motif for r in refusals},
+            )
 
     def test_already_purchased_lead_cannot_start_another_payment(self):
         lead_id = self.create_lead()

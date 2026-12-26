@@ -22,6 +22,7 @@ from database import (
     Notification,
     db,
 )
+from entitlements import Entitlement, SubscriptionEvent
 
 
 class DashboardStatsTests(unittest.TestCase):
@@ -43,6 +44,8 @@ class DashboardStatsTests(unittest.TestCase):
             Notification.query.delete()
             Avis.query.delete()
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
         self.client = agent.app.test_client()

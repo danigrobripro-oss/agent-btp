@@ -16,6 +16,7 @@ os.environ["IS_TEST_MODE"] = "true"
 
 import agent
 from database import Artisan, Lead, LeadPaymentAttempt, db
+from entitlements import Entitlement, SubscriptionEvent
 
 ADMIN_HEADERS = {"X-Admin-Secret": "test-admin-secret"}
 
@@ -39,6 +40,8 @@ class MarketplaceMetricsTests(unittest.TestCase):
         with agent.app.app_context():
             LeadPaymentAttempt.query.delete()
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
         self.client = agent.app.test_client()
