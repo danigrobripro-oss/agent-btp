@@ -21,6 +21,7 @@ os.environ["STRIPE_SECRET_KEY"] = ""
 
 import agent
 from database import Artisan, Lead, LeadPaymentAttempt, db
+from entitlements import Entitlement, SubscriptionEvent
 from lead_pricing import (
     LEAD_CATEGORIES,
     classify_and_price_lead,
@@ -204,6 +205,8 @@ class LeadPricingIntegrationTests(unittest.TestCase):
         with agent.app.app_context():
             LeadPaymentAttempt.query.delete()
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
             self.artisan = Artisan(
@@ -237,6 +240,9 @@ class LeadPricingIntegrationTests(unittest.TestCase):
                 "statut": "disponible",
                 "latitude": 48.8566,
                 "longitude": 2.3522,
+                # Lead autorisé : les tests de paiement vérifient le parcours
+                # commercial complet (réservation, paiement, tarification).
+                "consentement_coordonnees": True,
             }
             payload.update(kwargs)
             lead = Lead(**payload)

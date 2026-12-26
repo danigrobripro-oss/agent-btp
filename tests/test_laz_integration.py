@@ -63,10 +63,8 @@ except Exception as e:
 print("\n=== Test 4: Fonctions du connecteur ===")
 functions_to_check = [
     "get_laz_capabilities",
-    "request_laz_authorization",
     "exchange_laz_code",
-    "get_delegated_token",
-    "clear_token_cache",
+    "get_delegated_token_from_code",
     "laz_list_projects",
     "laz_get_project",
     "laz_get_profitability",
@@ -89,9 +87,12 @@ for func_name in functions_to_check:
         print(f"  MANQUANT: {func_name}")
         sys.exit(1)
 
-print("\n=== Test 5: Cache de tokens ===")
-laz_connector.clear_token_cache()
-print(f"  OK: Cache vidé, taille = {len(laz_connector._token_cache)}")
+print("\n=== Test 5: Pas de cache de jetons (lot D) ===")
+# Le cache jwt-keyé a été supprimé : le seul flow actif est l'échange de code
+# à usage unique (get_delegated_token_from_code), sans mise en cache.
+assert not hasattr(laz_connector, "_token_cache")
+assert not hasattr(laz_connector, "clear_token_cache")
+print("  OK: aucun cache de jetons dans le connecteur")
 
 print("\n=== Tous les tests de syntaxe et imports sont passés ===")
 print("\nPour des tests HTTP réels, lancez :")

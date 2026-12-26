@@ -48,6 +48,7 @@ from database import (
     db,
     migrate_notification_idempotency_column,
 )
+from entitlements import Entitlement, SubscriptionEvent
 
 
 class Lot5NotificationTests(unittest.TestCase):
@@ -76,6 +77,8 @@ class Lot5NotificationTests(unittest.TestCase):
             db.session.execute(text("DELETE FROM notifications"))
             LeadPaymentAttempt.query.delete()
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
         self.artisan1 = self.create_artisan("artisan1@test.com", "0600000001")
@@ -87,6 +90,8 @@ class Lot5NotificationTests(unittest.TestCase):
             db.session.execute(text("DELETE FROM notifications"))
             LeadPaymentAttempt.query.delete()
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
 
@@ -762,8 +767,13 @@ class Lot5NotificationTests(unittest.TestCase):
         lead = self.create_lead()
         with agent.app.app_context():
             artisan = db.session.get(Artisan, self.artisan1.id)
-            artisan.plan = "pro"
-            artisan.subscription_active = True
+            # Droit Pro actif dans le registre central (source de verite).
+            db.session.add(Entitlement(
+                artisan_id=artisan.id,
+                right="pro",
+                status="active",
+                plan_source="pro_independant",
+            ))
             artisan.notif_whatsapp = False
             artisan.notif_sms = False
             current = db.session.get(Lead, lead.id)
@@ -931,6 +941,8 @@ class Lot5NotificationAPITests(unittest.TestCase):
         with agent.app.app_context():
             db.session.execute(text("DELETE FROM notifications"))
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
         self.artisan = self.create_artisan()
@@ -939,6 +951,8 @@ class Lot5NotificationAPITests(unittest.TestCase):
         with agent.app.app_context():
             db.session.execute(text("DELETE FROM notifications"))
             Lead.query.delete()
+            Entitlement.query.delete()
+            SubscriptionEvent.query.delete()
             Artisan.query.delete()
             db.session.commit()
 

@@ -63,6 +63,7 @@ class SchedulerConfigTests(unittest.TestCase):
             job_ids = {job.id for job in agent.scheduler.get_jobs()}
             self.assertIn("relance_job", job_ids)
             self.assertIn("roi_monthly_job", job_ids)
+            self.assertIn("marketplace_sync_retry", job_ids)
         finally:
             agent.stop_scheduler()
         self.assertFalse(agent.scheduler.running)
@@ -75,7 +76,7 @@ class SchedulerConfigTests(unittest.TestCase):
             agent.start_scheduler()
             jobs = agent.scheduler.get_jobs()
             ids = sorted(job.id for job in jobs)
-            self.assertEqual(ids, ["relance_job", "roi_monthly_job"])
+            self.assertEqual(ids, ["marketplace_sync_retry", "relance_job", "roi_monthly_job"])
         finally:
             agent.stop_scheduler()
 
@@ -231,6 +232,10 @@ class SchedulerConfigTests(unittest.TestCase):
                 "RATELIMIT_STORAGE_URI": "memory://",
                 "DATABASE_URL": "sqlite://",
                 "IS_TEST_MODE": "true",
+                # Exigence de config production : le connecteur Laz doit
+                # utiliser HTTPS (sinon l'import agent échoue sur ce point
+                # avant d'atteindre la validation du rate limit).
+                "LAZ_API_URL": "https://laz.example.com",
             }
         )
         proc = subprocess.run(
