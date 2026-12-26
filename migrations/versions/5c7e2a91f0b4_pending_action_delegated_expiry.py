@@ -24,6 +24,25 @@ branch_labels = None
 depends_on = None
 
 
+def _table_exists(table_name: str) -> bool:
+    return table_name in sa.inspect(op.get_bind()).get_table_names()
+
+
+def _create_index_if_missing(
+    index_name: str,
+    table_name: str,
+    columns: list[str],
+) -> None:
+    if not _table_exists(table_name):
+        return
+    existing = {
+        item["name"]
+        for item in sa.inspect(op.get_bind()).get_indexes(table_name)
+    }
+    if index_name not in existing:
+        op.create_index(index_name, table_name, columns, unique=False)
+
+
 def _create_pending_actions_table() -> None:
     op.create_table(
         "pro_pending_actions",
@@ -48,32 +67,41 @@ def _create_pending_actions_table() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
     )
-    op.create_index(
-        "idx_pro_pending_action_artisan_status",
-        "pro_pending_actions",
-        ["artisan_id", "status"],
-        unique=False,
-    )
-    op.create_index(
-        "idx_pro_pending_action_expires",
-        "pro_pending_actions",
-        ["expires_at"],
-        unique=False,
-    )
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    if "pro_pending_actions" in sa.inspect(bind).get_table_names():
-        op.add_column(
-            "pro_pending_actions",
-            sa.Column("delegated_expires_at", sa.DateTime(), nullable=True),
-        )
-    else:
+    if not _table_exists("pro_pending_actions"):
         _create_pending_actions_table()
+    else:
+        columns = {
+            item["name"]
+            for item in sa.inspect(op.get_bind()).get_columns(
+                "pro_pending_actions"
+            )
+        }
+        if "delegated_expires_at" not in columns:
+            op.add_column(
+                "pro_pending_actions",
+                sa.Column("delegated_expires_at", sa.DateTime(), nullable=True),
+            )
+    _create_index_if_missing(
+        "idx_pro_pending_action_artisan_status",
+        "pro_pending_actions",
+        ["artisan_id", "status"],
+    )
+    _create_index_if_missing(
+        "idx_pro_pending_action_expires",
+        "pro_pending_actions",
+        ["expires_at"],
+    )
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    if "pro_pending_actions" in sa.inspect(bind).get_table_names():
+    if not _table_exists("pro_pending_actions"):
+        return
+    columns = {
+        item["name"]
+        for item in sa.inspect(op.get_bind()).get_columns("pro_pending_actions")
+    }
+    if "delegated_expires_at" in columns:
         op.drop_column("pro_pending_actions", "delegated_expires_at")

@@ -23,6 +23,9 @@ files_to_check = [
 ]
 
 for f in files_to_check:
+    if not os.path.exists(f):
+        print(f"  SKIP: {f} (fichier Laz externe absent)")
+        continue
     try:
         py_compile.compile(f, doraise=True)
         print(f"  OK: {os.path.basename(f)}")

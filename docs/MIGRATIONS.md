@@ -6,13 +6,9 @@ Install the requirements and set `DATABASE_URL`, then run `python -m alembic upg
 
 ## Existing database
 
-Back up the database first. Against the existing database, run `python -m alembic check` and review its result. Only if the current schema matches the application's models (including the existing additive columns) should the baseline be recorded without re-creating tables:
+Back up the database first, then run `python -m alembic upgrade head` before starting Gunicorn. The additive Pro/Laz migrations check whether runtime-created tables, columns, and indexes already exist before creating them, so an existing schema can be upgraded without deleting rows.
 
-```powershell
-python -m alembic stamp head
-```
-
-Then use `python -m alembic upgrade head` for later versioned changes. If `alembic check` reports differences, do not stamp; prepare a forward migration for those differences and verify it against a database copy first. `stamp` records a revision but does not validate or change the schema. The current startup initializer remains in place for compatibility with the deployed schema and continues to add missing legacy columns without deleting rows. Do not run `stamp` against a new, empty database.
+Do not use `alembic stamp head` to make a divergent schema appear up to date. `stamp` records a revision but does not validate or change the schema. If `alembic check` reports differences, prepare a forward migration for those differences and verify it against a database copy first. The current startup initializer remains in place for compatibility with the deployed schema and continues to add missing legacy columns without deleting rows. Do not run `stamp` against a new, empty database.
 
 ## Multi-instance services
 

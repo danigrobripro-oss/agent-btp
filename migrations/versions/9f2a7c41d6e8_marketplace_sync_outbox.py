@@ -14,8 +14,7 @@ depends_on = None
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    if "pro_marketplace_sync_jobs" not in sa.inspect(bind).get_table_names():
+    if "pro_marketplace_sync_jobs" not in sa.inspect(op.get_bind()).get_table_names():
         op.create_table(
             "pro_marketplace_sync_jobs",
             sa.Column("id", sa.Integer(), primary_key=True),
@@ -30,16 +29,34 @@ def upgrade() -> None:
             sa.Column("updated_at", sa.DateTime(), nullable=False),
             sa.UniqueConstraint("lead_id", "laz_company_id", name="uq_marketplace_sync_lead_company"),
         )
-        op.create_index(
-            "idx_marketplace_sync_status_next",
-            "pro_marketplace_sync_jobs",
-            ["status", "next_attempt_at"],
-            unique=False,
-        )
+    if "pro_marketplace_sync_jobs" in sa.inspect(op.get_bind()).get_table_names():
+        existing = {
+            item["name"]
+            for item in sa.inspect(op.get_bind()).get_indexes(
+                "pro_marketplace_sync_jobs"
+            )
+        }
+        if "idx_marketplace_sync_status_next" not in existing:
+            op.create_index(
+                "idx_marketplace_sync_status_next",
+                "pro_marketplace_sync_jobs",
+                ["status", "next_attempt_at"],
+                unique=False,
+            )
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    if "pro_marketplace_sync_jobs" in sa.inspect(bind).get_table_names():
-        op.drop_index("idx_marketplace_sync_status_next", table_name="pro_marketplace_sync_jobs")
-        op.drop_table("pro_marketplace_sync_jobs")
+    if "pro_marketplace_sync_jobs" not in sa.inspect(op.get_bind()).get_table_names():
+        return
+    existing = {
+        item["name"]
+        for item in sa.inspect(op.get_bind()).get_indexes(
+            "pro_marketplace_sync_jobs"
+        )
+    }
+    if "idx_marketplace_sync_status_next" in existing:
+        op.drop_index(
+            "idx_marketplace_sync_status_next",
+            table_name="pro_marketplace_sync_jobs",
+        )
+    op.drop_table("pro_marketplace_sync_jobs")
