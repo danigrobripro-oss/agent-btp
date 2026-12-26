@@ -57,6 +57,7 @@ from ai_models import AIUsageEvent
 from ai_services import AIUnavailable, run_json, run_text, set_usage_sink
 from ai_providers import provider_configurations, selected_provider_names
 from pro_routes import register_pro_routes
+from audience_routes import register_audience_routes
 from pro_models import ProSubscription, LazConnection, MarketplaceSyncJob
 from laz_connector import (
     LazConnectorError,
@@ -821,6 +822,8 @@ register_entitlement_routes(
         limit, key_func=_user_rate_limit_key
     ),
 )
+
+register_audience_routes(app, limiter)
 
 
 def lead_contact_access_refusal_reason(artisan, lead):
