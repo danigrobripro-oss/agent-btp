@@ -72,3 +72,17 @@ def test_redis_dependency_is_declared_and_compatible_with_limits():
     except PackageNotFoundError:
         pytest.skip("redis-py is not installed in this local interpreter")
     assert installed_redis in redis_requirement.specifier
+
+def test_render_blueprint_provisions_shared_redis_and_wires_it():
+    """Le Blueprint doit provisionner le Redis partage et filer RATELIMIT_STORAGE_URI,
+    sinon validate_rate_limit_storage_uri fait echouer le demarrage en production
+    (fail-closed) et Render n'ouvre aucun port HTTP."""
+    render_yaml = (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
+
+    assert re.search(r"(?m)^\s*-\s*type:\s*keyvalue\s*$", render_yaml)
+    assert re.search(r"(?m)^\s*name:\s*agent-btp-ratelimit-cache\s*$", render_yaml)
+    assert re.search(r"(?m)^\s*-\s*key:\s*RATELIMIT_STORAGE_URI\s*$", render_yaml)
+    assert re.search(
+        r"(?s)key:\s*RATELIMIT_STORAGE_URI.*?fromService:",
+        render_yaml,
+    )
