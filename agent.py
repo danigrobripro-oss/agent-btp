@@ -508,7 +508,8 @@ def _ensure_db_ready():
 # JWT
 # ============================================================
 # Jeton agent-btp : HS256 avec SON PROPRE secret (jamais partagé avec Laz).
-# Les claims iss/aud sont obligatoires à l'émission ET à la validation.
+# Les nouveaux jetons portent iss/aud ; les anciens jetons sans ces claims
+# restent acceptés après validation de la signature et de l'expiration.
 JWT_ISSUER = os.environ.get("JWT_ISSUER", "agent-btp")
 JWT_AUDIENCE = os.environ.get("JWT_AUDIENCE", "batiswift-ecosystem")
 JWT_EXPIRATION_HOURS = int(os.environ.get("JWT_EXPIRATION_HOURS", "168"))
@@ -540,19 +541,39 @@ def create_token(artisan_id):
 
 
 def decode_agent_token(token):
-    """Décode un jeton agent-btp en imposant signature HS256, iss et aud.
+    """Valide un jeton interne HS256, avec compatibilite des anciens jetons.
 
-    Lève jwt.InvalidTokenError (dont InvalidIssuerError /
-    InvalidAudienceError) si le jeton est invalide, expiré, émis par un
-    autre service (iss) ou destiné à une autre audience (aud).
+    Les nouveaux jetons doivent porter les claims ``iss`` et ``aud`` attendus.
+    Les jetons historiques sans ces claims mais avec une expiration valide
+    restent acceptes. Un claim present mais incorrect, ou une expiration
+    absente, est toujours refuse.
     """
-    return jwt.decode(
-        token,
-        JWT_SECRET,
-        algorithms=["HS256"],
-        issuer=JWT_ISSUER,
-        audience=JWT_AUDIENCE,
-    )
+    try:
+        return jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=["HS256"],
+            issuer=JWT_ISSUER,
+            audience=JWT_AUDIENCE,
+        )
+    except (
+        jwt.MissingRequiredClaimError,
+        jwt.InvalidIssuerError,
+        jwt.InvalidAudienceError,
+    ) as strict_error:
+        payload = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=["HS256"],
+            options={"verify_iss": False, "verify_aud": False},
+        )
+        if (
+            payload.get("iss") is not None
+            or payload.get("aud") is not None
+            or payload.get("exp") is None
+        ):
+            raise strict_error
+        return payload
 
 
 def get_auth0_validator() -> Auth0TokenValidator:
@@ -579,8 +600,8 @@ def require_auth(f):
         if not token:
             return jsonify({"error": "Token manquant."}), 401
 
-        # 1. JWT interne Agent BTP (HS256, iss/aud propres) — comportement
-        #    historique inchangé, messages d'erreur conservés.
+        # 1. JWT interne Agent BTP (HS256), nouveaux et anciens jetons.
+        #    Les messages d'erreur historiques sont conserves.
         payload = None
         internal_error = ("Token invalide.", 401)
         try:

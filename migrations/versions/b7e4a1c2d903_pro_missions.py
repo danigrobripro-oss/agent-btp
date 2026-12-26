@@ -11,14 +11,14 @@ db.create_all(). Cette migration est défensive : elle crée la table si elle
 est absente (base fraîche migrée de zéro), sinon elle ne fait rien.
 
 Revision ID: b7e4a1c2d903
-Revises: 9f2a7c41d6e8
+Revises: 9f2a7c41d6e8, c4d5e6f7a8b9
 """
 from alembic import op
 import sqlalchemy as sa
 
 
 revision = "b7e4a1c2d903"
-down_revision = "9f2a7c41d6e8"
+down_revision = ("9f2a7c41d6e8", "c4d5e6f7a8b9")
 branch_labels = None
 depends_on = None
 

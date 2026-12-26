@@ -14,14 +14,14 @@ La migration tolère les bases où les colonnes ont déjà été ajoutées par l
 synchronisation additive au démarrage (init_db de database.py).
 
 Revision ID: 8f3a2b1c9d04
-Revises: 6d8e3f2a1b05
+Revises: 3a9d8e6c1f42
 """
 from alembic import op
 import sqlalchemy as sa
 
 
 revision = "8f3a2b1c9d04"
-down_revision = "6d8e3f2a1b05"
+down_revision = "3a9d8e6c1f42"
 branch_labels = None
 depends_on = None
 
