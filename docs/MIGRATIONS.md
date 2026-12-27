@@ -16,16 +16,15 @@ Run migrations once as a release step before starting or scaling application ins
 
 ## Production rate-limit storage on Render
 
-`render.yaml` declares a shared Render Key Value service (`agent-btp-ratelimit-cache`) and wires `RATELIMIT_STORAGE_URI` automatically via `fromService` (do not duplicate `RATELIMIT_STORAGE_URI` with `sync: false`). For an existing service created without that Blueprint link, configure `RATELIMIT_STORAGE_URI` manually as follows:
+`render.yaml` declares the shared Render Key Value service `agent-btp-ratelimit-cache` and wires `RATELIMIT_STORAGE_URI` automatically through `fromService` and its `connectionString`. Applying this Blueprint provisions the Key Value service and links its connection string to Agent BTP; do not duplicate `RATELIMIT_STORAGE_URI` with `sync: false`.
 
-When infrastructure approval is given:
+For an existing Render service that has not yet applied this Blueprint, verify the service and its connection manually before making any configuration change:
 
-1. Create a Render Key Value service manually in the same workspace and region as Agent BTP.
-2. From its **Connect** panel, copy the internal connection URL. Render internal URLs use `redis://` or `rediss://`; internal authentication is optional and, when enabled, the authenticated URL must be used.
-3. Set the Agent BTP service variable `RATELIMIT_STORAGE_URI` to that internal URL in the Render dashboard. Do not put the URL in `.env`, source code, or `render.yaml`. Use the exact same Redis backend for every Agent BTP instance and worker.
-4. Confirm the application can reach that backend and that rate-limit state is shared across workers before increasing the worker count. A syntactically valid remote hostname does not prove that the backend is shared.
+1. In the Render dashboard, confirm that `agent-btp-ratelimit-cache` exists as a Key Value service in the same workspace and region as Agent BTP. If it is absent, apply the Blueprint through the approved infrastructure process rather than creating an untracked replacement.
+2. Confirm that the Agent BTP service receives `RATELIMIT_STORAGE_URI` from that service through `fromService`. If the Blueprint has not been applied, use the Key Value service's **Connect** panel to copy its internal connection URL. Render internal URLs use `redis://` or `rediss://`; internal authentication is optional and, when enabled, the authenticated URL must be used. After infrastructure approval, set the Agent BTP service variable `RATELIMIT_STORAGE_URI` to that internal URL. Do not put the URL in `.env`, source code, or `render.yaml`. Use the exact same Redis backend for every Agent BTP instance and worker.
+3. Confirm that the application can reach that backend and that rate-limit state is shared across workers before increasing the worker count. A syntactically valid remote hostname does not prove that the backend is shared.
 
-Production accepts only a well-formed `redis://` or `rediss://` URL with a non-loopback host. This syntax check cannot prove the Redis service is shared. The limiter has no in-memory fallback and does not swallow storage errors; a Redis outage must fail requests rather than silently continue without rate limiting. This repository change does not provision Redis, set the Render variable, or verify a live Redis connection. The current Gunicorn command remains at one worker. Scheduled jobs use PostgreSQL advisory locks, which coordinate job attempts across workers when the scheduler is enabled.
+Production accepts only a well-formed `redis://` or `rediss://` URL with a non-loopback host. This syntax check cannot prove the Redis service is shared. The limiter has no in-memory fallback and does not swallow storage errors; a Redis outage must fail requests rather than silently continue without rate limiting. Applying the Blueprint provisions and links the Key Value service, but does not verify a live Redis connection. The current Gunicorn command remains at one worker. Scheduled jobs use PostgreSQL advisory locks, which coordinate job attempts across workers when the scheduler is enabled.
 
 ## Laz API configuration (`LAZ_API_URL`)
 
