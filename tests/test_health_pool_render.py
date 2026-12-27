@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -38,6 +39,14 @@ _StrictUniqueKeyLoader.add_constructor(
 
 
 class HealthReadyPoolAndRenderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        deadline = time.time() + 30
+        while not agent._db_init_done and time.time() < deadline:
+            time.sleep(0.05)
+        if not agent._db_init_done:
+            raise RuntimeError("The isolated SQLite test database did not initialize.")
+
     def setUp(self):
         agent.app.config.update(TESTING=True, RATELIMIT_ENABLED=False)
         self.client = agent.app.test_client()
