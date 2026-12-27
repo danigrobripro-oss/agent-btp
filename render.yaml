@@ -13,7 +13,7 @@ services:
     env: python
     buildCommand: pip install -r requirements.txt
     # Production requires RATELIMIT_STORAGE_URI to point to a shared Redis service.
-    # This Blueprint does not provision Key Value or populate that connection URL.
+    # Provisioned below via agent-btp-ratelimit-cache and wired with fromService.
     # Les tâches planifiées sont coordonnées par verrous PostgreSQL.
     startCommand: gunicorn agent:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
     envVars:
@@ -92,8 +92,8 @@ services:
         value: FR
       - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: RATELIMIT_STORAGE_URI
-        sync: false
+      # URL HTTPS publique réelle du service BâtiSwift Laz à renseigner manuellement
+      # dans Render (jamais http://localhost:8000 en production).
       - key: LAZ_API_URL
         sync: false
       - key: LAZ_CLIENT_ID

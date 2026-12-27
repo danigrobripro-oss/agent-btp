@@ -16,7 +16,7 @@ Run migrations once as a release step before starting or scaling application ins
 
 ## Production rate-limit storage on Render
 
-No Key Value service is provisioned by this repository, and the current Render service variables must be configured manually. `render.yaml` declares `RATELIMIT_STORAGE_URI` as `sync: false`; it does not create Redis or supply a value.
+`render.yaml` declares a shared Render Key Value service (`agent-btp-ratelimit-cache`) and wires `RATELIMIT_STORAGE_URI` automatically via `fromService` (do not duplicate `RATELIMIT_STORAGE_URI` with `sync: false`). For an existing service created without that Blueprint link, configure `RATELIMIT_STORAGE_URI` manually as follows:
 
 When infrastructure approval is given:
 
@@ -26,3 +26,9 @@ When infrastructure approval is given:
 4. Confirm the application can reach that backend and that rate-limit state is shared across workers before increasing the worker count. A syntactically valid remote hostname does not prove that the backend is shared.
 
 Production accepts only a well-formed `redis://` or `rediss://` URL with a non-loopback host. This syntax check cannot prove the Redis service is shared. The limiter has no in-memory fallback and does not swallow storage errors; a Redis outage must fail requests rather than silently continue without rate limiting. This repository change does not provision Redis, set the Render variable, or verify a live Redis connection. The current Gunicorn command remains at one worker. Scheduled jobs use PostgreSQL advisory locks, which coordinate job attempts across workers when the scheduler is enabled.
+
+## Laz API configuration (`LAZ_API_URL`)
+
+In production (`FLASK_ENV=production`), `laz_connector.py` requires `LAZ_API_URL` to use `https://` and refuses to start with an HTTP or loopback URL such as `http://localhost:8000`.
+
+Set `LAZ_API_URL` manually in the Render dashboard (`sync: false` in `render.yaml`) to the real HTTPS URL of the deployed BâtiSwift-Laz API once available, along with `LAZ_CLIENT_ID`, `LAZ_CLIENT_SECRET`, and `PRO_TOKEN_ENC_KEY`.
