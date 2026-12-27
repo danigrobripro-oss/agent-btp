@@ -92,11 +92,24 @@ logger = logging.getLogger("batiswift")
 # ============================================================
 # APP CONFIG
 # ============================================================
+def _build_engine_options(database_url: str) -> dict:
+    """Return SQLAlchemy engine options appropriate for the target database."""
+    normalized = (database_url or "").strip().lower()
+    if normalized.startswith(("postgres://", "postgresql://", "postgresql+")):
+        return {
+            "pool_pre_ping": True,
+            "pool_recycle": 300,
+        }
+    return {}
+
+
 app = Flask(__name__)
 
+_configured_database_url = os.environ.get("DATABASE_URL", "sqlite:///batiswift.db")
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY", "batiswift-dev-secret-change-in-prod"),
-    SQLALCHEMY_DATABASE_URI=os.environ.get("DATABASE_URL", "sqlite:///batiswift.db"),
+    SQLALCHEMY_DATABASE_URI=_configured_database_url,
+    SQLALCHEMY_ENGINE_OPTIONS=_build_engine_options(_configured_database_url),
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
     DIRECT_REQUESTS_ENABLED=(
         os.environ.get("DIRECT_REQUESTS_ENABLED", "false").strip().lower()
@@ -500,6 +513,8 @@ def _ensure_db_ready():
     ou n'a pas encore fini, on init de manière synchrone ici.
     Au pire, la première requête est un peu plus lente.
     """
+    if request.path in ("/api/health", "/api/ready"):
+        return
     if not _db_init_done:
         _run_init_db()
 
@@ -1710,6 +1725,19 @@ def notify_artisans(lead):
 @app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok", "service": "BâtiSwift API", "version": "2.3.0"})
+
+
+@app.route("/api/ready", methods=["GET"])
+def readiness():
+    if not _db_init_done:
+        return jsonify({"status": "not_ready", "database": "initializing"}), 503
+    try:
+        with db.engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.warning("Readiness check failed: %s", exc)
+        return jsonify({"status": "not_ready", "database": "unavailable"}), 503
+    return jsonify({"status": "ready", "database": "ok"}), 200
 
 # ============================================================
 # AUTHENTIFICATION
@@ -3778,11 +3806,12 @@ def run_scheduled_job(job_name, slot, job):
     from database import SchedulerJobState
 
     with app.app_context():
-        connection = db.engine.connect()
+        connection = None
         lock_key = _scheduler_lock_key(job_name)
         local_lock = None
         locked = False
         try:
+            connection = db.engine.connect()
             if db.engine.dialect.name == "postgresql":
                 locked = bool(connection.execute(
                     text("SELECT pg_try_advisory_lock(:lock_key)"),
@@ -3812,22 +3841,49 @@ def run_scheduled_job(job_name, slot, job):
             db.session.commit()
             return True
         except Exception:
-            db.session.rollback()
+            try:
+                db.session.rollback()
+            except Exception:
+                logger.exception("Scheduled job %s rollback failed for slot %s", job_name, slot)
             logger.exception("Scheduled job %s failed for slot %s", job_name, slot)
             return False
         finally:
-            if db.engine.dialect.name == "postgresql" and locked:
+            if connection is not None:
+                if db.engine.dialect.name == "postgresql" and locked:
+                    try:
+                        connection.execute(
+                            text("SELECT pg_advisory_unlock(:lock_key)"),
+                            {"lock_key": lock_key},
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to release PostgreSQL advisory lock for job %s (slot %s)",
+                            job_name,
+                            slot,
+                            exc_info=True,
+                        )
+                        if hasattr(connection, "invalidate"):
+                            connection.invalidate()
                 try:
-                    connection.execute(
-                        text("SELECT pg_advisory_unlock(:lock_key)"),
-                        {"lock_key": lock_key},
-                    )
-                finally:
                     connection.close()
-            else:
-                connection.close()
-                if local_lock and locked:
-                    local_lock.release()
+                except Exception:
+                    logger.warning(
+                        "Failed to close database connection for job %s (slot %s)",
+                        job_name,
+                        slot,
+                        exc_info=True,
+                    )
+            if local_lock and locked:
+                local_lock.release()
+            try:
+                db.session.remove()
+            except Exception:
+                logger.warning(
+                    "Failed to remove database session after job %s (slot %s)",
+                    job_name,
+                    slot,
+                    exc_info=True,
+                )
 
 
 def _run_relance_slot():
@@ -6979,10 +7035,28 @@ def _run_scheduled_job_once(job_id, lock_key, func, engine_override=None):
             try:
                 return func()
             finally:
-                connection.execute(
-                    text("SELECT pg_advisory_unlock(:lock_key)"),
-                    {"lock_key": lock_key},
-                )
+                try:
+                    connection.execute(
+                        text("SELECT pg_advisory_unlock(:lock_key)"),
+                        {"lock_key": lock_key},
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to release PostgreSQL advisory lock for job %s",
+                        job_id,
+                        exc_info=True,
+                    )
+                    if hasattr(connection, "invalidate"):
+                        connection.invalidate()
+                finally:
+                    try:
+                        db.session.remove()
+                    except Exception:
+                        logger.warning(
+                            "Failed to remove database session after job %s",
+                            job_id,
+                            exc_info=True,
+                        )
 
 
 def start_scheduler():
