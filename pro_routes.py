@@ -22,7 +22,7 @@ from ai_models import (
     AIQuoteAnalysis,
     AIFollowUp,
 )
-from ai_services import AIUnavailable, check_quota, run_json, run_text
+from ai_services import AIUnavailable, PRO_AI_PROVIDER, check_quota, run_json, run_text
 from ai_utils import IMAGE_MIMES, MAX_DOC_BYTES, budget_summary, clean_filename
 from database import Artisan, ArtisanAISubscription, Lead, db
 from entitlements import (
@@ -72,7 +72,7 @@ from laz_connector import (
     revoke_laz_delegated_token,
     token_encryption_available,
 )
-from pro_laz_sync import laz_sync_modules_status, run_laz_module_sync
+from pro_laz_sync import laz_sync_modules_status, resolve_or_refresh_laz_connection, run_laz_module_sync
 
 logger = logging.getLogger("batiswift.pro")
 
@@ -1070,6 +1070,16 @@ def _upsert_laz_connection(artisan_id, delegated, sync_enabled=False):
         artisan_id=artisan_id,
         laz_company_id=delegated.company_id,
     ).first()
+    enc_refresh = (
+        encrypt_delegated_token(delegated.refresh_token)
+        if delegated.refresh_token and delegated.refresh_expires_at is not None
+        else None
+    )
+    refresh_exp_naive = (
+        delegated.refresh_expires_at.replace(tzinfo=None)
+        if enc_refresh is not None
+        else None
+    )
     if connection is None:
         connection = LazConnection(
             artisan_id=artisan_id,
@@ -1077,6 +1087,8 @@ def _upsert_laz_connection(artisan_id, delegated, sync_enabled=False):
             delegated_token=encrypt_delegated_token(delegated.access_token),
             delegated_scopes_json=json.dumps(delegated.scopes),
             expires_at=delegated.expires_at.replace(tzinfo=None),
+            refresh_token=enc_refresh,
+            refresh_expires_at=refresh_exp_naive,
             sync_enabled=sync_enabled,
         )
         db.session.add(connection)
@@ -1084,6 +1096,8 @@ def _upsert_laz_connection(artisan_id, delegated, sync_enabled=False):
         connection.delegated_token = encrypt_delegated_token(delegated.access_token)
         connection.delegated_scopes_json = json.dumps(delegated.scopes)
         connection.expires_at = delegated.expires_at.replace(tzinfo=None)
+        connection.refresh_token = enc_refresh
+        connection.refresh_expires_at = refresh_exp_naive
         connection.updated_at = _utcnow()
     _rebind_pending_actions(artisan_id, connection, delegated)
     db.session.commit()
@@ -2602,7 +2616,7 @@ def register_pro_routes(
                 + json.dumps(synthesis_results, ensure_ascii=False)
             )
             try:
-                synthesized = run_text(synthesis_prompt, provider="cloudflare")
+                synthesized = run_text(synthesis_prompt, provider=PRO_AI_PROVIDER)
             except AIUnavailable as exc:
                 return jsonify({"error": str(exc), "action": "unavailable"}), 503
             if not isinstance(synthesized, str) or not synthesized.strip():
@@ -2735,7 +2749,7 @@ def register_pro_routes(
         if not check_quota(request.artisan_id):
             return jsonify({"error": "Quota horaire des requêtes IA atteinte."}), 429
         try:
-            plan = run_json(prompt, provider="cloudflare")
+            plan = run_json(prompt, provider=PRO_AI_PROVIDER)
         except AIUnavailable as exc:
             return jsonify({"error": str(exc), "action": "unavailable"}), 503
 
@@ -2844,7 +2858,7 @@ def register_pro_routes(
                     + json.dumps(context, ensure_ascii=False)
                 )
                 try:
-                    synthesis = run_json(context_prompt, provider="cloudflare")
+                    synthesis = run_json(context_prompt, provider=PRO_AI_PROVIDER)
                 except AIUnavailable as exc:
                     return jsonify({"error": str(exc), "action": "unavailable"}), 503
                 if (
@@ -3002,7 +3016,7 @@ def register_pro_routes(
                     "Demande utilisateur : " + json.dumps(message.strip(), ensure_ascii=False)
                 )
                 try:
-                    synthesis = run_text(laz_prompt, provider="cloudflare")
+                    synthesis = run_text(laz_prompt, provider=PRO_AI_PROVIDER)
                     response["reply"] = synthesis.strip()[:2000] if synthesis else "Données Laz consultées."
                 except AIUnavailable:
                     response["reply"] = "Données Laz consultées mais analyse IA indisponible."
@@ -3193,9 +3207,8 @@ def register_pro_routes(
     def pro_laz_sync_modules():
         """Liste les modules Pro synchronisables depuis Laz (lecture seule).
 
-        Signale aussi les modules indisponibles — notamment « documents »,
-        pour lequel l'API Laz n'expose pas d'endpoint (seuls les scopes
-        documents:read/documents:write sont déclarés côté connecteur).
+        Inclut le module « documents » (lecture des métadonnées via
+        GET /api/v1/documents, scope documents:read, sans copie binaire).
         """
         return jsonify(laz_sync_modules_status(request.artisan_id))
 
@@ -3207,8 +3220,8 @@ def register_pro_routes(
         Query laz_company_id obligatoire si plusieurs entreprises sont connectées.
         Mapping centimes/unités : les montants Laz (unités EUR) sont
         convertis en centimes Pro (<champ>_cents), les quantités restent
-        en unités Laz. Le module « documents » est signalé indisponible
-        (501) : aucune API Laz documents n'existe à appeler.
+        en unités Laz. Le module « documents » retourne uniquement les
+        métadonnées de GET /api/v1/documents (aucun binaire copié).
         """
         laz_company_id = request.args.get("laz_company_id")
         result = run_laz_module_sync(
@@ -3272,28 +3285,9 @@ def register_pro_routes(
             logger.warning("Échange code Laz refusé artisan=%s: %s", request.artisan_id, exc)
             return jsonify({"error": f"Code d'autorisation Laz invalide ou expiré: {exc}"}), 400
 
-        expires_at_naive = delegated.expires_at.replace(tzinfo=None)
-        connection = LazConnection.query.filter_by(
-            artisan_id=request.artisan_id,
-            laz_company_id=delegated.company_id,
-        ).first()
-        if connection is None:
-            connection = LazConnection(
-                artisan_id=request.artisan_id,
-                laz_company_id=delegated.company_id,
-                delegated_token=encrypt_delegated_token(delegated.access_token),
-                delegated_scopes_json=json.dumps(delegated.scopes),
-                expires_at=expires_at_naive,
-                sync_enabled=False,
-            )
-            db.session.add(connection)
-        else:
-            connection.delegated_token = encrypt_delegated_token(delegated.access_token)
-            connection.delegated_scopes_json = json.dumps(delegated.scopes)
-            connection.expires_at = expires_at_naive
-            connection.updated_at = _utcnow()
-        _rebind_pending_actions(request.artisan_id, connection, delegated)
-        db.session.commit()
+        connection = _upsert_laz_connection(
+            request.artisan_id, delegated, sync_enabled=False
+        )
         return jsonify(connection.to_dict())
 
     @app.get("/api/artisan/laz-sync")
@@ -3470,13 +3464,28 @@ def register_pro_routes(
         # peut plus être exécutée — reconnexion Laz requise. Avant l'ajout de
         # delegated_expires_at (actions existantes), on laisse Laz répondre.
         if action.is_delegated_token_expired():
-            action.status = "expired"
-            action.error_message = "Jeton délégué Laz expiré : reconnexion Laz requise."
-            db.session.commit()
-            _sync_missions_for_pending_action(action)
-            return jsonify({
-                "error": "Jeton délégué Laz expiré : reconnexion Laz requise."
-            }), 410
+            conn = LazConnection.query.filter_by(
+                artisan_id=request.artisan_id,
+                laz_company_id=action.laz_company_id,
+            ).first()
+            refreshed = None
+            if conn is not None and conn.has_valid_refresh_token():
+                refreshed, _err = resolve_or_refresh_laz_connection(conn)
+            if refreshed is not None:
+                _rebind_pending_actions(request.artisan_id, conn, refreshed)
+                db.session.commit()
+                if action.status != "pending":
+                    return jsonify({
+                        "error": action.error_message or "Scope requis absent après renouvellement."
+                    }), 403
+            else:
+                action.status = "expired"
+                action.error_message = "Jeton délégué Laz expiré : reconnexion Laz requise."
+                db.session.commit()
+                _sync_missions_for_pending_action(action)
+                return jsonify({
+                    "error": "Jeton délégué Laz expiré : reconnexion Laz requise."
+                }), 410
 
         # Reconstruire le jeton délégué (déchiffrement du jeton stocké
         # chiffré au repos — jamais de jeton en clair en base).

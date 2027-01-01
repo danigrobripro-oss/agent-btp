@@ -13,8 +13,8 @@ Couvre :
   quantités inchangées) ;
 - les écritures Laz : JAMAIS via la synchro (lecture seule), uniquement via
   ProPendingAction + confirmation ;
-- le module « documents » SIGNALE comme indisponible (aucune API Laz
-  documents n'existe : aucune route /documents n'est appelée) ;
+- le module « documents » en LECTURE (métadonnées uniquement via
+  GET /api/v1/documents avec le scope documents:read, aucun binaire copié) ;
 - les erreurs de connexion (absente, expirée) et l'absence d'abonnement Pro.
 """
 
@@ -134,6 +134,20 @@ class _SyncLazState(_FakeLazState):
                 "name": "Client Martin",
                 "contact_type": "client",
                 "email": "martin@example.test",
+            }
+        ]),
+        "/api/v1/documents": ("documents:read", [
+            {
+                "id": "doc_1",
+                "name": "Plan-RDC.pdf",
+                "doc_type": "PDF",
+                "source": "upload",
+                "mime_type": "application/pdf",
+                "size_bytes": 102400,
+                "external_url": None,
+                "links": [{"entity_type": "project", "entity_id": "proj_1"}],
+                "created_at": "2026-01-10T09:00:00Z",
+                "updated_at": "2026-01-10T09:00:00Z",
             }
         ]),
     }
@@ -297,8 +311,8 @@ class ProLazSyncTests(unittest.TestCase):
 
     # -- liste des modules ----------------------------------------------------
 
-    def test_modules_list_signals_documents_unavailable(self):
-        """La liste signale documents comme indisponible (pas d'API Laz)."""
+    def test_modules_list_includes_documents_available(self):
+        """La liste expose documents comme disponible (GET /api/v1/documents)."""
         response = self.client.get(
             "/api/pro/v1/laz/modules", headers=self.headers()
         )
@@ -308,12 +322,9 @@ class ProLazSyncTests(unittest.TestCase):
         self.assertTrue(data["read_only"])
         modules = {m["key"]: m for m in data["modules"]}
         for key in ("devis", "chantier", "achats", "travaux_sup",
-                    "coordination", "dashboard"):
+                    "coordination", "dashboard", "documents"):
             self.assertIn(key, modules)
             self.assertTrue(modules[key]["available"])
-        documents = modules["documents"]
-        self.assertFalse(documents["available"])
-        self.assertIn("n'expose pas d'endpoint documents", documents["reason"])
 
     def test_modules_list_reflects_connection_scopes(self):
         """Les scopes accordés par la connexion Laz sont reflétés par read."""
@@ -483,19 +494,33 @@ class ProLazSyncTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.get_json()["error_code"], "UNKNOWN_MODULE")
 
-    # -- documents : API Laz absente, signalée (jamais simulée) -----------------
+    # -- documents : lecture des métadonnées via GET /api/v1/documents ----------
 
-    def test_sync_documents_is_signalled_not_simulated(self):
-        """documents -> 501 + message clair ; AUCUNE route /documents appelées."""
+    def test_sync_documents_reads_metadata_only(self):
+        """documents -> GET /api/v1/documents (métadonnées seules, aucune écriture)."""
         self.connect_laz(["documents:read"])
         response = self.sync("documents")
-        self.assertEqual(response.status_code, 501)
+        self.assertEqual(response.status_code, 200, response.get_json())
         payload = response.get_json()
-        self.assertEqual(payload["error_code"], "MODULE_NOT_AVAILABLE")
-        self.assertIn("n'expose pas d'endpoint documents", payload["error"])
-        # Preuve qu'aucune API Laz documents n'a été appelée.
-        self.assertEqual(self.laz.requests_to("GET", "/api/v1/documents"), [])
+        self.assertTrue(payload["ok"])
+        items = payload["data"]["documents"]["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "doc_1")
+        self.assertEqual(items[0]["name"], "Plan-RDC.pdf")
+        self.assertEqual(items[0]["size_bytes"], 102400)
+        self.assertNotIn("content", items[0])
+        self.assertEqual(len(self.laz.requests_to("GET", "/api/v1/documents")), 1)
         self.assertEqual(self.laz.requests_to("POST", "/api/v1/documents"), [])
+
+    def test_sync_documents_without_scope_warns(self):
+        """Sans documents:read, le module retourne un avertissement sans appeler Laz."""
+        self.connect_laz(["quotes:read"])
+        response = self.sync("documents")
+        self.assertEqual(response.status_code, 200, response.get_json())
+        payload = response.get_json()
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["warnings"])
+        self.assertEqual(self.laz.requests_to("GET", "/api/v1/documents"), [])
 
     # -- abonnement Pro requis --------------------------------------------------
 
@@ -546,10 +571,9 @@ class LazSyncMappingTests(unittest.TestCase):
         self.assertEqual(mapped, {"id": "q1", "total_ht": "10.00",
                                   "total_ht_cents": 1000})
 
-    def test_documents_module_is_declared_unavailable(self):
-        self.assertIn("documents", pro_laz_sync.LAZ_SYNC_UNAVAILABLE)
-        self.assertFalse(pro_laz_sync.LAZ_SYNC_UNAVAILABLE["documents"]["available"])
-        self.assertNotIn("documents", pro_laz_sync.LAZ_SYNC_MODULES)
+    def test_documents_module_is_declared_available(self):
+        self.assertIn("documents", pro_laz_sync.LAZ_SYNC_MODULES)
+        self.assertNotIn("documents", pro_laz_sync.LAZ_SYNC_UNAVAILABLE)
 
 
 if __name__ == "__main__":

@@ -13,10 +13,8 @@ Carte des modules :
 - travaux supplémentaires     -> quotes (devis Laz)
 - coordination               -> tasks, contacts
 - dashboard / profitability  -> dashboard/summary + projects/<id>/profitability
-- documents                  -> PAS D'API Laz documents : le module est
-  SIGNALÉ comme indisponible. Aucune route /documents n'est appelée — seuls
-  les scopes documents:read/documents:write sont déclarés dans laz_connector,
-  sans endpoint correspondant dans le contrat Laz connu.
+- documents                  -> métadonnées uniquement (scope documents:read,
+  GET /api/v1/documents, aucun fichier binaire copié côté Pro).
 
 Mapping centimes/unités : Laz transporte les montants en unités EUR
 (ex. "125.50") ; Pro stocke des centimes (int). Chaque champ monétaire
@@ -26,23 +24,28 @@ conserve sa valeur d'origine (unité Laz) et reçoit un variant
 
 from __future__ import annotations
 
+import json
 import logging
-from datetime import timezone
+from datetime import datetime, timezone
 
 from ai_utils import to_cents
+from database import db
 from laz_connector import (
     LazConnectorError,
     LazDelegatedToken,
     decrypt_delegated_token,
+    encrypt_delegated_token,
     laz_get_dashboard_summary,
     laz_get_profitability,
     laz_list_contacts,
+    laz_list_documents,
     laz_list_expenses,
     laz_list_invoices,
     laz_list_projects,
     laz_list_purchases,
     laz_list_quotes,
     laz_list_tasks,
+    refresh_laz_token,
 )
 from pro_models import LazConnection
 
@@ -161,6 +164,14 @@ def _map_contact(item):
     ))
 
 
+def _map_document(item):
+    """Métadonnées documentaires Laz (aucun binaire copié côté Pro)."""
+    return normalize_laz_item(item, (
+        "id", "name", "doc_type", "source", "mime_type", "size_bytes",
+        "external_url", "links", "created_at", "updated_at",
+    ))
+
+
 def _map_passthrough(item):
     """Dashboard / rentabilité : tous les champs scalaires, montants en cents."""
     return normalize_laz_item(item)
@@ -174,6 +185,7 @@ _MAPPERS = {
     "expense": _map_expense,
     "task": _map_task,
     "contact": _map_contact,
+    "document": _map_document,
     "dashboard": _map_passthrough,
     "profitability": _map_passthrough,
 }
@@ -230,27 +242,16 @@ LAZ_SYNC_MODULES = {
             "max_projects": 5,
         },
     },
-}
-
-# Module Pro « documents » : l'API Laz n'expose PAS d'endpoint documents
-# (aucune fonction laz_list_documents dans le connecteur, aucune route
-# /documents dans le contrat Laz connu — seuls les scopes
-# documents:read/documents:write sont déclarés). La synchronisation est
-# SIGNALÉE comme indisponible, jamais simulée.
-DOCUMENTS_SYNC_REASON = (
-    "L'API Laz n'expose pas d'endpoint documents : seuls les scopes "
-    "documents:read/documents:write sont déclarés côté connecteur, sans "
-    "route Laz correspondante. La synchronisation des documents Pro "
-    "depuis Laz est indisponible."
-)
-
-LAZ_SYNC_UNAVAILABLE = {
     "documents": {
         "label": "Documents professionnels",
-        "available": False,
-        "reason": DOCUMENTS_SYNC_REASON,
+        "reads": (
+            ("documents", "documents:read", laz_list_documents, "document"),
+        ),
     },
 }
+
+# Conservé vide pour compatibilité d'import : /api/v1/documents existe côté Laz.
+LAZ_SYNC_UNAVAILABLE = {}
 
 _CONNECTION_ERROR_MESSAGES = {
     "NO_CONNECTION": (
@@ -273,6 +274,72 @@ _CONNECTION_ERROR_MESSAGES = {
 # Connexion Laz persistante (LazConnection) -> jeton délégué
 # ---------------------------------------------------------------------------
 
+def resolve_or_refresh_laz_connection(connection):
+    """Retourne un LazDelegatedToken valide pour ``connection``, en rafraîchissant si besoin.
+
+    Ne prolonge JAMAIS localement un jeton : si le jeton d'accès est expiré,
+    appelle l'endpoint Laz /token (grant_type=refresh_token). En cas de refus,
+    retourne (None, "TOKEN_EXPIRED") (échec fermé).
+    """
+    if not connection.is_token_expired():
+        try:
+            access_token = decrypt_delegated_token(connection.delegated_token)
+        except LazConnectorError:
+            logger.error(
+                "Jeton Laz illisible artisan=%s : reconnexion requise.",
+                connection.artisan_id,
+            )
+            return None, "TOKEN_UNREADABLE"
+        return LazDelegatedToken(
+            access_token=access_token,
+            company_id=connection.laz_company_id,
+            user_id="",
+            scopes=connection.scopes(),
+            expires_at=connection.expires_at.replace(tzinfo=timezone.utc),
+        ), None
+
+    if not connection.has_valid_refresh_token():
+        return None, "TOKEN_EXPIRED"
+
+    try:
+        raw_refresh = decrypt_delegated_token(connection.refresh_token)
+    except LazConnectorError:
+        logger.error(
+            "Refresh token Laz illisible artisan=%s : reconnexion requise.",
+            connection.artisan_id,
+        )
+        return None, "TOKEN_UNREADABLE"
+
+    try:
+        refreshed = refresh_laz_token(raw_refresh, connection.laz_company_id)
+    except LazConnectorError as exc:
+        logger.warning(
+            "Rafraîchissement jeton Laz refusé artisan=%s company=%s: %s",
+            connection.artisan_id,
+            connection.laz_company_id,
+            exc,
+        )
+        if exc.code == "EXPIRED_TOKEN":
+            connection.refresh_token = None
+            connection.refresh_expires_at = None
+            connection.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.session.commit()
+        return None, "TOKEN_EXPIRED"
+
+    connection.delegated_token = encrypt_delegated_token(refreshed.access_token)
+    connection.delegated_scopes_json = json.dumps(refreshed.scopes)
+    connection.expires_at = refreshed.expires_at.replace(tzinfo=timezone.utc).replace(tzinfo=None)
+    if refreshed.refresh_token and refreshed.refresh_expires_at is not None:
+        connection.refresh_token = encrypt_delegated_token(refreshed.refresh_token)
+        connection.refresh_expires_at = refreshed.refresh_expires_at.replace(tzinfo=timezone.utc).replace(tzinfo=None)
+    else:
+        connection.refresh_token = None
+        connection.refresh_expires_at = None
+    connection.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.session.commit()
+    return refreshed, None
+
+
 def _load_delegated_connection(artisan_id, laz_company_id=None):
     """Charge une LazConnection et reconstruit son jeton délégué.
 
@@ -290,23 +357,9 @@ def _load_delegated_connection(artisan_id, laz_company_id=None):
     if len(connections) > 1 and not has_company_filter:
         return None, None, "COMPANY_REQUIRED"
     connection = connections[0]
-    if connection.is_token_expired():
-        return connection, None, "TOKEN_EXPIRED"
-    try:
-        access_token = decrypt_delegated_token(connection.delegated_token)
-    except LazConnectorError:
-        logger.error(
-            "Jeton Laz illisible artisan=%s : reconnexion requise.",
-            artisan_id,
-        )
-        return connection, None, "TOKEN_UNREADABLE"
-    delegated = LazDelegatedToken(
-        access_token=access_token,
-        company_id=connection.laz_company_id,
-        user_id="",
-        scopes=connection.scopes(),
-        expires_at=connection.expires_at.replace(tzinfo=timezone.utc),
-    )
+    delegated, error_code = resolve_or_refresh_laz_connection(connection)
+    if error_code is not None:
+        return connection, None, error_code
     return connection, delegated, None
 
 
@@ -330,8 +383,8 @@ def run_laz_module_sync(artisan_id, module_key, laz_company_id=None):
     Retourne toujours un dict structuré (jamais d'exception métier) :
     - ok=True  : data {read: {count, items}}, warnings (scopes absents,
       erreurs Laz partielles) ;
-    - ok=False : error {code, message} (module inconnu, documents non
-      disponible, connexion absente/expirée/illisible).
+    - ok=False : error {code, message} (module inconnu, module
+      indisponible, connexion absente/expirée/illisible).
 
     AUCUNE écriture Laz n'est effectuée (réservations : ProPendingAction).
     """
