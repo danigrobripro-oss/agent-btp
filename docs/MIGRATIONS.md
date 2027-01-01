@@ -14,6 +14,14 @@ Do not use `alembic stamp head` to make a divergent schema appear up to date. `s
 
 Run migrations once as a release step before starting or scaling application instances. Do not run the migration command from each Gunicorn worker.
 
+## Company registry, workspaces, and teams
+
+Revision `e2f4a6b8c0d2` adds the normalized company registry, source/audit records, personal or company workspaces, and subscription-team memberships/invitations. It follows `d1e2f3a4b5c6`; use the normal `alembic upgrade head` release procedure after reviewing the schema against a database copy. Do not use `stamp` or manually drop/recreate these tables.
+
+The authenticated API exposes provider metadata and search/verification at `/api/companies/providers`, `/api/companies/search`, and `/api/companies/verify`; company claims, workspace and team membership operations require the existing artisan identity. Team invitations use the configured email adapter. Team access and seat capacity are resolved server-side from the central entitlement registry; never treat browser-supplied company verification, plan, or seat counts as authoritative.
+
+The default public provider list enables only sources configured for public access. Commercial or credentialed providers remain disabled until their terms, licenses, and required credentials are confirmed. Provider catalog availability is not proof that a live provider request was tested.
+
 ## Production rate-limit storage on Render
 
 `render.yaml` declares the shared Render Key Value service `agent-btp-ratelimit-cache` and wires `RATELIMIT_STORAGE_URI` automatically through `fromService` and its `connectionString`. Applying this Blueprint provisions the Key Value service and links its connection string to Agent BTP; do not duplicate `RATELIMIT_STORAGE_URI` with `sync: false`.

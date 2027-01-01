@@ -840,6 +840,21 @@ register_entitlement_routes(
 )
 
 
+from company_ecosystem_routes import register_company_ecosystem_routes
+
+register_company_ecosystem_routes(
+    app,
+    require_artisan,
+    user_rate_limit=lambda limit: limiter.limit(
+        limit, key_func=_user_rate_limit_key
+    ),
+    invitation_email_sender=lambda to, subject, html: send_brevo_email(
+        to, subject, html
+    ),
+    frontend_url=FRONTEND_URL,
+)
+
+
 def lead_contact_access_refusal_reason(artisan, lead):
     """Retourne le motif de refus d'accès aux coordonnées, ou None si autorisé.
 
@@ -1785,7 +1800,11 @@ def artisan_register():
     registration_type = str(data.get("registration_type", "")).strip()
     registration_number = str(data.get("registration_number", "")).strip()
 
-    if role == "artisan" and not IS_TEST_MODE:
+    workspace_only = (
+        bool(data.get("workspace_only"))
+        or str(data.get("account_mode", "")).strip().lower() == "personal"
+    )
+    if role == "artisan" and not IS_TEST_MODE and not workspace_only:
         if not country:
             return jsonify({"error": "Le pays est obligatoire pour un artisan."}), 400
         if not registration_type:
@@ -5444,7 +5463,7 @@ def _subscription_price_id(stripe_object):
     )
 
 
-def _sync_commercial_entitlement(pro_subscription, status, event_id, stripe_object=None):
+def _sync_commercial_entitlement_rights(pro_subscription, status, event_id, stripe_object=None):
     """Keep the plan subscription and its single effective right in sync."""
     plan_code = pro_subscription.plan_code or "pro_independant"
     price_id, has_price_rows = _subscription_price_id(stripe_object or {})
@@ -5536,6 +5555,17 @@ def _sync_commercial_entitlement(pro_subscription, status, event_id, stripe_obje
             **common,
         )
 
+
+def _sync_commercial_entitlement(pro_subscription, status, event_id, stripe_object=None):
+    _sync_commercial_entitlement_rights(pro_subscription, status, event_id, stripe_object)
+    from company_ecosystem_routes import sync_subscription_team_for_artisan
+    sync_subscription_team_for_artisan(
+        artisan_id=pro_subscription.artisan_id,
+        stripe_subscription_id=pro_subscription.stripe_subscription_id,
+        plan_code=pro_subscription.plan_code,
+        status=pro_subscription.status,
+        period_end=pro_subscription.current_period_end,
+    )
 
 def _ack_stripe_event(event_id, event_type):
     """Accuse réception d'un webhook Stripe en enregistrant son idempotence.

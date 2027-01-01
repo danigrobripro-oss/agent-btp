@@ -963,6 +963,9 @@ def init_db(app):
     db.init_app(app)
 
     with app.app_context():
+        # Register these tables before create_all inspects SQLAlchemy metadata.
+        import ecosystem_models  # noqa: F401
+
         # 1. Crée uniquement les TABLES qui n'existent pas encore.
         db.create_all()
 
