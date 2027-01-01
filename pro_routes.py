@@ -1147,6 +1147,7 @@ def register_pro_routes(
 
         return decorated
 
+    @app.get("/api/billing/v1/status")
     @app.get("/api/pro/v1/status")
     @user_rate_limit("60 per hour")
     @require_artisan
@@ -1157,30 +1158,35 @@ def register_pro_routes(
         subscription = (
             ProSubscription.query.filter_by(
                 artisan_id=artisan.id,
-                status="active",
             )
             .order_by(ProSubscription.updated_at.desc())
             .first()
         )
         rights = get_effective_rights(artisan.id)
-        checkout_available = bool(
-            stripe_client.api_key
-            and any(
-                resolve_stripe_price_id(code)
-                for code in ("pro_independant", "pro_equipe")
+        ensure_catalogue_seeded()
+        plans = PlanDefinition.query.filter(
+            PlanDefinition.code.in_(
+                ("laz_solo", "laz_equipe", "pro_independant", "pro_equipe")
             )
+        ).all()
+        checkout_available = bool(
+            stripe_client.api_key and any(plan.active_for_sale for plan in plans)
         )
         return jsonify(
             {
                 "access": rights["pro_active"],
                 "subscription_status": subscription.status if subscription else None,
                 "plan": rights["plan"],
+                "pro_active": rights["pro_active"],
+                "laz_active": rights["laz_active"],
                 "current_period_end": rights["current_period_end"],
                 "checkout_available": checkout_available,
+                "plans": [plan.to_public_dict() for plan in plans],
                 "skills": _skill_statuses(artisan.id),
             }
         )
 
+    @app.post("/api/billing/v1/checkout")
     @app.post("/api/pro/v1/checkout")
     @user_rate_limit("5 per hour")
     @require_artisan
@@ -1189,7 +1195,8 @@ def register_pro_routes(
         if not artisan:
             return jsonify({"error": "Compte introuvable."}), 404
 
-        # Offer demandée (défaut : pro_independant pour compatibilité).
+        # L'ancienne route conserve son défaut Pro Solo; les nouveaux clients
+        # précisent explicitement un code d'offre.
         data = request.get_json(silent=True)
         if data is not None and not isinstance(data, dict):
             return jsonify({"error": "Un objet JSON est requis."}), 400
@@ -1210,8 +1217,6 @@ def register_pro_routes(
                 "plan": plan_code,
             }), 400
         if not plan.active_for_sale:
-            # Les offres Laz (prix non fixé) et le marketplace ne peuvent pas
-            # être souscrits : refus 409, aucun price ID Stripe inventé.
             return jsonify({
                 "error": f"L'offre {plan.code} n'est pas commercialisable pour le moment.",
                 "plan": plan.code,
@@ -1223,17 +1228,18 @@ def register_pro_routes(
         price_id = resolve_stripe_price_id(plan.code)
         if not price_id:
             return jsonify({
-                "error": "Le tarif BâtiSwift Pro doit être validé et configuré avant l'ouverture des souscriptions.",
+                "error": "Le tarif mensuel doit être validé et configuré avant l'ouverture des souscriptions.",
                 "checkout_not_configured": True,
             }), 503
 
-        # Double facturation impossible : le registre central est la source de
-        # vérité — un droit Pro actif (non expiré) bloque tout nouveau checkout.
+        # Une seule souscription commerciale par artisan évite les doubles
+        # prélèvements entre les offres Pro et Laz.
         rights = get_effective_rights(artisan.id)
-        if rights.get("pro_active"):
+        if rights.get("pro_active") or rights.get("laz_active"):
             return jsonify({
-                "error": "Un abonnement BâtiSwift Pro est déjà actif.",
-                "already_active": True,
+                "error": "Un abonnement BâtiSwift est déjà actif.",
+                "already_subscribed": True,
+                "plan": rights.get("plan"),
             }), 409
 
         pending = (
@@ -1261,8 +1267,36 @@ def register_pro_routes(
                 logger.exception("Impossible de clôturer une session Pro expirée.")
                 return jsonify({"error": "La souscription ne peut pas être relancée pour le moment."}), 500
 
+        try:
+            stripe_price = stripe_client.Price.retrieve(price_id)
+        except stripe_client.error.StripeError:
+            logger.exception(
+                "Impossible de vérifier le Price ID de l'offre %s.",
+                plan.code,
+            )
+            return jsonify({
+                "error": "Le tarif Stripe ne peut pas être vérifié.",
+                "checkout_not_configured": True,
+            }), 503
+        recurring = stripe_price.get("recurring") or {}
+        if (
+            stripe_price.get("active") is not True
+            or str(stripe_price.get("currency") or "").lower() != plan.currency.lower()
+            or stripe_price.get("unit_amount") != plan.price_cents
+            or recurring.get("interval") != plan.interval
+            or (recurring.get("interval_count") or 1) != 1
+        ):
+            logger.error(
+                "Price ID does not match approved catalog data for plan %s.",
+                plan.code,
+            )
+            return jsonify({
+                "error": "Le tarif Stripe ne correspond pas au catalogue validé.",
+                "checkout_not_configured": True,
+            }), 503
+
         metadata = {
-            "type": "batiswift_pro",
+            "type": "ecosystem_subscription",
             "artisan_id": str(artisan.id),
             "plan": plan.code,
         }

@@ -12,6 +12,13 @@ os.environ["DATABASE_URL"] = (
 )
 os.environ["IS_TEST_MODE"] = "true"
 os.environ["LEAD_PAYMENTS_ENABLED"] = "false"
+os.environ["BILLING_CHECKOUT_ENABLED"] = "false"
+os.environ["STRIPE_PRICE_LAZ_SOLO"] = ""
+os.environ["STRIPE_PRICE_LAZ_EQUIPE"] = ""
+os.environ["LAZ_SOLO_PRICE_CENTS"] = ""
+os.environ["LAZ_EQUIPE_PRICE_CENTS"] = ""
+os.environ["STRIPE_PRICE_PRO_INDEPENDANT"] = ""
+os.environ["STRIPE_PRICE_PRO_EQUIPE"] = ""
 os.environ["STRIPE_SECRET_KEY"] = "sk_test_pro_routes_mock"
 # Le helper e-mail legacy doit passer par l'adaptateur (FakeProvider gemini).
 os.environ["AI_PROVIDER"] = "gemini"
@@ -41,6 +48,28 @@ from pro_models import (
 from pro_routes import _search_marketplace
 
 
+class FakeStripeObject(dict):
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+class FakeStripeCollection(list):
+    def auto_paging_iter(self):
+        return iter(self)
+
+
+def monthly_stripe_price(amount_cents):
+    return FakeStripeObject(
+        active=True,
+        unit_amount=amount_cents,
+        currency="eur",
+        recurring={"interval": "month", "interval_count": 1},
+    )
+
+
 class ProRoutesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -53,6 +82,7 @@ class ProRoutesTests(unittest.TestCase):
 
     def setUp(self):
         self.client = agent.app.test_client()
+        agent.limiter.reset()
         with agent.app.app_context():
             AIChantierEntry.query.delete()
             AIUsageEvent.query.delete()
@@ -116,6 +146,141 @@ class ProRoutesTests(unittest.TestCase):
             })
         with self.assertRaisesRegex(RuntimeError, "JWT_EXPIRATION_HOURS"):
             agent.validate_production_config({**valid, "JWT_EXPIRATION_HOURS": "0"})
+
+    def test_stripe_admin_overview_keeps_currency_totals_separate(self):
+        now = int(time.time())
+        payment_intents = FakeStripeCollection([
+            FakeStripeObject(
+                status="succeeded", amount=1000, currency="eur", created=now
+            ),
+            FakeStripeObject(
+                status="succeeded", amount=2500, currency="usd", created=now
+            ),
+        ])
+        subscriptions = FakeStripeCollection([
+            FakeStripeObject(items={"data": [
+                FakeStripeObject(price={
+                    "unit_amount": 1000,
+                    "currency": "eur",
+                    "recurring": {"interval": "month"},
+                }),
+                FakeStripeObject(price={
+                    "unit_amount": 2500,
+                    "currency": "usd",
+                    "recurring": {"interval": "month"},
+                }),
+            ]}),
+        ])
+        with patch.object(agent, "ADMIN_SECRET", "admin-test-secret"), patch.object(
+            agent.stripe, "api_key", "sk_test_currency"
+        ), patch.object(
+            agent.stripe.Balance,
+            "retrieve",
+            return_value=FakeStripeObject(
+                available=[
+                    {"amount": 500, "currency": "eur"},
+                    {"amount": 750, "currency": "usd"},
+                ],
+                pending=[],
+            ),
+        ), patch.object(
+            agent.stripe.PaymentIntent,
+            "list",
+            return_value=payment_intents,
+        ), patch.object(
+            agent.stripe.Subscription,
+            "list",
+            return_value=subscriptions,
+        ):
+            response = self.client.get(
+                "/api/admin/stripe/overview",
+                headers={"X-Admin-Secret": "admin-test-secret"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json
+        self.assertEqual(body["revenue"]["ca_total_eur"], 10.0)
+        self.assertEqual(body["revenue"]["mrr_eur"], 10.0)
+        self.assertEqual(
+            body["revenue"]["currency_totals"]["USD"]["revenue_total"],
+            25.0,
+        )
+        self.assertEqual(body["balance"]["available_eur"], 5.0)
+        self.assertEqual(body["daily_30d"][0]["amount_eur"], 10.0)
+        self.assertEqual(
+            {item["currency"] for item in body["daily_30d_by_currency"]},
+            {"EUR", "USD"},
+        )
+
+    def test_stripe_finance_admin_endpoint_is_protected_and_json_safe(self):
+        charge = FakeStripeObject(
+            id="ch_1",
+            amount=1200,
+            currency="usd",
+            status="succeeded",
+            created=int(time.time()),
+            customer="cus_1",
+            billing_details={"email": "client@example.test"},
+            description="Test charge",
+        )
+        price = FakeStripeObject(
+            id="price_1",
+            unit_amount=1200,
+            currency="usd",
+            nickname="Plan test",
+            recurring={"interval": "month", "interval_count": 1},
+            product="prod_1",
+        )
+        subscription = FakeStripeObject(
+            id="sub_1",
+            status="active",
+            customer="cus_1",
+            current_period_start=1,
+            current_period_end=2,
+            cancel_at_period_end=False,
+            items={"data": [FakeStripeObject(id="si_1", quantity=1, price=price)]},
+        )
+        with patch.object(agent, "ADMIN_SECRET", "admin-test-secret"), patch.object(
+            agent.stripe, "api_key", "sk_test_currency"
+        ), patch.object(
+            agent.stripe.Balance,
+            "retrieve",
+            return_value=FakeStripeObject(
+                available=[{"amount": 100, "currency": "usd"}],
+                pending=[],
+            ),
+        ), patch.object(
+            agent.stripe.Charge,
+            "list",
+            return_value=FakeStripeCollection([charge]),
+        ), patch.object(
+            agent.stripe.Subscription,
+            "list",
+            return_value=FakeStripeCollection([subscription]),
+        ), patch.object(
+            agent.stripe.Invoice,
+            "list",
+            return_value=FakeStripeCollection([]),
+        ), patch.object(
+            agent.stripe.Refund,
+            "list",
+            return_value=FakeStripeCollection([]),
+        ), patch.object(
+            agent.stripe.BalanceTransaction,
+            "list",
+            return_value=FakeStripeCollection([]),
+        ):
+            denied = self.client.get("/api/admin/stripe/finance")
+            response = self.client.get(
+                "/api/admin/stripe/finance",
+                headers={"X-Admin-Secret": "admin-test-secret"},
+            )
+
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["payments"][0]["currency"], "usd")
+        self.assertEqual(response.json["subscriptions"][0]["amount"], 1200)
+        self.assertEqual(response.json["subscriptions"][0]["interval"], "month")
 
     def activate_pro_agent(self, artisan_id):
         with agent.app.app_context():
@@ -383,35 +548,27 @@ class ProRoutesTests(unittest.TestCase):
                 ).count(), 0,
             )
 
-    def test_new_checkout_allows_legacy_fields_without_entitlement(self):
-        """Sans entitlement registre, les champs legacy ne donnent aucun droit
-        et ne bloquent pas non plus le checkout central : la souscription suit
-        l'architecture cible (offre par defaut pro_independant)."""
+    def test_legacy_price_alone_cannot_open_new_checkout(self):
+        """L'ancien Price ID ne doit pas rendre vendable un plan non confirmé."""
         legacy_id = self.create_artisan(is_pro=True)
-        checkout = SimpleNamespace(
-            id="cs_legacy_fields_checkout",
-            url="https://checkout.stripe.test/session",
-            expires_at=int(time.time()) + 3600,
-        )
         with patch.dict(os.environ, {"STRIPE_PRICE_BATISWIFT_PRO": "price_test_pro"}), patch.object(
             agent.stripe, "api_key", "sk_test_placeholder"
-        ), patch("agent.stripe.checkout.Session.create", return_value=checkout) as create:
+        ), patch("agent.stripe.checkout.Session.create") as create:
             response = self.client.post(
                 "/api/pro/v1/checkout",
                 headers=self.headers(legacy_id),
             )
 
-        self.assertEqual(response.status_code, 200)
-        create.assert_called_once()
-        with agent.app.app_context():
-            subscription = ProSubscription.query.filter_by(
-                stripe_checkout_session_id="cs_legacy_fields_checkout"
-            ).one()
-            self.assertEqual(subscription.plan_code, "pro_independant")
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(response.json["active_for_sale"])
+        create.assert_not_called()
 
     def test_new_checkout_stays_closed_without_approved_price_configuration(self):
         artisan_id = self.create_artisan()
-        with patch.dict(os.environ, {"STRIPE_PRICE_BATISWIFT_PRO": ""}), patch.object(
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "false",
+            "STRIPE_PRICE_BATISWIFT_PRO": "",
+        }), patch.object(
             agent.stripe, "api_key", "sk_test_placeholder"
         ):
             response = self.client.post(
@@ -419,8 +576,8 @@ class ProRoutesTests(unittest.TestCase):
                 headers=self.headers(artisan_id),
             )
 
-        self.assertEqual(response.status_code, 503)
-        self.assertTrue(response.json["checkout_not_configured"])
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(response.json["active_for_sale"])
 
     def test_new_checkout_uses_configured_price_and_remains_pending(self):
         artisan_id = self.create_artisan()
@@ -429,8 +586,15 @@ class ProRoutesTests(unittest.TestCase):
             url="https://checkout.stripe.test/session",
             expires_at=int(time.time()) + 3600,
         )
-        with patch.dict(os.environ, {"STRIPE_PRICE_BATISWIFT_PRO": "price_test_pro"}), patch.object(
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_PRO_INDEPENDANT": "price_testpro",
+        }), patch.object(
             agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch.object(
+            agent.stripe.Price,
+            "retrieve",
+            return_value=monthly_stripe_price(1999),
         ), patch("agent.stripe.checkout.Session.create", return_value=checkout) as create:
             response = self.client.post(
                 "/api/pro/v1/checkout",
@@ -440,13 +604,72 @@ class ProRoutesTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["checkout_url"], checkout.url)
         self.assertEqual(create.call_args.kwargs["line_items"], [
-            {"price": "price_test_pro", "quantity": 1}
+            {"price": "price_testpro", "quantity": 1}
         ])
         status = self.client.get(
             "/api/pro/v1/status",
             headers=self.headers(artisan_id),
         )
         self.assertFalse(status.json["access"])
+
+    def test_checkout_rejects_stripe_price_that_differs_from_catalog(self):
+        artisan_id = self.create_artisan()
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_PRO_INDEPENDANT": "price_wrongamount",
+        }), patch.object(
+            agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch.object(
+            agent.stripe.Price,
+            "retrieve",
+            return_value=monthly_stripe_price(1900),
+        ), patch("agent.stripe.checkout.Session.create") as create:
+            response = self.client.post(
+                "/api/billing/v1/checkout",
+                headers=self.headers(artisan_id),
+            )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertTrue(response.json["checkout_not_configured"])
+        create.assert_not_called()
+
+    def test_laz_checkout_needs_explicit_monthly_amount(self):
+        artisan_id = self.create_artisan()
+        checkout = SimpleNamespace(
+            id="cs_laz_solo_test",
+            url="https://checkout.stripe.test/session",
+            expires_at=int(time.time()) + 3600,
+        )
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_LAZ_SOLO": "price_lazsolotest",
+            "LAZ_SOLO_PRICE_CENTS": "1299",
+        }), patch.object(
+            agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch.object(
+            agent.stripe.Price,
+            "retrieve",
+            return_value=monthly_stripe_price(1299),
+        ), patch(
+            "agent.stripe.checkout.Session.create",
+            return_value=checkout,
+        ) as create:
+            response = self.client.post(
+                "/api/billing/v1/checkout",
+                headers=self.headers(artisan_id),
+                json={"plan": "laz_solo"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            create.call_args.kwargs["line_items"],
+            [{"price": "price_lazsolotest", "quantity": 1}],
+        )
+        with agent.app.app_context():
+            saved = ProSubscription.query.filter_by(
+                stripe_checkout_session_id="cs_laz_solo_test"
+            ).one()
+            self.assertEqual(saved.plan_code, "laz_solo")
 
     def test_checkout_status_is_scoped_to_the_authenticated_artisan(self):
         response = self.client.get(
@@ -473,7 +696,7 @@ class ProRoutesTests(unittest.TestCase):
                     "id": "cs_webhook_test",
                     "mode": "subscription",
                     "metadata": {
-                        "type": "batiswift_pro",
+                        "type": "ecosystem_subscription",
                         "artisan_id": str(artisan_id),
                     },
                     "subscription": "sub_webhook_test",
@@ -504,6 +727,57 @@ class ProRoutesTests(unittest.TestCase):
         )
         self.assertTrue(status.json["access"])
         self.assertNotIn("legacy_plan_access", status.json)
+
+    def test_ecosystem_subscription_webhook_grants_laz_without_pro(self):
+        artisan_id = self.create_artisan()
+        with agent.app.app_context():
+            db.session.add(ProSubscription(
+                artisan_id=artisan_id,
+                stripe_checkout_session_id="cs_laz_webhook",
+                status="checkout_pending",
+                plan_code="laz_solo",
+            ))
+            db.session.commit()
+
+        response = self.post_stripe_webhook({
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_laz_webhook",
+                    "mode": "subscription",
+                    "metadata": {
+                        "type": "ecosystem_subscription",
+                        "artisan_id": str(artisan_id),
+                        "plan": "laz_solo",
+                    },
+                    "subscription": "sub_laz_webhook",
+                    "customer": "cus_laz_webhook",
+                    "payment_status": "paid",
+                }
+            },
+        })
+
+        status = self.client.get(
+            "/api/billing/v1/status",
+            headers=self.headers(artisan_id),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(status.json["pro_active"])
+        self.assertTrue(status.json["laz_active"])
+        self.assertEqual(status.json["plan"], "laz_solo")
+        with agent.app.app_context():
+            self.assertEqual(
+                Entitlement.query.filter_by(
+                    artisan_id=artisan_id, right="pro", status="active"
+                ).count(),
+                0,
+            )
+            self.assertEqual(
+                Entitlement.query.filter_by(
+                    artisan_id=artisan_id, right="laz", status="active"
+                ).count(),
+                1,
+            )
 
     def test_legacy_checkout_webhook_does_not_grant_new_pro_access(self):
         """Une session checkout de type legacy (offre retiree) est accusee sans
@@ -637,8 +911,15 @@ class ProRoutesTests(unittest.TestCase):
             url="https://checkout.stripe.test/session",
             expires_at=int(time.time()) + 3600,
         )
-        with patch.dict(os.environ, {"STRIPE_PRICE_PRO_INDEPENDANT": "price_indep_test"}), patch.object(
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_PRO_INDEPENDANT": "price_indeptest",
+        }), patch.object(
             agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch.object(
+            agent.stripe.Price,
+            "retrieve",
+            return_value=monthly_stripe_price(1999),
         ), patch("agent.stripe.checkout.Session.create", return_value=checkout) as create:
             response = self.client.post(
                 "/api/create-subscription",
@@ -649,7 +930,7 @@ class ProRoutesTests(unittest.TestCase):
         self.assertEqual(response.json["checkout_url"], checkout.url)
         self.assertEqual(
             create.call_args.kwargs["line_items"],
-            [{"price": "price_indep_test", "quantity": 1}],
+            [{"price": "price_indeptest", "quantity": 1}],
         )
         with agent.app.app_context():
             subscription = ProSubscription.query.filter_by(
@@ -666,8 +947,15 @@ class ProRoutesTests(unittest.TestCase):
             url="https://checkout.stripe.test/session",
             expires_at=int(time.time()) + 3600,
         )
-        with patch.dict(os.environ, {"STRIPE_PRICE_PRO_EQUIPE": "price_equipe_test"}), patch.object(
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_PRO_EQUIPE": "price_equipetest",
+        }), patch.object(
             agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch.object(
+            agent.stripe.Price,
+            "retrieve",
+            return_value=monthly_stripe_price(4999),
         ), patch("agent.stripe.checkout.Session.create", return_value=checkout) as create:
             response = self.client.post(
                 "/api/create-subscription",
@@ -678,7 +966,7 @@ class ProRoutesTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             create.call_args.kwargs["line_items"],
-            [{"price": "price_equipe_test", "quantity": 1}],
+            [{"price": "price_equipetest", "quantity": 1}],
         )
         with agent.app.app_context():
             subscription = ProSubscription.query.filter_by(
@@ -705,7 +993,10 @@ class ProRoutesTests(unittest.TestCase):
         artisan_id = self.create_artisan()
         self.activate_pro_agent(artisan_id)
 
-        with patch.dict(os.environ, {"STRIPE_PRICE_BATISWIFT_PRO": "price_test_pro"}), patch.object(
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_PRO_INDEPENDANT": "price_testpro",
+        }), patch.object(
             agent.stripe, "api_key", "sk_test_placeholder"
         ), patch("agent.stripe.checkout.Session.create") as create:
             response = self.client.post(
@@ -714,7 +1005,7 @@ class ProRoutesTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 409)
-        self.assertTrue(response.json["already_active"])
+        self.assertTrue(response.json["already_subscribed"])
         create.assert_not_called()
 
     def test_chat_dispatches_only_to_an_active_legacy_skill(self):
