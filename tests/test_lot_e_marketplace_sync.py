@@ -527,8 +527,8 @@ class LotETests(unittest.TestCase):
         self.assertTrue(result)
         with agent.app.app_context():
             job = MarketplaceSyncJob.query.filter_by(lead_id=lead_id).one()
-            self.assertEqual(job.status, "pending")
-            self.assertIsNotNone(job.next_attempt_at)
+            self.assertEqual(job.status, "failed")
+            self.assertIsNone(job.next_attempt_at)
             connection = LazConnection.query.filter_by(artisan_id=self.artisan_id).first()
             connection.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
             db.session.commit()
