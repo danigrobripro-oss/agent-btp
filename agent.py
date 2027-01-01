@@ -4897,6 +4897,23 @@ def _utcnow():
 
 
 MAX_MARKETPLACE_SYNC_ATTEMPTS = max(1, int(os.environ.get("MAX_MARKETPLACE_SYNC_ATTEMPTS", "12")))
+MARKETPLACE_SYNC_RETRY_BASE_MINUTES = 15
+MARKETPLACE_SYNC_RETRY_MAX_MINUTES = 360
+
+
+def _schedule_marketplace_sync_retry(job, error):
+    retryable = job.attempts < MAX_MARKETPLACE_SYNC_ATTEMPTS
+    job.status = "pending" if retryable else "failed"
+    job.last_error = str(error)[:1000]
+    if retryable:
+        delay_minutes = min(
+            MARKETPLACE_SYNC_RETRY_BASE_MINUTES * (2 ** max(job.attempts - 1, 0)),
+            MARKETPLACE_SYNC_RETRY_MAX_MINUTES,
+        )
+        job.next_attempt_at = _utcnow() + timedelta(minutes=delay_minutes)
+    else:
+        job.next_attempt_at = None
+    return retryable
 
 
 def _get_marketplace_sync_job(lead, connection):
@@ -4964,21 +4981,32 @@ def _sync_lead_to_laz(lead, artisan):
     delegated, conn_err = resolve_or_refresh_laz_connection(connection)
     if conn_err is not None or delegated is None:
         job.attempts += 1
-        if job.attempts >= MAX_MARKETPLACE_SYNC_ATTEMPTS:
-            job.status = "failed"
-            job.next_attempt_at = None
+        if conn_err == "TOKEN_REFRESH_UNAVAILABLE":
+            retryable = _schedule_marketplace_sync_retry(
+                job,
+                "Laz temporairement indisponible pendant le renouvellement du jeton.",
+            )
         else:
-            job.status = "pending"
-            job.next_attempt_at = _utcnow() + timedelta(minutes=15)
-        job.last_error = (
-            "Jeton Laz expiré : reconnexion requise."
-            if conn_err == "TOKEN_EXPIRED"
-            else "Jeton Laz illisible : reconnexion requise."
-        )
+            retryable = False
+            job.status = "failed"
+            job.last_error = (
+                "Jeton de renouvellement Laz refusé : reconnexion requise."
+                if conn_err == "TOKEN_REJECTED"
+                else (
+                    "Jeton Laz expiré : reconnexion requise."
+                    if conn_err == "TOKEN_EXPIRED"
+                    else "Jeton Laz illisible : reconnexion requise."
+                )
+            )
+            job.next_attempt_at = None
         db.session.commit()
         logger.warning(
-            "Synchro Laz lead=%s reportée (%s, tentative %s/%s).",
-            lead.id, conn_err, job.attempts, MAX_MARKETPLACE_SYNC_ATTEMPTS,
+            "Synchro Laz lead=%s %s (%s, tentative %s/%s).",
+            lead.id,
+            "reportée" if retryable else "arrêtée",
+            conn_err,
+            job.attempts,
+            MAX_MARKETPLACE_SYNC_ATTEMPTS,
         )
         return
     scopes = delegated.scopes
@@ -5014,18 +5042,21 @@ def _sync_lead_to_laz(lead, artisan):
             f"marketplace-lead-{lead.id}-{connection.laz_company_id}",
         )
     except LazConnectorError as exc:
-        retryable = exc.status_code not in {403, 409} and job.attempts < MAX_MARKETPLACE_SYNC_ATTEMPTS
-        job.status = "pending" if retryable else "failed"
-        job.last_error = str(exc)[:1000]
-        job.next_attempt_at = _utcnow() + timedelta(minutes=15) if retryable else None
+        retryable = (
+            exc.code == "TEMPORARY_UNAVAILABLE"
+            and job.attempts < MAX_MARKETPLACE_SYNC_ATTEMPTS
+        )
+        if retryable:
+            _schedule_marketplace_sync_retry(job, exc)
+        else:
+            job.status = "failed"
+            job.last_error = str(exc)[:1000]
+            job.next_attempt_at = None
         db.session.commit()
         logger.error("Synchro Laz lead=%s échouée (non bloquante) : %s", lead.id, exc)
         return
     except Exception as exc:
-        retryable = job.attempts < MAX_MARKETPLACE_SYNC_ATTEMPTS
-        job.status = "pending" if retryable else "failed"
-        job.last_error = str(exc)[:1000]
-        job.next_attempt_at = _utcnow() + timedelta(minutes=15) if retryable else None
+        _schedule_marketplace_sync_retry(job, exc)
         db.session.commit()
         logger.exception("Synchro Laz lead=%s reportée : erreur inattendue.", lead.id)
         return
@@ -5060,9 +5091,10 @@ def _process_marketplace_sync_job(job):
         try:
             current = db.session.get(MarketplaceSyncJob, job_id)
             if current is not None:
-                current.status = "pending"
-                current.last_error = "Erreur interne : nouvelle tentative planifiée."
-                current.next_attempt_at = _utcnow() + timedelta(minutes=15)
+                current.attempts += 1
+                _schedule_marketplace_sync_retry(
+                    current, "Erreur interne : nouvelle tentative planifiée."
+                )
                 db.session.commit()
         except Exception:
             db.session.rollback()

@@ -81,6 +81,45 @@ class LazConnectorError(Exception):
         self.code = code
 
 
+def _laz_http_error(response: requests.Response) -> LazConnectorError:
+    """Convertit une réponse HTTP Laz en erreur structurée sans perdre son statut."""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    detail = payload.get("detail", payload) if isinstance(payload, dict) else {}
+    if not isinstance(detail, dict):
+        detail = {}
+    upstream_code = detail.get("code")
+    message = detail.get("message")
+    status_code = response.status_code
+
+    if status_code == 401:
+        if upstream_code in {"EXPIRED_TOKEN", "TOKEN_EXPIRED"}:
+            code = "EXPIRED_TOKEN"
+        elif upstream_code in {"EXPIRED_REFRESH", "INVALID_REFRESH", "INVALID_CLIENT"}:
+            code = upstream_code
+        else:
+            code = "TOKEN_REJECTED"
+    elif status_code in {408, 425, 429} or status_code >= 500:
+        code = "TEMPORARY_UNAVAILABLE"
+    else:
+        code = upstream_code if isinstance(upstream_code, str) and upstream_code else "HTTP_ERROR"
+
+    if not isinstance(message, str) or not message.strip():
+        message = f"Erreur HTTP Laz ({status_code})."
+    return LazConnectorError(message, status_code=status_code, code=code)
+
+
+def _laz_transport_error(operation: str, path: str, exc: requests.RequestException) -> LazConnectorError:
+    logger.warning("Erreur transport Laz %s %s: %s", operation, path, type(exc).__name__)
+    return LazConnectorError(
+        f"Laz temporairement indisponible pendant {operation} ({type(exc).__name__}).",
+        status_code=503,
+        code="TEMPORARY_UNAVAILABLE",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Chiffrement au repos des jetons délégués (ProPendingAction.delegated_token)
 # ---------------------------------------------------------------------------
@@ -280,19 +319,13 @@ def refresh_laz_token(refresh_token: str, company_id: str) -> LazDelegatedToken:
             },
             timeout=LAZ_TIMEOUT_SECONDS,
         )
-        if response.status_code in (401, 403):
-            raise LazConnectorError(
-                "Refresh token Laz refusé ou révoqué : reconnexion requise.",
-                status_code=response.status_code,
-                code="EXPIRED_TOKEN",
-            )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise _laz_http_error(response)
         payload = response.json()
     except LazConnectorError:
         raise
     except requests.RequestException as exc:
-        logger.error("Erreur rafraîchissement jeton Laz: %s", exc)
-        raise LazConnectorError(f"Renouvellement de jeton Laz refusé: {exc}") from exc
+        raise _laz_transport_error("refresh", "/integrations/pro/token", exc) from exc
     return _delegated_from_token_payload(payload, company_id)
 
 
@@ -311,14 +344,11 @@ def _laz_get(delegated: LazDelegatedToken, path: str, params: dict | None = None
             params=params,
             timeout=LAZ_TIMEOUT_SECONDS,
         )
-        if response.status_code == 401:
-            # Jeton expiré ou révoqué côté Laz.
-            raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise _laz_http_error(response)
         return response.json()
     except requests.RequestException as exc:
-        logger.error("Erreur Lazy GET %s: %s", path, exc)
-        raise LazConnectorError(f"Erreur Lazy: {exc}") from exc
+        raise _laz_transport_error("GET", path, exc) from exc
 
 
 def _laz_post(
@@ -341,21 +371,13 @@ def _laz_post(
             json=body,
             timeout=LAZ_TIMEOUT_SECONDS,
         )
-        if response.status_code == 401:
-            raise LazConnectorError("Jeton Laz expiré.", status_code=401, code="EXPIRED_TOKEN")
         if response.status_code == 409:
-            # Conflit d'idempotence ou autre
-            data = response.json()
-            raise LazConnectorError(
-                data.get("detail", {}).get("message", "Conflit."),
-                status_code=409,
-                code=data.get("detail", {}).get("code", "CONFLICT"),
-            )
-        response.raise_for_status()
+            raise _laz_http_error(response)
+        if response.status_code >= 400:
+            raise _laz_http_error(response)
         return response.json()
     except requests.RequestException as exc:
-        logger.error("Erreur Lazy POST %s: %s", path, exc)
-        raise LazConnectorError(f"Erreur Lazy: {exc}") from exc
+        raise _laz_transport_error("POST", path, exc) from exc
 
 
 # ---------------------------------------------------------------------------

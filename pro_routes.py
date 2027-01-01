@@ -3236,6 +3236,8 @@ def register_pro_routes(
             "NO_CONNECTION": 409,
             "COMPANY_REQUIRED": 409,
             "TOKEN_EXPIRED": 410,
+            "TOKEN_REJECTED": 410,
+            "TOKEN_REFRESH_UNAVAILABLE": 503,
             "TOKEN_UNREADABLE": 503,
         }.get(code, 502)
         payload = {
@@ -3243,7 +3245,7 @@ def register_pro_routes(
         }
         payload["error"] = result["error"]["message"]
         payload["error_code"] = code
-        if code in {"NO_CONNECTION", "TOKEN_EXPIRED", "TOKEN_UNREADABLE"}:
+        if code in {"NO_CONNECTION", "TOKEN_EXPIRED", "TOKEN_REJECTED", "TOKEN_UNREADABLE"}:
             payload["requires_laz_reconnection"] = True
         if code == "COMPANY_REQUIRED":
             payload["requires_company_selection"] = True
@@ -3469,6 +3471,7 @@ def register_pro_routes(
                 laz_company_id=action.laz_company_id,
             ).first()
             refreshed = None
+            _err = None
             if conn is not None and conn.has_valid_refresh_token():
                 refreshed, _err = resolve_or_refresh_laz_connection(conn)
             if refreshed is not None:
@@ -3478,13 +3481,30 @@ def register_pro_routes(
                     return jsonify({
                         "error": action.error_message or "Scope requis absent après renouvellement."
                     }), 403
+            elif _err == "TOKEN_REFRESH_UNAVAILABLE":
+                action.error_message = (
+                    "Laz est temporairement indisponible pendant le renouvellement du jeton."
+                )
+                action.expires_at = _utcnow() + timedelta(minutes=15)
+                db.session.commit()
+                return jsonify({
+                    "success": False,
+                    "error": action.error_message,
+                    "error_code": _err,
+                    "action": action.to_dict(include_params=False),
+                }), 503
             else:
                 action.status = "expired"
-                action.error_message = "Jeton délégué Laz expiré : reconnexion Laz requise."
+                action.error_message = (
+                    "Jeton de renouvellement Laz refusé : reconnexion Laz requise."
+                    if _err == "TOKEN_REJECTED"
+                    else "Jeton délégué Laz expiré : reconnexion Laz requise."
+                )
                 db.session.commit()
                 _sync_missions_for_pending_action(action)
                 return jsonify({
-                    "error": "Jeton délégué Laz expiré : reconnexion Laz requise."
+                    "error": action.error_message,
+                    "error_code": _err or "TOKEN_EXPIRED",
                 }), 410
 
         # Reconstruire le jeton délégué (déchiffrement du jeton stocké
@@ -3553,6 +3573,7 @@ def register_pro_routes(
 
             action.status = "executed"
             action.result_json = json.dumps(result, ensure_ascii=False, default=str)
+            action.error_message = None
             db.session.commit()
             _sync_missions_for_pending_action(action)
             return jsonify({
@@ -3562,27 +3583,42 @@ def register_pro_routes(
             })
 
         except LazConnectorError as exc:
-            if exc.code == "EXPIRED_TOKEN":
-                # Jeton Laz expiré ou révoqué côté serveur Laz : l'action ne
-                # peut plus aboutir, reconnexion Laz requise (lot D).
+            if exc.code == "TEMPORARY_UNAVAILABLE":
+                action.error_message = str(exc)
+                action.expires_at = _utcnow() + timedelta(minutes=15)
+                db.session.commit()
+                return jsonify({
+                    "success": False,
+                    "error": str(exc),
+                    "error_code": exc.code,
+                    "action": action.to_dict(include_params=False),
+                }), 503
+            if exc.code in {"EXPIRED_TOKEN", "TOKEN_REJECTED"}:
                 action.status = "expired"
-                action.error_message = "Jeton Laz expiré ou révoqué : reconnexion Laz requise."
+                action.error_message = (
+                    "Jeton Laz refusé : reconnexion Laz requise."
+                    if exc.code == "TOKEN_REJECTED"
+                    else "Jeton Laz expiré : reconnexion Laz requise."
+                )
                 db.session.commit()
                 _sync_missions_for_pending_action(action)
                 return jsonify({
                     "success": False,
-                    "error": "Jeton Laz expiré ou révoqué : reconnexion Laz requise.",
+                    "error": action.error_message,
+                    "error_code": exc.code,
                     "action": action.to_dict(include_params=False),
                 }), 410
             action.status = "failed"
             action.error_message = str(exc)
             db.session.commit()
             _sync_missions_for_pending_action(action)
+            status_code = exc.status_code if 400 <= exc.status_code < 500 else 502
             return jsonify({
                 "success": False,
                 "error": str(exc),
+                "error_code": exc.code or "LAZ_ERROR",
                 "action": action.to_dict(include_params=False),
-            }), 502
+            }), status_code
         except Exception as exc:
             logger.exception("Erreur exécution action %s", action_id)
             action.status = "failed"

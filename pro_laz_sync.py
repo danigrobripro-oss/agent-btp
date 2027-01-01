@@ -267,6 +267,12 @@ _CONNECTION_ERROR_MESSAGES = {
         "Jeton Laz illisible (clé de chiffrement absente ou changée) : "
         "reconnexion Laz requise."
     ),
+    "TOKEN_REJECTED": (
+        "Laz a refusé le jeton de renouvellement : reconnecte ton compte Laz."
+    ),
+    "TOKEN_REFRESH_UNAVAILABLE": (
+        "Laz est temporairement indisponible pendant le renouvellement du jeton. Réessaie."
+    ),
 }
 
 
@@ -278,8 +284,8 @@ def resolve_or_refresh_laz_connection(connection):
     """Retourne un LazDelegatedToken valide pour ``connection``, en rafraîchissant si besoin.
 
     Ne prolonge JAMAIS localement un jeton : si le jeton d'accès est expiré,
-    appelle l'endpoint Laz /token (grant_type=refresh_token). En cas de refus,
-    retourne (None, "TOKEN_EXPIRED") (échec fermé).
+    appelle l'endpoint Laz /token (grant_type=refresh_token). Les refus
+    d'authentification et indisponibilités temporaires restent distincts.
     """
     if not connection.is_token_expired():
         try:
@@ -319,12 +325,17 @@ def resolve_or_refresh_laz_connection(connection):
             connection.laz_company_id,
             exc,
         )
-        if exc.code == "EXPIRED_TOKEN":
+        if exc.code in {"EXPIRED_TOKEN", "EXPIRED_REFRESH", "INVALID_REFRESH"}:
             connection.refresh_token = None
             connection.refresh_expires_at = None
             connection.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.session.commit()
-        return None, "TOKEN_EXPIRED"
+            if exc.code == "INVALID_REFRESH":
+                return None, "TOKEN_REJECTED"
+            return None, "TOKEN_EXPIRED"
+        if exc.code == "TOKEN_REJECTED" or exc.status_code in {401, 403}:
+            return None, "TOKEN_REJECTED"
+        return None, "TOKEN_REFRESH_UNAVAILABLE"
 
     connection.delegated_token = encrypt_delegated_token(refreshed.access_token)
     connection.delegated_scopes_json = json.dumps(refreshed.scopes)

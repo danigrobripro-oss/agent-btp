@@ -2,11 +2,14 @@
 
 import json
 import os
+import time
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from unittest.mock import MagicMock, patch
+
+import requests
 
 os.environ["DATABASE_URL"] = (
     "sqlite:///file:batiswift_targeted_fixes_tests?mode=memory&cache=shared&uri=true"
@@ -72,6 +75,14 @@ def _make_expired_connection(artisan_id, scopes=("contacts:write", "quotes:read"
 
 
 class TargetedFixesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        deadline = time.time() + 30
+        while not agent._db_init_done and time.time() < deadline:
+            time.sleep(0.05)
+        if not agent._db_init_done:
+            raise RuntimeError("The isolated SQLite test database did not initialize.")
+
     def setUp(self):
         self.app = agent.app
         self.client = self.app.test_client()
@@ -136,6 +147,85 @@ class TargetedFixesTests(unittest.TestCase):
             self.assertIsNone(reloaded.refresh_token)
             self.assertIsNone(reloaded.refresh_expires_at)
 
+    def test_refresh_outage_preserves_credentials_and_reports_temporary_error(self):
+        with self.app.app_context():
+            artisan = _make_artisan()
+            conn = _make_expired_connection(artisan.id)
+            encrypted_refresh = conn.refresh_token
+            with patch.object(
+                pro_laz_sync,
+                "refresh_laz_token",
+                side_effect=LazConnectorError(
+                    "Laz timeout", status_code=503, code="TEMPORARY_UNAVAILABLE"
+                ),
+            ):
+                delegated, err = pro_laz_sync.resolve_or_refresh_laz_connection(conn)
+            self.assertIsNone(delegated)
+            self.assertEqual(err, "TOKEN_REFRESH_UNAVAILABLE")
+            reloaded = db.session.get(LazConnection, conn.id)
+            self.assertEqual(reloaded.refresh_token, encrypted_refresh)
+            self.assertIsNotNone(reloaded.refresh_expires_at)
+
+    def test_laz_post_distinguishes_expired_rejected_and_temporary_failures(self):
+        delegated = LazDelegatedToken(
+            access_token="test-token",
+            company_id="cmp_test",
+            user_id="usr_test",
+            scopes=["tasks:write"],
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+
+        expired = LazDelegatedToken(
+            access_token="expired-token",
+            company_id="cmp_test",
+            user_id="usr_test",
+            scopes=["tasks:write"],
+            expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+        with patch.object(laz_connector.requests, "post") as post:
+            with self.assertRaises(LazConnectorError) as raised:
+                laz_connector._laz_post(expired, "/tasks", {}, "expired-idem")
+        self.assertEqual(raised.exception.code, "EXPIRED_TOKEN")
+        post.assert_not_called()
+
+        for status, upstream_code, expected_code in (
+            (401, "INVALID_TOKEN", "TOKEN_REJECTED"),
+            (401, "EXPIRED_TOKEN", "EXPIRED_TOKEN"),
+            (503, "SERVICE_UNAVAILABLE", "TEMPORARY_UNAVAILABLE"),
+            (429, "RATE_LIMITED", "TEMPORARY_UNAVAILABLE"),
+            (403, "FORBIDDEN", "FORBIDDEN"),
+        ):
+            response = MagicMock()
+            response.status_code = status
+            response.json.return_value = {
+                "detail": {"code": upstream_code, "message": "Laz response"}
+            }
+            with self.subTest(status=status, upstream_code=upstream_code), patch.object(
+                laz_connector.requests, "post", return_value=response
+            ):
+                with self.assertRaises(LazConnectorError) as raised:
+                    laz_connector._laz_post(delegated, "/tasks", {}, "test-idem")
+            self.assertEqual(raised.exception.status_code, status)
+            self.assertEqual(raised.exception.code, expected_code)
+            self.assertEqual(str(raised.exception), "Laz response")
+
+    def test_laz_post_network_failures_are_retryable(self):
+        delegated = LazDelegatedToken(
+            access_token="test-token",
+            company_id="cmp_test",
+            user_id="usr_test",
+            scopes=["tasks:write"],
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        for failure in (requests.Timeout("timeout"), requests.ConnectionError("offline")):
+            with self.subTest(failure=type(failure).__name__), patch.object(
+                laz_connector.requests, "post", side_effect=failure
+            ):
+                with self.assertRaises(LazConnectorError) as raised:
+                    laz_connector._laz_post(delegated, "/tasks", {}, "test-idem")
+            self.assertEqual(raised.exception.status_code, 503)
+            self.assertEqual(raised.exception.code, "TEMPORARY_UNAVAILABLE")
+
     def test_sync_lead_caps_attempts_and_marks_failed(self):
         with self.app.app_context():
             artisan = _make_artisan()
@@ -165,6 +255,74 @@ class TargetedFixesTests(unittest.TestCase):
             self.assertEqual(reloaded.status, "failed")
             self.assertEqual(reloaded.attempts, agent.MAX_MARKETPLACE_SYNC_ATTEMPTS)
             self.assertIsNone(reloaded.next_attempt_at)
+
+    def test_marketplace_temporary_refresh_uses_backoff_then_stops(self):
+        with self.app.app_context():
+            artisan = _make_artisan()
+            conn = _make_expired_connection(artisan.id)
+            lead = Lead(
+                client_nom="Client Retry",
+                client_telephone="0611223344",
+                client_ville="Lyon",
+                type_travaux="Plomberie",
+                statut="acheté",
+                artisan_id=artisan.id,
+                consentement_coordonnees=True,
+            )
+            db.session.add(lead)
+            db.session.commit()
+            with patch.object(
+                pro_laz_sync,
+                "refresh_laz_token",
+                side_effect=LazConnectorError(
+                    "Laz temporairement indisponible",
+                    status_code=503,
+                    code="TEMPORARY_UNAVAILABLE",
+                ),
+            ):
+                agent._sync_lead_to_laz(lead, artisan)
+                job = MarketplaceSyncJob.query.filter_by(lead_id=lead.id).one()
+                self.assertEqual(job.status, "pending")
+                self.assertEqual(job.attempts, 1)
+                self.assertGreaterEqual(
+                    job.next_attempt_at,
+                    datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=14),
+                )
+                job.attempts = agent.MAX_MARKETPLACE_SYNC_ATTEMPTS - 1
+                db.session.commit()
+                agent._sync_lead_to_laz(lead, artisan)
+            job = db.session.get(MarketplaceSyncJob, job.id)
+            self.assertEqual(job.status, "failed")
+            self.assertEqual(job.attempts, agent.MAX_MARKETPLACE_SYNC_ATTEMPTS)
+            self.assertIsNone(job.next_attempt_at)
+
+    def test_marketplace_retry_backoff_is_progressive_and_bounded(self):
+        fixed_now = datetime(2026, 12, 31, 12, 0)
+        cases = (
+            (1, 15, "pending"),
+            (2, 30, "pending"),
+            (6, agent.MARKETPLACE_SYNC_RETRY_MAX_MINUTES, "pending"),
+            (agent.MAX_MARKETPLACE_SYNC_ATTEMPTS, None, "failed"),
+        )
+        with patch.object(agent, "_utcnow", return_value=fixed_now):
+            for attempts, delay_minutes, status in cases:
+                with self.subTest(attempts=attempts):
+                    job = MarketplaceSyncJob(
+                        artisan_id=1,
+                        lead_id=1,
+                        laz_company_id="cmp_test",
+                        attempts=attempts,
+                        status="pending",
+                    )
+                    agent._schedule_marketplace_sync_retry(job, "temporary error")
+                    self.assertEqual(job.status, status)
+                    if delay_minutes is None:
+                        self.assertIsNone(job.next_attempt_at)
+                    else:
+                        self.assertEqual(
+                            job.next_attempt_at,
+                            fixed_now + timedelta(minutes=delay_minutes),
+                        )
 
     def test_manual_retry_resets_attempts(self):
         with self.app.app_context():

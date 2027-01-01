@@ -22,6 +22,8 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+import requests
+
 os.environ["DATABASE_URL"] = (
     "sqlite:///file:batiswift_mission_tests?mode=memory&cache=shared&uri=true"
 )
@@ -494,6 +496,57 @@ class ProMissionTests(unittest.TestCase):
         )
         self.assertEqual(confirm.status_code, 200, confirm.get_json())
         self.assertEqual(len(self.laz.requests_to("POST", "/api/v1/tasks")), 1)
+        self.assertEqual(
+            self.get_mission(mission_id).get_json()["mission"]["status"],
+            "completed",
+        )
+
+    def test_temporary_laz_timeout_keeps_confirmed_action_retryable_and_idempotent(self):
+        self.create_laz_connection(CHAT_READ_SCOPES + ["tasks:write"])
+        response = self.create_mission([
+            {
+                "kind": "laz_action",
+                "action_type": "create_task",
+                "params": {"title": "Tâche après incident réseau"},
+            }
+        ])
+        mission_id = response.get_json()["mission"]["id"]
+        pending = self.execute_step(mission_id, 1).get_json()["pending_action"]
+        original_post = laz_connector.requests.post
+        calls = 0
+
+        def drop_first_response(*args, **kwargs):
+            nonlocal calls
+            result = original_post(*args, **kwargs)
+            calls += 1
+            if calls == 1:
+                raise requests.Timeout("simulated lost Laz response")
+            return result
+
+        with patch.object(laz_connector.requests, "post", side_effect=drop_first_response):
+            first = self.client.post(
+                f"/api/pro/v1/actions/{pending['id']}/confirm", headers=self.headers()
+            )
+            self.assertEqual(first.status_code, 503, first.get_json())
+            self.assertEqual(
+                first.get_json()["action"]["status"],
+                "pending",
+            )
+            self.assertEqual(
+                self.get_mission(mission_id).get_json()["mission"]["status"],
+                "waiting_confirmation",
+            )
+
+            retried = self.client.post(
+                f"/api/pro/v1/actions/{pending['id']}/confirm", headers=self.headers()
+            )
+
+        self.assertEqual(retried.status_code, 200, retried.get_json())
+        self.assertNotIn("error", retried.get_json()["action"])
+        writes = self.laz.requests_to("POST", "/api/v1/tasks")
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(writes[0]["idempotency_key"], writes[1]["idempotency_key"])
+        self.assertEqual(len(self.laz.state.idempotency), 1)
         self.assertEqual(
             self.get_mission(mission_id).get_json()["mission"]["status"],
             "completed",
