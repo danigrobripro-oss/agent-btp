@@ -1054,4 +1054,10 @@ def register_entitlement_routes(app, user_rate_limit=None):
                 }
             ), 400
         rights = get_effective_rights(artisan_id)
-        return jsonify({"artisan_id": artisan_id, **rights})
+        from company_ecosystem_routes import _team_grants_for_artisan
+        from team_entitlements import resolve_combined_rights
+
+        combined = resolve_combined_rights(
+            rights, _team_grants_for_artisan(artisan_id)
+        )
+        return jsonify({"artisan_id": artisan_id, **combined})

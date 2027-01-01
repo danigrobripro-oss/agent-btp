@@ -31,6 +31,7 @@ os.environ["AI_PROVIDER"] = "gemini"
 import agent
 import entitlements
 from database import Artisan, db
+from ecosystem_models import SubscriptionTeam, TeamInvitation, TeamMembership
 from pro_models import (
     MarketplaceSearchPreference,
     ProAgentSettings,
@@ -73,6 +74,9 @@ class EntitlementRegistryTests(unittest.TestCase):
     def setUp(self):
         self.client = agent.app.test_client()
         with agent.app.app_context():
+            TeamInvitation.query.delete()
+            TeamMembership.query.delete()
+            SubscriptionTeam.query.delete()
             Entitlement.query.delete()
             SubscriptionEvent.query.delete()
             ProSubscription.query.delete()
