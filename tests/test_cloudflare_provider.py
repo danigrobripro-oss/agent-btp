@@ -265,7 +265,9 @@ def test_pro_routes_agent_central_route_vers_cloudflare():
     l'extraction de documents Pro (multimodal) reste sur la chaîne par défaut."""
     from pathlib import Path
     source = Path("pro_routes.py").read_text(encoding="utf-8")
-    assert source.count('provider="cloudflare"') == 4
+    assert source.count("provider=PRO_AI_PROVIDER") == 4
+    import ai_services
+    assert ai_services.PRO_AI_PROVIDER == "cloudflare"
     assert "run_text(prompt, [(mime_type, data)])" in source  # documents inchangés
 
 

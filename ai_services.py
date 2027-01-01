@@ -74,7 +74,14 @@ def _record_usage(provider, model, status, input_tokens=None, output_tokens=None
         return
 
 
-# Quota simple par artisan et par processus (protège le coût des appels IA).
+# Fournisseur dédié aux appels texte BâtiSwift Pro (Cloudflare Workers AI par défaut,
+# sans repli automatique silencieux). Les entrées multimodales (photos, PDF, audio)
+# restent routées sur PRO_MULTIMODAL_AI_PROVIDER (None = chaîne AI_PROVIDER, Gemini)
+# car CloudflareAdapter ne traite que du texte.
+PRO_AI_PROVIDER = os.environ.get("PRO_AI_PROVIDER", "cloudflare").strip() or "cloudflare"
+PRO_MULTIMODAL_AI_PROVIDER = os.environ.get("PRO_MULTIMODAL_AI_PROVIDER", "").strip() or None
+
+# Quota partagé par artisan en base (verrou transactionnel PostgreSQL).
 QUOTA_PER_HOUR = int(os.environ.get("AI_QUOTA_PER_HOUR", "40"))
 
 

@@ -4896,6 +4896,9 @@ def _utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+MAX_MARKETPLACE_SYNC_ATTEMPTS = max(1, int(os.environ.get("MAX_MARKETPLACE_SYNC_ATTEMPTS", "12")))
+
+
 def _get_marketplace_sync_job(lead, connection):
     job = MarketplaceSyncJob.query.filter_by(
         lead_id=lead.id,
@@ -4956,15 +4959,29 @@ def _sync_lead_to_laz(lead, artisan):
     job = _get_marketplace_sync_job(lead, connection)
     if job.status == "succeeded":
         return
-    if connection.is_token_expired():
-        job.status = "pending"
+    from pro_laz_sync import resolve_or_refresh_laz_connection
+
+    delegated, conn_err = resolve_or_refresh_laz_connection(connection)
+    if conn_err is not None or delegated is None:
         job.attempts += 1
-        job.last_error = "Jeton Laz expiré : reconnexion requise."
-        job.next_attempt_at = _utcnow() + timedelta(minutes=15)
+        if job.attempts >= MAX_MARKETPLACE_SYNC_ATTEMPTS:
+            job.status = "failed"
+            job.next_attempt_at = None
+        else:
+            job.status = "pending"
+            job.next_attempt_at = _utcnow() + timedelta(minutes=15)
+        job.last_error = (
+            "Jeton Laz expiré : reconnexion requise."
+            if conn_err == "TOKEN_EXPIRED"
+            else "Jeton Laz illisible : reconnexion requise."
+        )
         db.session.commit()
-        logger.warning("Synchro Laz lead=%s reportée : jeton expiré.", lead.id)
+        logger.warning(
+            "Synchro Laz lead=%s reportée (%s, tentative %s/%s).",
+            lead.id, conn_err, job.attempts, MAX_MARKETPLACE_SYNC_ATTEMPTS,
+        )
         return
-    scopes = connection.scopes()
+    scopes = delegated.scopes
     if "contacts:write" not in scopes and "admin" not in scopes:
         job.status = "failed"
         job.last_error = "Scope contacts:write absent."
@@ -4972,23 +4989,6 @@ def _sync_lead_to_laz(lead, artisan):
         db.session.commit()
         logger.warning("Synchro Laz lead=%s en échec : contacts:write absent.", lead.id)
         return
-    try:
-        access_token = decrypt_delegated_token(connection.delegated_token)
-    except LazConnectorError as exc:
-        job.status = "pending"
-        job.attempts += 1
-        job.last_error = f"Jeton illisible : {exc}"
-        job.next_attempt_at = _utcnow() + timedelta(minutes=15)
-        db.session.commit()
-        logger.error("Synchro Laz lead=%s reportée : jeton illisible.", lead.id)
-        return
-    delegated = LazDelegatedToken(
-        access_token=access_token,
-        company_id=connection.laz_company_id,
-        user_id="",
-        scopes=connection.scopes(),
-        expires_at=connection.expires_at.replace(tzinfo=timezone.utc),
-    )
     notes_parts = [
         "Lead Marketplace BâtiSwift",
         f"Ville : {lead.client_ville}" if lead.client_ville else "",
@@ -5014,7 +5014,7 @@ def _sync_lead_to_laz(lead, artisan):
             f"marketplace-lead-{lead.id}-{connection.laz_company_id}",
         )
     except LazConnectorError as exc:
-        retryable = exc.status_code not in {403, 409}
+        retryable = exc.status_code not in {403, 409} and job.attempts < MAX_MARKETPLACE_SYNC_ATTEMPTS
         job.status = "pending" if retryable else "failed"
         job.last_error = str(exc)[:1000]
         job.next_attempt_at = _utcnow() + timedelta(minutes=15) if retryable else None
@@ -5022,9 +5022,10 @@ def _sync_lead_to_laz(lead, artisan):
         logger.error("Synchro Laz lead=%s échouée (non bloquante) : %s", lead.id, exc)
         return
     except Exception as exc:
-        job.status = "pending"
+        retryable = job.attempts < MAX_MARKETPLACE_SYNC_ATTEMPTS
+        job.status = "pending" if retryable else "failed"
         job.last_error = str(exc)[:1000]
-        job.next_attempt_at = _utcnow() + timedelta(minutes=15)
+        job.next_attempt_at = _utcnow() + timedelta(minutes=15) if retryable else None
         db.session.commit()
         logger.exception("Synchro Laz lead=%s reportée : erreur inattendue.", lead.id)
         return
@@ -5094,6 +5095,7 @@ def artisan_laz_sync_retry():
     job_ids = [job.id for job in jobs]
     for job in jobs:
         job.status = "pending"
+        job.attempts = 0
         job.next_attempt_at = _utcnow()
         job.last_error = None
     db.session.commit()
@@ -7097,10 +7099,33 @@ def stop_scheduler():
 
 
 RUN_SCHEDULER = os.environ.get("RUN_SCHEDULER", "false").lower() == "true"
+RUN_MARKETPLACE_SYNC_SCHEDULER = (
+    os.environ.get("RUN_MARKETPLACE_SYNC_SCHEDULER", "false").lower() == "true"
+)
+
+
+def start_marketplace_sync_scheduler():
+    """Démarre uniquement la reprise idempotente Marketplace→Laz (verrou PostgreSQL)."""
+    if scheduler.running:
+        return
+    scheduler.add_job(
+        func=_run_marketplace_sync_retry_slot,
+        trigger=CronTrigger(minute="*/15"),
+        id="marketplace_sync_retry",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.start()
+    logger.info("Planificateur marketplace_sync_retry démarré (toutes les 15 min).")
+
+
 # Le scheduler doit tourner dans UN SEUL processus : avec plusieurs workers gunicorn,
 # activer RUN_SCHEDULER uniquement sur un service dedie (ou rester a 1 worker).
 if RUN_SCHEDULER and os.environ.get("WERKZEUG_RUN_MAIN", "true") == "true":
     start_scheduler()
+elif RUN_MARKETPLACE_SYNC_SCHEDULER and os.environ.get("WERKZEUG_RUN_MAIN", "true") == "true":
+    start_marketplace_sync_scheduler()
 
 # ============================================================
 # MAIN

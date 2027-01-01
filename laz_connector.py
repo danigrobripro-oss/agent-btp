@@ -162,6 +162,8 @@ class LazDelegatedToken:
     user_id: str
     scopes: list[str]
     expires_at: datetime
+    refresh_token: str | None = None
+    refresh_expires_at: datetime | None = None
 
     def is_expired(self) -> bool:
         return datetime.now(timezone.utc) >= self.expires_at
@@ -223,6 +225,10 @@ def get_delegated_token_from_code(authorization_code: str, company_id: str) -> L
     et expire en 10 minutes. Le client_secret ne transite jamais par le navigateur.
     """
     token_result = exchange_laz_code(authorization_code)
+    return _delegated_from_token_payload(token_result, company_id)
+
+
+def _delegated_from_token_payload(token_result: dict[str, Any], company_id: str) -> LazDelegatedToken:
     raw_token = token_result.get("access_token")
     if not raw_token:
         raise LazConnectorError("Pas de jeton reçu de Laz.")
@@ -233,15 +239,61 @@ def get_delegated_token_from_code(authorization_code: str, company_id: str) -> L
             status_code=403,
             code="COMPANY_MISMATCH",
         )
-
-    expires_in = token_result.get("expires_in", 3600)
+    expires_in = int(token_result.get("expires_in", 3600))
+    raw_refresh = token_result.get("refresh_token")
+    refresh_expires_in = token_result.get("refresh_expires_in")
+    refresh_expires_at = None
+    if isinstance(raw_refresh, str) and raw_refresh.strip():
+        ttl = int(refresh_expires_in) if isinstance(refresh_expires_in, (int, float)) else 30 * 86400
+        refresh_expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(ttl - 60, 0))
+    else:
+        raw_refresh = None
     return LazDelegatedToken(
         access_token=raw_token,
-        company_id=token_result.get("company_id", company_id),
+        company_id=returned_company_id or company_id,
         user_id=token_result.get("user_id", ""),
         scopes=token_result.get("scopes", []),
-        expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in - 60),
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=max(expires_in - 60, 0)),
+        refresh_token=raw_refresh,
+        refresh_expires_at=refresh_expires_at,
     )
+
+
+def refresh_laz_token(refresh_token: str, company_id: str) -> LazDelegatedToken:
+    """Renouvelle un jeton délégué Laz via l'endpoint /token (grant_type=refresh_token).
+
+    Conserve le secret client côté serveur et exige une rotation stricte côté Laz.
+    Lève LazConnectorError (jamais de prolongation locale) en cas de refus.
+    """
+    if not LAZ_CLIENT_SECRET:
+        raise LazConnectorError("LAZ_CLIENT_SECRET non configuré.", code="NOT_CONFIGURED")
+    if not refresh_token or not refresh_token.strip():
+        raise LazConnectorError("Refresh token Laz absent.", status_code=401, code="EXPIRED_TOKEN")
+    try:
+        response = requests.post(
+            f"{LAZ_API_URL}/api/v1/integrations/pro/token",
+            json={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token.strip(),
+                "client_id": LAZ_CLIENT_ID,
+                "client_secret": LAZ_CLIENT_SECRET,
+            },
+            timeout=LAZ_TIMEOUT_SECONDS,
+        )
+        if response.status_code in (401, 403):
+            raise LazConnectorError(
+                "Refresh token Laz refusé ou révoqué : reconnexion requise.",
+                status_code=response.status_code,
+                code="EXPIRED_TOKEN",
+            )
+        response.raise_for_status()
+        payload = response.json()
+    except LazConnectorError:
+        raise
+    except requests.RequestException as exc:
+        logger.error("Erreur rafraîchissement jeton Laz: %s", exc)
+        raise LazConnectorError(f"Renouvellement de jeton Laz refusé: {exc}") from exc
+    return _delegated_from_token_payload(payload, company_id)
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +512,23 @@ def laz_create_contact(delegated: LazDelegatedToken, contact_data: dict, idempot
     if not delegated.has_scope("contacts:write"):
         raise LazConnectorError("Scope contacts:write requis.", status_code=403, code="FORBIDDEN")
     return _laz_post(delegated, "/contacts", contact_data, idempotency_key)
+
+
+def laz_list_documents(
+    delegated: LazDelegatedToken,
+    entity_type: str | None = None,
+    entity_id: str | None = None,
+) -> list[dict]:
+    """Liste les métadonnées de documents depuis l'API Laz existante (GET /api/v1/documents).
+
+    Ne copie aucun fichier binaire : le stockage documentaire reste unique côté Laz.
+    """
+    params = {}
+    if entity_type:
+        params["entity_type"] = entity_type
+    if entity_id:
+        params["entity_id"] = entity_id
+    return _laz_get(delegated, "/documents", params or None)
 
 
 def revoke_laz_delegated_token(delegated: LazDelegatedToken) -> dict:

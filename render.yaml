@@ -102,8 +102,16 @@ services:
         sync: false
       - key: PRO_TOKEN_ENC_KEY
         sync: false
+      - key: PRO_AI_PROVIDER
+        value: cloudflare
+      - key: ECOSYSTEM_API_KEY
+        sync: false
       - key: RUN_SCHEDULER
         value: "false"
+      - key: RUN_MARKETPLACE_SYNC_SCHEDULER
+        value: "false"
+      - key: MAX_MARKETPLACE_SYNC_ATTEMPTS
+        value: "12"
       - key: RENDER_API_KEY
         sync: false
       - key: RENDER_SERVICE_ID

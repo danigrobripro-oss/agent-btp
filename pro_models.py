@@ -560,6 +560,9 @@ class LazConnection(db.Model):
     delegated_scopes_json = db.Column(db.Text, nullable=False, default="[]")
     # Expiration RÉELLE du jeton Laz (1h typiquement), naive UTC.
     expires_at = db.Column(db.DateTime, nullable=False)
+    # Refresh token Laz rotatif CHIFFRÉ (Fernet) et sa date d'expiration naive UTC.
+    refresh_token = db.Column(db.Text, nullable=True)
+    refresh_expires_at = db.Column(db.DateTime, nullable=True)
     # Autorisation explicite de l'artisan pour la synchro auto Marketplace→Laz.
     sync_enabled = db.Column(db.Boolean, nullable=False, default=False)
     created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
@@ -581,6 +584,12 @@ class LazConnection(db.Model):
         """True si le jeton délégué Laz a atteint sa vraie expiration."""
         return datetime.now(timezone.utc).replace(tzinfo=None) >= self.expires_at
 
+    def has_valid_refresh_token(self):
+        """True si un refresh token chiffré est présent et non expiré."""
+        if not self.refresh_token or self.refresh_expires_at is None:
+            return False
+        return datetime.now(timezone.utc).replace(tzinfo=None) < self.refresh_expires_at
+
     def to_dict(self):
         """Statut public : NE JAMAIS retourner le jeton (chiffré ou non)."""
         return {
@@ -590,6 +599,7 @@ class LazConnection(db.Model):
             "expires_at": self.expires_at.isoformat(),
             "sync_enabled": self.sync_enabled,
             "token_expired": self.is_token_expired(),
+            "can_refresh": self.has_valid_refresh_token(),
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }

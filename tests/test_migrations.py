@@ -7,7 +7,7 @@ from sqlalchemy import create_engine, inspect, text
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAIN_REVISION = "8f3a2b1c9d04"
-HEAD_REVISION = "b7e4a1c2d903"
+HEAD_REVISION = "d1e2f3a4b5c6"
 
 
 def _migration_config(connection):
