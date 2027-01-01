@@ -68,8 +68,10 @@ from entitlements import (
     Entitlement,
     catalogue_by_code,
     get_effective_rights,
+    plan_code_for_price_id,
     register_entitlement_routes,
     upsert_ai_module_entitlement,
+    upsert_laz_entitlement,
     upsert_pro_entitlement,
 )
 from lead_pricing import classify_and_price_lead, evaluate_lead_quality
@@ -5427,6 +5429,114 @@ def _sync_pro_subscription_periods(pro_subscription, stripe_object):
         pro_subscription.current_period_end = period_end
 
 
+def _subscription_price_id(stripe_object):
+    items = stripe_object.get("items") or {}
+    rows = items.get("data") or []
+    price_ids = set()
+    for row in rows:
+        price = row.get("price") or {}
+        price_id = price if isinstance(price, str) else price.get("id")
+        if price_id:
+            price_ids.add(str(price_id))
+    return (
+        next(iter(price_ids)) if len(price_ids) == 1 else None,
+        bool(rows),
+    )
+
+
+def _sync_commercial_entitlement(pro_subscription, status, event_id, stripe_object=None):
+    """Keep the plan subscription and its single effective right in sync."""
+    plan_code = pro_subscription.plan_code or "pro_independant"
+    price_id, has_price_rows = _subscription_price_id(stripe_object or {})
+    if has_price_rows and not price_id:
+        pro_subscription.status = "suspended"
+        for entitlement in Entitlement.query.filter_by(
+            artisan_id=pro_subscription.artisan_id
+        ).all():
+            if entitlement.stripe_subscription_id == pro_subscription.stripe_subscription_id:
+                entitlement.status = "suspended"
+        return
+    if price_id:
+        plan_code = plan_code_for_price_id(price_id, fallback=plan_code)
+        if plan_code is None:
+            pro_subscription.status = "suspended"
+            for entitlement in Entitlement.query.filter_by(
+                artisan_id=pro_subscription.artisan_id
+            ).all():
+                if entitlement.stripe_subscription_id == pro_subscription.stripe_subscription_id:
+                    entitlement.status = "suspended"
+            return
+        pro_subscription.plan_code = plan_code
+
+    definition = catalogue_by_code().get(plan_code)
+    if definition is None:
+        pro_subscription.status = "suspended"
+        for entitlement in Entitlement.query.filter_by(
+            artisan_id=pro_subscription.artisan_id
+        ).all():
+            if entitlement.stripe_subscription_id == pro_subscription.stripe_subscription_id:
+                entitlement.status = "suspended"
+        return
+
+    common = {
+        "period_start": pro_subscription.current_period_start,
+        "period_end": pro_subscription.current_period_end,
+        "stripe_subscription_id": pro_subscription.stripe_subscription_id,
+        "cancel_at_period_end": pro_subscription.cancel_at_period_end,
+        "stripe_event_id": event_id,
+    }
+    if definition["includes_pro"]:
+        upsert_pro_entitlement(
+            pro_subscription.artisan_id,
+            status=status,
+            plan_code=plan_code,
+            **common,
+        )
+        laz_entitlement = Entitlement.query.filter_by(
+            artisan_id=pro_subscription.artisan_id,
+            right="laz",
+        ).first()
+        if (
+            laz_entitlement
+            and laz_entitlement.stripe_subscription_id
+            == pro_subscription.stripe_subscription_id
+        ):
+            upsert_laz_entitlement(
+                pro_subscription.artisan_id,
+                status="canceled",
+                plan_code=laz_entitlement.plan_source,
+                period_start=laz_entitlement.current_period_start,
+                period_end=laz_entitlement.current_period_end,
+                stripe_subscription_id=pro_subscription.stripe_subscription_id,
+                stripe_event_id=event_id,
+            )
+    elif definition["includes_laz"]:
+        pro_entitlement = Entitlement.query.filter_by(
+            artisan_id=pro_subscription.artisan_id,
+            right="pro",
+        ).first()
+        if (
+            pro_entitlement
+            and pro_entitlement.stripe_subscription_id
+            == pro_subscription.stripe_subscription_id
+        ):
+            upsert_pro_entitlement(
+                pro_subscription.artisan_id,
+                status="canceled",
+                plan_code=pro_entitlement.plan_source,
+                period_start=pro_entitlement.current_period_start,
+                period_end=pro_entitlement.current_period_end,
+                stripe_subscription_id=pro_subscription.stripe_subscription_id,
+                stripe_event_id=event_id,
+            )
+        upsert_laz_entitlement(
+            pro_subscription.artisan_id,
+            status=status,
+            plan_code=plan_code,
+            **common,
+        )
+
+
 def _ack_stripe_event(event_id, event_type):
     """Accuse réception d'un webhook Stripe en enregistrant son idempotence.
 
@@ -5518,7 +5628,7 @@ def stripe_webhook():
             # Toute session explicitement marquée ai_module reste dans cette
             # branche, même si ses métadonnées sont incomplètes : elle ne doit
             # jamais être interprétée comme un abonnement marketplace.
-            if metadata.get("type") == "batiswift_pro":
+            if metadata.get("type") in ("batiswift_pro", "ecosystem_subscription"):
                 if session.get("mode") != "subscription":
                     return _ack_stripe_event(event_id, event_type)
                 try:
@@ -5545,6 +5655,7 @@ def stripe_webhook():
                 # Synchronisation des périodes de facturation depuis
                 # l'objet Subscription Stripe (requête serveur-à-serveur,
                 # désactivée en mode test pour rester hermétique).
+                stripe_sub = None
                 if stripe_subscription_id and not IS_TEST_MODE and stripe.api_key:
                     try:
                         stripe_sub = stripe.Subscription.retrieve(stripe_subscription_id)
@@ -5558,15 +5669,11 @@ def stripe_webhook():
                 # Une seule écriture des droits : le registre central alimente
                 # l'entitlement Pro dès que le paiement est confirmé.
                 if subscription.status == "active":
-                    upsert_pro_entitlement(
-                        artisan_id,
-                        status="active",
-                        plan_code=subscription.plan_code or "pro_independant",
-                        period_start=subscription.current_period_start,
-                        period_end=subscription.current_period_end,
-                        stripe_subscription_id=subscription.stripe_subscription_id,
-                        cancel_at_period_end=subscription.cancel_at_period_end,
-                        stripe_event_id=event_id,
+                    _sync_commercial_entitlement(
+                        subscription,
+                        "active",
+                        event_id,
+                        stripe_sub,
                     )
                 db.session.commit()
                 return _ack_stripe_event(event_id, event_type)
@@ -5710,18 +5817,19 @@ def stripe_webhook():
                 stripe_subscription_id=sub_id
             ).first() if sub_id else None
             if pro_subscription:
-                pro_subscription.status = "canceled"
+                mapped_status = (
+                    "suspended"
+                    if event_type == "customer.subscription.paused"
+                    else "canceled"
+                )
+                pro_subscription.status = mapped_status
                 pro_subscription.cancel_at_period_end = bool(subscription.get("cancel_at_period_end"))
                 _sync_pro_subscription_periods(pro_subscription, subscription)
-                upsert_pro_entitlement(
-                    pro_subscription.artisan_id,
-                    status="canceled",
-                    plan_code=pro_subscription.plan_code,
-                    period_start=pro_subscription.current_period_start,
-                    period_end=pro_subscription.current_period_end,
-                    stripe_subscription_id=sub_id,
-                    cancel_at_period_end=pro_subscription.cancel_at_period_end,
-                    stripe_event_id=event_id,
+                _sync_commercial_entitlement(
+                    pro_subscription,
+                    mapped_status,
+                    event_id,
+                    subscription,
                 )
                 db.session.commit()
                 return _ack_stripe_event(event_id, event_type)
@@ -5783,21 +5891,15 @@ def stripe_webhook():
                     "active": "active", "trialing": "active",
                     "past_due": "past_due", "unpaid": "past_due",
                     "canceled": "canceled", "incomplete_expired": "canceled",
+                    "incomplete": "checkout_pending", "paused": "suspended",
                 }
                 mapped = status_map.get(obj.get("status"))
                 if mapped:
                     pro_subscription.status = mapped
                     pro_subscription.cancel_at_period_end = bool(obj.get("cancel_at_period_end"))
                     _sync_pro_subscription_periods(pro_subscription, obj)
-                    upsert_pro_entitlement(
-                        pro_subscription.artisan_id,
-                        status=mapped,
-                        plan_code=pro_subscription.plan_code,
-                        period_start=pro_subscription.current_period_start,
-                        period_end=pro_subscription.current_period_end,
-                        stripe_subscription_id=sub_id,
-                        cancel_at_period_end=pro_subscription.cancel_at_period_end,
-                        stripe_event_id=event_id,
+                    _sync_commercial_entitlement(
+                        pro_subscription, mapped, event_id, obj
                     )
                     db.session.commit()
                 return _ack_stripe_event(event_id, event_type)
@@ -5864,12 +5966,8 @@ def stripe_webhook():
             ).first() if sub_id else None
             if pro_subscription:
                 pro_subscription.status = "past_due"
-                upsert_pro_entitlement(
-                    pro_subscription.artisan_id,
-                    status="past_due",
-                    plan_code=pro_subscription.plan_code,
-                    stripe_subscription_id=sub_id,
-                    stripe_event_id=event_id,
+                _sync_commercial_entitlement(
+                    pro_subscription, "past_due", event_id
                 )
                 db.session.commit()
                 return _ack_stripe_event(event_id, event_type)
@@ -5912,14 +6010,8 @@ def stripe_webhook():
                 ).first()
                 if pro_subscription:
                     pro_subscription.status = "active"
-                    upsert_pro_entitlement(
-                        pro_subscription.artisan_id,
-                        status="active",
-                        plan_code=pro_subscription.plan_code,
-                        period_start=pro_subscription.current_period_start,
-                        period_end=pro_subscription.current_period_end,
-                        stripe_subscription_id=sub_id,
-                        stripe_event_id=event_id,
+                    _sync_commercial_entitlement(
+                        pro_subscription, "active", event_id
                     )
                     db.session.commit()
                     return _ack_stripe_event(event_id, event_type)
@@ -6437,44 +6529,52 @@ def admin_stripe_overview():
         return jsonify({"error": "Stripe n'est pas configuré."}), 503
 
     try:
+        def add_currency_amount(target, currency, amount):
+            code = str(currency or "").lower()
+            if not code:
+                return
+            target[code] = target.get(code, 0) + int(amount or 0)
+
         # Solde disponible
         balance = stripe.Balance.retrieve()
-        available_cents = sum(
-            b["amount"] for b in balance.get("available", []) if b["currency"] == "eur"
-        )
-        pending_cents = sum(
-            b["amount"] for b in balance.get("pending", []) if b["currency"] == "eur"
-        )
+        available_by_currency = {}
+        pending_by_currency = {}
+        for item in balance.get("available", []):
+            add_currency_amount(available_by_currency, item.get("currency"), item.get("amount"))
+        for item in balance.get("pending", []):
+            add_currency_amount(pending_by_currency, item.get("currency"), item.get("amount"))
 
         # Paiements des 30 derniers jours
         now_ts = int(datetime.now(timezone.utc).timestamp())
         thirty_days_ago = now_ts - (30 * 86400)
 
         pi_30d = stripe.PaymentIntent.list(created={"gte": thirty_days_ago}, limit=100)
-        ca_30d = 0
-        daily = {}
+        ca_30d_by_currency = {}
+        daily_by_currency = {}
         for pi in pi_30d.auto_paging_iter():
             if pi.status != "succeeded":
                 continue
-            ca_30d += pi.amount
+            currency = str(pi.currency or "").lower()
+            add_currency_amount(ca_30d_by_currency, currency, pi.amount)
             day = datetime.fromtimestamp(pi.created, tz=timezone.utc).strftime("%Y-%m-%d")
-            daily[day] = daily.get(day, 0) + pi.amount
+            day_bucket = daily_by_currency.setdefault(day, {})
+            add_currency_amount(day_bucket, currency, pi.amount)
 
         # Paiements totaux (limité aux 500 plus récents pour perf)
         pi_all = stripe.PaymentIntent.list(limit=100)
-        ca_total = 0
+        ca_total_by_currency = {}
         nb_transactions = 0
         for pi in pi_all.auto_paging_iter():
             if pi.status != "succeeded":
                 continue
-            ca_total += pi.amount
+            add_currency_amount(ca_total_by_currency, pi.currency, pi.amount)
             nb_transactions += 1
             if nb_transactions >= 500:
                 break
 
         # Abonnements actifs → MRR
         subs = stripe.Subscription.list(status="active", limit=100)
-        mrr_cents = 0
+        mrr_by_currency = {}
         nb_subs = 0
         for sub in subs.auto_paging_iter():
             nb_subs += 1
@@ -6484,26 +6584,63 @@ def admin_stripe_overview():
                 rec = price.get("recurring")
                 if rec:
                     if rec.get("interval") == "month":
-                        mrr_cents += amount
+                        add_currency_amount(mrr_by_currency, price.get("currency"), amount)
                     elif rec.get("interval") == "year":
-                        mrr_cents += int(amount / 12)
+                        add_currency_amount(
+                            mrr_by_currency,
+                            price.get("currency"),
+                            int(amount / 12),
+                        )
+
+        currencies = set(ca_total_by_currency)
+        currencies.update(ca_30d_by_currency)
+        currencies.update(mrr_by_currency)
+        currencies.update(available_by_currency)
+        currencies.update(pending_by_currency)
+        currency_totals = {
+            code.upper(): {
+                "revenue_total": round(ca_total_by_currency.get(code, 0) / 100, 2),
+                "revenue_30d": round(ca_30d_by_currency.get(code, 0) / 100, 2),
+                "mrr": round(mrr_by_currency.get(code, 0) / 100, 2),
+                "balance_available": round(available_by_currency.get(code, 0) / 100, 2),
+                "balance_pending": round(pending_by_currency.get(code, 0) / 100, 2),
+            }
+            for code in sorted(currencies)
+        }
+        euro_daily = {
+            day: amounts.get("eur", 0)
+            for day, amounts in daily_by_currency.items()
+            if amounts.get("eur")
+        }
 
         return jsonify({
             "success": True,
             "balance": {
-                "available_eur": round(available_cents / 100, 2),
-                "pending_eur": round(pending_cents / 100, 2),
+                "available_eur": round(available_by_currency.get("eur", 0) / 100, 2),
+                "pending_eur": round(pending_by_currency.get("eur", 0) / 100, 2),
+                "available_by_currency": available_by_currency,
+                "pending_by_currency": pending_by_currency,
             },
             "revenue": {
-                "ca_total_eur": round(ca_total / 100, 2),
-                "ca_30d_eur": round(ca_30d / 100, 2),
-                "mrr_eur": round(mrr_cents / 100, 2),
+                "ca_total_eur": round(ca_total_by_currency.get("eur", 0) / 100, 2),
+                "ca_30d_eur": round(ca_30d_by_currency.get("eur", 0) / 100, 2),
+                "mrr_eur": round(mrr_by_currency.get("eur", 0) / 100, 2),
                 "nb_transactions": nb_transactions,
                 "nb_subscriptions_actives": nb_subs,
+                "currency_totals": currency_totals,
             },
             "daily_30d": [
                 {"date": d, "amount_eur": round(v / 100, 2)}
-                for d, v in sorted(daily.items())
+                for d, v in sorted(euro_daily.items())
+            ],
+            "daily_30d_by_currency": [
+                {
+                    "date": day,
+                    "currency": currency.upper(),
+                    "amount": round(amount / 100, 2),
+                }
+                for day, amounts in sorted(daily_by_currency.items())
+                for currency, amount in sorted(amounts.items())
             ],
             "mode": "test" if stripe.api_key.startswith("sk_test_") else "live",
         })
@@ -6527,10 +6664,12 @@ def admin_stripe_payments():
         pis = stripe.PaymentIntent.list(limit=limit)
         items = []
         for pi in pis.auto_paging_iter():
+            currency = str(pi.currency or "").lower()
             items.append({
                 "id": pi.id,
-                "amount_eur": round(pi.amount / 100, 2),
-                "currency": pi.currency,
+                "amount_minor_units": pi.amount,
+                "amount_eur": round(pi.amount / 100, 2) if currency == "eur" else None,
+                "currency": currency,
                 "status": pi.status,
                 "description": pi.description or "",
                 "created": datetime.fromtimestamp(pi.created, tz=timezone.utc).isoformat(),
@@ -6560,15 +6699,28 @@ def admin_stripe_subscriptions():
         items = []
         for sub in subs.auto_paging_iter():
             try:
-                amount_cents = sub["items"]["data"][0]["price"]["unit_amount"] or 0
+                price = sub["items"]["data"][0]["price"]
+                amount_cents = price.get("unit_amount") or 0
+                currency = str(price.get("currency") or "").lower()
+                recurring = price.get("recurring") or {}
             except (KeyError, IndexError, TypeError):
                 amount_cents = 0
+                currency = ""
+                recurring = {}
+                price = {}
 
             items.append({
                 "id": sub.id,
                 "status": sub.status,
                 "customer": sub.get("customer"),
-                "amount_eur": round(amount_cents / 100, 2),
+                "amount_minor_units": amount_cents,
+                "amount_eur": (
+                    round(amount_cents / 100, 2) if currency == "eur" else None
+                ),
+                "currency": currency,
+                "interval": recurring.get("interval"),
+                "price": price.get("id"),
+                "plan_name": price.get("nickname") or price.get("product"),
                 "created": datetime.fromtimestamp(sub.created, tz=timezone.utc).isoformat(),
                 "current_period_end": (
                     datetime.fromtimestamp(sub.current_period_end, tz=timezone.utc).isoformat()
@@ -6583,6 +6735,163 @@ def admin_stripe_subscriptions():
     except stripe.error.StripeError as exc:
         logger.exception("Erreur Stripe subscriptions: %s", exc)
         return jsonify({"error": f"Erreur Stripe : {str(exc)}"}), 502
+
+
+@app.route("/api/admin/stripe/finance", methods=["GET"])
+@require_admin
+def admin_stripe_finance():
+    """Lecture Stripe centralisée pour le cockpit BâtiAdmin."""
+    if not stripe.api_key:
+        return jsonify({
+            "connection": "not_configured",
+            "balance": {"available": [], "pending": []},
+            "payments": [],
+            "subscriptions": [],
+            "invoices": [],
+            "refunds": [],
+            "fees": [],
+            "last_sync": None,
+            "errors": ["Stripe n'est pas configuré dans Agent BTP."],
+        }), 503
+
+    result = {
+        "connection": "configured",
+        "balance": {"available": [], "pending": []},
+        "payments": [],
+        "subscriptions": [],
+        "invoices": [],
+        "refunds": [],
+        "fees": [],
+        "last_sync": datetime.now(timezone.utc).isoformat(),
+        "errors": [],
+    }
+
+    def list_items(resource, **params):
+        response = resource.list(limit=100, **params)
+        items = []
+        for item in response.auto_paging_iter():
+            items.append(item)
+            if len(items) >= 500:
+                break
+        return items
+
+    def reference_id(value):
+        return value.get("id") if hasattr(value, "get") else value
+
+    requests = (
+        ("balance", lambda: stripe.Balance.retrieve()),
+        ("payments", lambda: list_items(stripe.Charge)),
+        ("subscriptions", lambda: list_items(stripe.Subscription, status="all")),
+        ("invoices", lambda: list_items(stripe.Invoice)),
+        ("refunds", lambda: list_items(stripe.Refund)),
+        ("fees", lambda: list_items(stripe.BalanceTransaction)),
+    )
+    successful_components = 0
+    for component, fetch in requests:
+        try:
+            data = fetch()
+            successful_components += 1
+            if component == "balance":
+                result["balance"] = {
+                    bucket: [{
+                        "amount": item.get("amount"),
+                        "currency": item.get("currency"),
+                    } for item in data.get(bucket, [])]
+                    for bucket in ("available", "pending")
+                }
+            elif component == "payments":
+                for charge in data:
+                    billing = charge.get("billing_details") or {}
+                    result["payments"].append({
+                        "id": charge.get("id"),
+                        "amount": charge.get("amount"),
+                        "currency": charge.get("currency"),
+                        "status": charge.get("status"),
+                        "created": charge.get("created"),
+                        "customer": charge.get("customer"),
+                        "customer_email": billing.get("email"),
+                        "description": charge.get("description"),
+                        "fee": None,
+                    })
+            elif component == "subscriptions":
+                for subscription in data:
+                    raw_items = subscription.get("items", {}).get("data", [])
+                    items = []
+                    first_price = {}
+                    for item in raw_items:
+                        price = item.get("price") or {}
+                        if not first_price:
+                            first_price = price
+                        items.append({
+                            "id": item.get("id"),
+                            "quantity": item.get("quantity"),
+                            "price": {
+                                "id": price.get("id"),
+                                "unit_amount": price.get("unit_amount"),
+                                "currency": price.get("currency"),
+                                "nickname": price.get("nickname"),
+                                "recurring": {
+                                    "interval": (price.get("recurring") or {}).get("interval"),
+                                    "interval_count": (
+                                        (price.get("recurring") or {}).get("interval_count")
+                                    ),
+                                },
+                                "product": reference_id(price.get("product")),
+                            },
+                        })
+                    recurring = first_price.get("recurring") or {}
+                    result["subscriptions"].append({
+                        "id": subscription.get("id"),
+                        "status": subscription.get("status"),
+                        "customer": subscription.get("customer"),
+                        "customer_email": None,
+                        "current_period_start": subscription.get("current_period_start"),
+                        "current_period_end": subscription.get("current_period_end"),
+                        "cancel_at_period_end": subscription.get("cancel_at_period_end"),
+                        "amount": first_price.get("unit_amount"),
+                        "currency": first_price.get("currency"),
+                        "interval": recurring.get("interval"),
+                        "price": first_price.get("id"),
+                        "plan_name": first_price.get("nickname") or reference_id(first_price.get("product")),
+                        "items": {"data": items},
+                    })
+            elif component == "invoices":
+                result["invoices"] = [{
+                    "id": invoice.get("id"),
+                    "amount_due": invoice.get("amount_due"),
+                    "amount_paid": invoice.get("amount_paid"),
+                    "currency": invoice.get("currency"),
+                    "status": invoice.get("status"),
+                    "created": invoice.get("created"),
+                } for invoice in data]
+            elif component == "refunds":
+                result["refunds"] = [{
+                    "id": refund.get("id"),
+                    "amount": refund.get("amount"),
+                    "currency": refund.get("currency"),
+                    "status": refund.get("status"),
+                    "created": refund.get("created"),
+                    "charge": refund.get("charge"),
+                    "payment_intent": refund.get("payment_intent"),
+                    "reason": refund.get("reason"),
+                } for refund in data]
+            elif component == "fees":
+                result["fees"] = [{
+                    "id": transaction.get("id"),
+                    "amount": transaction.get("amount"),
+                    "fee": transaction.get("fee"),
+                    "net": transaction.get("net"),
+                    "currency": transaction.get("currency"),
+                    "type": transaction.get("type"),
+                    "created": transaction.get("created"),
+                } for transaction in data]
+        except stripe.error.StripeError as exc:
+            logger.exception("Échec du composant Stripe centralisé %s.", component)
+            result["errors"].append(f"{component}: {type(exc).__name__}")
+
+    if result["errors"]:
+        result["connection"] = "partial" if successful_components else "error"
+    return jsonify(result)
 
 # ============================================================
 # MOT DE PASSE

@@ -18,6 +18,13 @@ os.environ["DATABASE_URL"] = (
 )
 os.environ["IS_TEST_MODE"] = "true"
 os.environ["LEAD_PAYMENTS_ENABLED"] = "false"
+os.environ["BILLING_CHECKOUT_ENABLED"] = "false"
+os.environ["STRIPE_PRICE_LAZ_SOLO"] = ""
+os.environ["STRIPE_PRICE_LAZ_EQUIPE"] = ""
+os.environ["LAZ_SOLO_PRICE_CENTS"] = ""
+os.environ["LAZ_EQUIPE_PRICE_CENTS"] = ""
+os.environ["STRIPE_PRICE_PRO_INDEPENDANT"] = ""
+os.environ["STRIPE_PRICE_PRO_EQUIPE"] = ""
 os.environ["STRIPE_SECRET_KEY"] = "sk_test_entitlements_mock"
 os.environ["AI_PROVIDER"] = "gemini"
 
@@ -44,6 +51,7 @@ from entitlements import (
     ensure_catalogue_seeded,
     get_effective_rights,
     resolve_stripe_price_id,
+    upsert_laz_entitlement,
     upsert_pro_entitlement,
 )
 
@@ -157,13 +165,13 @@ class EntitlementRegistryTests(unittest.TestCase):
         self.assertEqual(plans["pro_independant"].max_users, 1)
         self.assertTrue(plans["pro_independant"].includes_laz)
         self.assertTrue(plans["pro_independant"].includes_pro)
-        self.assertTrue(plans["pro_independant"].active_for_sale)
+        self.assertFalse(plans["pro_independant"].active_for_sale)
 
         self.assertEqual(plans["pro_equipe"].price_cents, 4999)
         self.assertEqual(plans["pro_equipe"].max_users, 10)
         self.assertTrue(plans["pro_equipe"].includes_laz)
         self.assertTrue(plans["pro_equipe"].includes_pro)
-        self.assertTrue(plans["pro_equipe"].active_for_sale)
+        self.assertFalse(plans["pro_equipe"].active_for_sale)
 
         # Les offres Laz n'ont pas de prix fixe et ne sont pas vendables.
         for code in ("laz_solo", "laz_equipe", "marketplace"):
@@ -186,14 +194,40 @@ class EntitlementRegistryTests(unittest.TestCase):
         self.assertFalse(plans["laz_solo"]["active_for_sale"])
         self.assertIsNone(plans["laz_equipe"]["price_cents"])
         self.assertFalse(plans["laz_equipe"]["active_for_sale"])
-        self.assertEqual(plans["pro_independant"]["price_cents"], 1999)
-        self.assertEqual(plans["pro_equipe"]["price_cents"], 4999)
+        self.assertIsNone(plans["pro_independant"]["price_cents"])
+        self.assertIsNone(plans["pro_equipe"]["price_cents"])
         # Aucun price ID Stripe n'est expose publiquement.
         for plan in response.json["plans"]:
             self.assertNotIn("stripe_price_id", plan)
 
+    def test_public_catalogue_hides_amount_until_offer_is_approved(self):
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_PRO_INDEPENDANT": "price_indep",
+        }):
+            response = self.client.get("/api/public/v1/plans")
+
+        self.assertEqual(response.status_code, 200)
+        plans = {plan["code"]: plan for plan in response.json["plans"]}
+        self.assertTrue(plans["pro_independant"]["active_for_sale"])
+        self.assertEqual(plans["pro_independant"]["price_cents"], 1999)
+        self.assertFalse(plans["pro_equipe"]["active_for_sale"])
+        self.assertIsNone(plans["pro_equipe"]["price_cents"])
+
     def test_laz_offers_cannot_be_subscribed_409(self):
         artisan_id = self.create_artisan()
+        with agent.app.app_context(), patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_LAZ_SOLO": "price_lazsolo",
+            "STRIPE_PRICE_LAZ_EQUIPE": "price_lazteam",
+        }):
+            ensure_catalogue_seeded()
+            laz_plans = {
+                plan.code: plan.active_for_sale
+                for plan in PlanDefinition.query.all()
+                if plan.code.startswith("laz_")
+            }
+        self.assertFalse(any(laz_plans.values()))
         for plan_code in ("laz_solo", "laz_equipe", "marketplace"):
             response = self.client.post(
                 "/api/pro/v1/checkout",
@@ -219,8 +253,20 @@ class EntitlementRegistryTests(unittest.TestCase):
             url="https://checkout.stripe.test/session",
             expires_at=int(time.time()) + 3600,
         )
-        with patch.dict(os.environ, {"STRIPE_PRICE_PRO_EQUIPE": "price_equipe_test"}), patch.object(
+        with patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_PRO_EQUIPE": "price_equipetest",
+        }), patch.object(
             agent.stripe, "api_key", "sk_test_placeholder"
+        ), patch.object(
+            agent.stripe.Price,
+            "retrieve",
+            return_value={
+                "active": True,
+                "unit_amount": 4999,
+                "currency": "eur",
+                "recurring": {"interval": "month", "interval_count": 1},
+            },
         ), patch("agent.stripe.checkout.Session.create", return_value=checkout) as create:
             response = self.client.post(
                 "/api/pro/v1/checkout",
@@ -231,7 +277,7 @@ class EntitlementRegistryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             create.call_args.kwargs["line_items"],
-            [{"price": "price_equipe_test", "quantity": 1}],
+            [{"price": "price_equipetest", "quantity": 1}],
         )
         with agent.app.app_context():
             subscription = ProSubscription.query.filter_by(
@@ -239,26 +285,111 @@ class EntitlementRegistryTests(unittest.TestCase):
             ).one()
             self.assertEqual(subscription.plan_code, "pro_equipe")
 
-    def test_resolve_stripe_price_id_precedence_and_laz_never_invented(self):
+    def test_sale_requires_feature_gate_and_plan_specific_price_id(self):
+        with agent.app.app_context(), patch.dict(os.environ, {
+            "BILLING_CHECKOUT_ENABLED": "true",
+            "STRIPE_PRICE_PRO_INDEPENDANT": "price_indep",
+            "STRIPE_PRICE_PRO_EQUIPE": "",
+        }):
+            ensure_catalogue_seeded()
+            plans = {
+                plan.code: plan.active_for_sale
+                for plan in PlanDefinition.query.all()
+            }
+
+        self.assertTrue(plans["pro_independant"])
+        self.assertFalse(plans["pro_equipe"])
+        self.assertFalse(plans["laz_solo"])
+        self.assertFalse(plans["laz_equipe"])
+
+    def test_resolve_stripe_price_id_requires_exact_plan_variable(self):
         with agent.app.app_context():
             with patch.dict(os.environ, {
+                "BILLING_CHECKOUT_ENABLED": "true",
                 "STRIPE_PRICE_PRO_INDEPENDANT": "price_indep",
                 "STRIPE_PRICE_BATISWIFT_PRO": "price_legacy",
             }):
                 self.assertEqual(resolve_stripe_price_id("pro_independant"), "price_indep")
-                # Repli sur l'ancienne variable pour les offres Pro.
-                self.assertEqual(resolve_stripe_price_id("pro_equipe"), "price_legacy")
-            with patch.dict(os.environ, {"STRIPE_PRICE_BATISWIFT_PRO": "price_legacy"}):
-                self.assertEqual(resolve_stripe_price_id("pro_independant"), "price_legacy")
-            # Les offres Laz ne peuvent pas avoir de price ID invente.
+                self.assertIsNone(resolve_stripe_price_id("pro_equipe"))
             with patch.dict(os.environ, {
-                "STRIPE_PRICE_PRO_INDEPENDANT": "price_indep",
-                "STRIPE_PRICE_PRO_EQUIPE": "price_equipe",
                 "STRIPE_PRICE_BATISWIFT_PRO": "price_legacy",
+                "STRIPE_PRICE_LAZ_SOLO": "prices/price_candidate",
             }):
+                self.assertIsNone(resolve_stripe_price_id("pro_independant"))
                 self.assertIsNone(resolve_stripe_price_id("laz_solo"))
-                self.assertIsNone(resolve_stripe_price_id("laz_equipe"))
+            # Les IDs Laz ne sont acceptés que sous forme littérale et
+            # spécifique à l'offre ; sans prix mensuel confirmé, elles restent fermées.
+            with patch.dict(os.environ, {
+                "STRIPE_PRICE_LAZ_SOLO": "price_lazsolo",
+                "STRIPE_PRICE_LAZ_EQUIPE": "price_lazteam",
+            }):
+                self.assertEqual(resolve_stripe_price_id("laz_solo"), "price_lazsolo")
+                self.assertEqual(resolve_stripe_price_id("laz_equipe"), "price_lazteam")
                 self.assertIsNone(resolve_stripe_price_id("marketplace"))
+
+    def test_laz_subscription_derives_laz_without_pro_entitlement(self):
+        artisan_id = self.create_artisan()
+        with agent.app.app_context():
+            db.session.add(ProSubscription(
+                artisan_id=artisan_id,
+                stripe_checkout_session_id=f"cs_{uuid.uuid4().hex}",
+                stripe_subscription_id=f"sub_{uuid.uuid4().hex}",
+                status="active",
+                plan_code="laz_solo",
+            ))
+            db.session.commit()
+
+            rights = get_effective_rights(artisan_id)
+            laz = Entitlement.query.filter_by(
+                artisan_id=artisan_id, right="laz", status="active"
+            ).one()
+            pro_count = Entitlement.query.filter_by(
+                artisan_id=artisan_id, right="pro", status="active"
+            ).count()
+
+        self.assertTrue(rights["laz_active"])
+        self.assertFalse(rights["pro_active"])
+        self.assertEqual(rights["plan"], "laz_solo")
+        self.assertEqual(laz.plan_source, "laz_solo")
+        self.assertEqual(pro_count, 0)
+
+    def test_laz_entitlement_upsert_is_single_and_computes_laz_rights(self):
+        artisan_id = self.create_artisan()
+        period_end = _utcnow() + timedelta(days=30)
+        with agent.app.app_context():
+            first = upsert_laz_entitlement(
+                artisan_id,
+                status="active",
+                plan_code="laz_solo",
+                period_end=period_end,
+                stripe_subscription_id="sub_laz_test",
+            )
+            duplicate = Entitlement(
+                artisan_id=artisan_id,
+                right="laz",
+                status="active",
+                plan_source="laz_equipe",
+            )
+            db.session.add(duplicate)
+            db.session.commit()
+            upsert_laz_entitlement(
+                artisan_id,
+                status="active",
+                plan_code="laz_solo",
+                period_end=period_end,
+                stripe_subscription_id="sub_laz_test",
+            )
+            db.session.commit()
+            laz_rows = Entitlement.query.filter_by(
+                artisan_id=artisan_id, right="laz", status="active"
+            ).all()
+            rights = get_effective_rights(artisan_id)
+
+        self.assertEqual(len(laz_rows), 1)
+        self.assertEqual(first.id, laz_rows[0].id)
+        self.assertTrue(rights["laz_active"])
+        self.assertFalse(rights["pro_active"])
+        self.assertEqual(rights["plan"], "laz_solo")
 
     # ─── c) Report des jours Laz non utilises ─────────────────
 
@@ -828,6 +959,29 @@ class EntitlementRegistryTests(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 404)
 
+            with agent.app.app_context():
+                artisan = db.session.get(Artisan, artisan_id)
+                artisan.auth0_issuer = "https://identity.example/"
+                artisan.auth0_sub = "auth0|owner-123"
+                db.session.commit()
+            response = self.client.get(
+                "/api/internal/v1/entitlements",
+                query_string={
+                    "auth0_issuer": "https://identity.example/",
+                    "auth0_sub": "auth0|owner-123",
+                },
+                headers={"X-Ecosystem-Key": "ecosystem_test_key"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json["artisan_id"], artisan_id)
+            self.assertTrue(response.json["pro_active"])
+
+            partial_identity = self.client.get(
+                "/api/internal/v1/entitlements?auth0_sub=auth0%7Cowner-123",
+                headers={"X-Ecosystem-Key": "ecosystem_test_key"},
+            )
+            self.assertEqual(partial_identity.status_code, 400)
+
 
     # ─── Cohérence des décisions (parcours a, c, e) ───────────
 
@@ -983,12 +1137,11 @@ class EntitlementRegistryTests(unittest.TestCase):
             plan = PlanDefinition.query.filter_by(code="pro_equipe").one()
             plan.max_users = 99  # divergence simulee
             db.session.commit()
-            entitlements._catalogue_seeded = False
             ensure_catalogue_seeded()
             plan = PlanDefinition.query.filter_by(code="pro_equipe").one()
             self.assertEqual(plan.max_users, 10)
             pure = {d["code"]: d for d in catalogue_definitions()}
-            self.assertEqual(plan.to_public_dict(), pure["pro_equipe"])
+            self.assertEqual(plan.to_catalogue_dict(), pure["pro_equipe"])
 
 
 if __name__ == "__main__":

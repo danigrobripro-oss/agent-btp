@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -35,20 +36,52 @@ def _utcnow():
 
 # Variables d'environnement portant les price IDs Stripe par offre.
 _PLAN_PRICE_ENV_VARS = {
+    "laz_solo": "STRIPE_PRICE_LAZ_SOLO",
+    "laz_equipe": "STRIPE_PRICE_LAZ_EQUIPE",
     "pro_independant": "STRIPE_PRICE_PRO_INDEPENDANT",
     "pro_equipe": "STRIPE_PRICE_PRO_EQUIPE",
 }
-# Ancienne variable unique, encore supportee pour compatibilite de configuration.
+# Retained only to identify existing legacy subscriptions; never used for new sales.
 LEGACY_PRICE_ENV_VAR = "STRIPE_PRICE_BATISWIFT_PRO"
-_PRO_PLAN_CODES = {"pro_independant", "pro_equipe"}
+_BILLING_ENABLED_ENV_VAR = "BILLING_CHECKOUT_ENABLED"
+
+
+def _billing_checkout_enabled():
+    return os.environ.get(_BILLING_ENABLED_ENV_VAR, "").strip().lower() == "true"
+
+
+def _configured_price_id(plan_code):
+    env_var = _PLAN_PRICE_ENV_VARS.get(plan_code)
+    if not env_var:
+        return None
+    value = os.environ.get(env_var, "").strip()
+    if not re.fullmatch(r"price_[A-Za-z0-9]+", value):
+        return None
+    return value
+
+
+def _plan_is_for_sale(plan_code, price_cents):
+    return bool(
+        _billing_checkout_enabled()
+        and price_cents is not None
+        and _configured_price_id(plan_code)
+    )
+
+
+def _configured_price_cents(env_var):
+    try:
+        amount = int(os.environ.get(env_var, "").strip())
+    except (TypeError, ValueError):
+        return None
+    return amount if amount > 0 else None
 
 
 def catalogue_definitions():
     """Catalogue pur des offres. Relit la configuration env a chaque appel.
 
-    Les offres Laz n'ont pas de prix fixe (price_cents None) et ne sont pas
-    commercialisables tant que active_for_sale est False : aucun price ID
-    Stripe ne doit etre invente pour elles.
+    Les offres Laz restent sans montant par défaut. Elles ne deviennent
+    commercialisables qu'avec un montant mensuel positif validé, leur Price ID
+    spécifique et l'activation explicite du checkout.
     """
     try:
         laz_equipe_max_users = int(os.environ.get("LAZ_EQUIPE_MAX_USERS", "") or 0)
@@ -56,6 +89,8 @@ def catalogue_definitions():
         laz_equipe_max_users = 0
     if laz_equipe_max_users <= 0:
         laz_equipe_max_users = 5
+    laz_solo_price_cents = _configured_price_cents("LAZ_SOLO_PRICE_CENTS")
+    laz_equipe_price_cents = _configured_price_cents("LAZ_EQUIPE_PRICE_CENTS")
     return [
         {
             "code": "marketplace",
@@ -74,36 +109,36 @@ def catalogue_definitions():
         {
             "code": "laz_solo",
             "name": "Laz Solo",
-            "description": (
-                "Offre Laz solo. Prix non fixe : non commercialisable pour le moment."
-            ),
-            "price_cents": None,
+            "description": "Offre Laz Solo. Tarif mensuel à confirmer.",
+            "price_cents": laz_solo_price_cents,
             "currency": "eur",
-            "interval": None,
+            "interval": "month",
             "max_users": 1,
             "includes_laz": True,
             "includes_pro": False,
-            "active_for_sale": False,
+            "active_for_sale": _plan_is_for_sale(
+                "laz_solo", laz_solo_price_cents
+            ),
         },
         {
             "code": "laz_equipe",
             "name": "Laz Equipe",
-            "description": (
-                "Offre Laz equipe. Prix non fixe : non commercialisable pour le moment."
-            ),
-            "price_cents": None,
+            "description": "Offre Laz Équipe. Tarif mensuel à confirmer.",
+            "price_cents": laz_equipe_price_cents,
             "currency": "eur",
-            "interval": None,
+            "interval": "month",
             "max_users": laz_equipe_max_users,
             "includes_laz": True,
             "includes_pro": False,
-            "active_for_sale": False,
+            "active_for_sale": _plan_is_for_sale(
+                "laz_equipe", laz_equipe_price_cents
+            ),
         },
         {
             "code": "pro_independant",
             "name": "Pro Independant",
             "description": (
-                "Agent IA Pro + Laz, 1 utilisateur. 19,99 EUR HT/mois."
+                "Agent IA Pro + Laz, 1 utilisateur."
             ),
             "price_cents": 1999,
             "currency": "eur",
@@ -111,14 +146,13 @@ def catalogue_definitions():
             "max_users": 1,
             "includes_laz": True,
             "includes_pro": True,
-            "active_for_sale": True,
+            "active_for_sale": _plan_is_for_sale("pro_independant", 1999),
         },
         {
             "code": "pro_equipe",
             "name": "Pro Equipe",
             "description": (
                 "Agent IA Pro + Laz, jusqu'a 10 utilisateurs (proprietaire compris)."
-                " 49,99 EUR HT/mois."
             ),
             "price_cents": 4999,
             "currency": "eur",
@@ -126,7 +160,7 @@ def catalogue_definitions():
             "max_users": 10,
             "includes_laz": True,
             "includes_pro": True,
-            "active_for_sale": True,
+            "active_for_sale": _plan_is_for_sale("pro_equipe", 4999),
         },
     ]
 
@@ -149,7 +183,7 @@ class PlanDefinition(db.Model):
     code = db.Column(db.String(50), unique=True, nullable=False)
     name = db.Column(db.String(100), nullable=False)
     description = db.Column(db.Text, nullable=True)
-    # Prix en cents HT. NULL pour les offres Laz dont le prix n'est pas fixe.
+    # Prix en centimes HT ; les montants Laz ne sont définis qu'après validation.
     price_cents = db.Column(db.Integer, nullable=True)
     currency = db.Column(db.String(3), nullable=False, default="eur")
     interval = db.Column(db.String(20), nullable=True)  # "month" pour les abonnements
@@ -157,15 +191,16 @@ class PlanDefinition(db.Model):
     includes_laz = db.Column(db.Boolean, nullable=False, default=False)
     includes_pro = db.Column(db.Boolean, nullable=False, default=False)
     active_for_sale = db.Column(db.Boolean, nullable=False, default=False)
-    # Price ID Stripe resolve par env (STRIPE_PRICE_PRO_*) ou legacy.
+    # Price ID Stripe mémorisé pour audit ; les nouvelles ventes utilisent
+    # uniquement la variable spécifique à chaque offre.
     stripe_price_id = db.Column(db.String(255), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=_utcnow)
     updated_at = db.Column(
         db.DateTime, nullable=False, default=_utcnow, onupdate=_utcnow
     )
 
-    def to_public_dict(self):
-        """Representation publique : jamais de price ID Stripe expose."""
+    def to_catalogue_dict(self):
+        """Internal catalog representation, including the unadvertised amount."""
         return {
             "code": self.code,
             "name": self.name,
@@ -178,6 +213,13 @@ class PlanDefinition(db.Model):
             "includes_pro": self.includes_pro,
             "active_for_sale": self.active_for_sale,
         }
+
+    def to_public_dict(self):
+        """Representation publique : aucun ID ni prix non approuvé n'est exposé."""
+        data = self.to_catalogue_dict()
+        if not self.active_for_sale:
+            data["price_cents"] = None
+        return data
 
 
 class Entitlement(db.Model):
@@ -360,51 +402,48 @@ def seed_plan_catalogue():
     db.session.commit()
 
 
-_catalogue_seeded = False
-
-
 def ensure_catalogue_seeded():
-    """Seed du catalogue au premier usage du processus.
+    """Synchronise idempotemment le catalogue avec sa configuration courante.
 
     Le catalogue en base (PlanDefinition, source de la page tarifs publique
     /api/public/v1/plans) est resynchronise des qu'il diverge du catalogue
     pur (catalogue_definitions, configurable par env) : l'API publique des
     offres et l'API interne des droits (max_users via compute_effective_
     rights, can_add_member) restent ainsi coherentes entre elles. La
-    resynchronisation est un upsert idempotent : aucune donnee n'est
-    supprimee.
+    resynchronisation à chaque lecture permet aux changements de configuration
+    de disponibilité d'être pris en compte sans redémarrage. L'upsert ne
+    supprime aucune donnée.
     """
-    global _catalogue_seeded
-    if _catalogue_seeded:
-        return
-    _catalogue_seeded = True
     pure = {
         definition["code"]: definition for definition in catalogue_definitions()
     }
     stored = {
-        plan.code: plan.to_public_dict() for plan in PlanDefinition.query.all()
+        plan.code: plan.to_catalogue_dict() for plan in PlanDefinition.query.all()
     }
     if stored != pure:
         seed_plan_catalogue()
 
 
 def resolve_stripe_price_id(plan_code):
-    """Price ID Stripe d'une offre : env specifique > env legacy > base.
+    """Resolve only a plan-specific, syntactically valid environment Price ID.
 
-    L'ancienne variable STRIPE_PRICE_BATISWIFT_PRO reste supportee pour les
-    offres Pro. Aucune valeur n'est inventee pour les offres Laz.
+    Legacy or database values remain stored for audit/history, but are never
+    enough to expose or launch a new offer.
     """
-    env_var = _PLAN_PRICE_ENV_VARS.get(plan_code)
-    if env_var:
-        value = os.environ.get(env_var, "").strip()
-        if value:
-            return value
-    if plan_code in _PRO_PLAN_CODES:
-        legacy = os.environ.get(LEGACY_PRICE_ENV_VAR, "").strip()
-        if legacy:
-            return legacy
-    plan = PlanDefinition.query.filter_by(code=plan_code).first()
-    return plan.stripe_price_id if plan is not None else None
+    return _configured_price_id(plan_code)
+
+
+def plan_code_for_price_id(price_id, fallback=None):
+    """Map a configured Stripe Price ID to its central plan code."""
+    if not price_id:
+        return None
+    for plan_code in _PLAN_PRICE_ENV_VARS:
+        if _configured_price_id(plan_code) == price_id:
+            return plan_code
+    legacy = os.environ.get(LEGACY_PRICE_ENV_VAR, "").strip()
+    if legacy and legacy == price_id:
+        return fallback or "pro_independant"
+    return None
 
 
 # ============================================================
@@ -428,30 +467,31 @@ def record_subscription_event(
 
 
 def derive_missing_pro_entitlement(artisan_id):
-    """Migration des droits a la lecture, sans suppression de donnees.
+    """Derive a missing entitlement from an active legacy subscription.
 
-    Si aucun entitlement Pro n'existe pour un artisan mais qu'un
-    ProSubscription actif existe (systeme central), derive l'entitlement
-    depuis cet evenement. Les champs legacy Artisan.plan/subscription_active
-    ne derivent PAS d'entitlement : ils ne donnent aucun droit, le registre
-    central (Entitlement) est l'unique reference des acces Pro.
+    Laz-only subscriptions must remain Laz entitlements; only the combined Pro
+    plans create a Pro entitlement. Legacy Artisan.plan fields grant no rights.
     """
-    existing = Entitlement.query.filter_by(
-        artisan_id=artisan_id, right="pro"
-    ).first()
-    if existing is not None:
-        return existing
     subscription = (
         ProSubscription.query.filter_by(artisan_id=artisan_id, status="active")
         .order_by(ProSubscription.updated_at.desc())
         .first()
     )
     if subscription is None:
-        return None
+        return Entitlement.query.filter_by(
+            artisan_id=artisan_id, right="pro"
+        ).first()
+    plan_code = subscription.plan_code or "pro_independant"
+    right = "laz" if plan_code in {"laz_solo", "laz_equipe"} else "pro"
+    existing = Entitlement.query.filter_by(
+        artisan_id=artisan_id, right=right
+    ).first()
+    if existing is not None:
+        return existing
     entitlement = Entitlement(
         artisan_id=artisan_id,
-        right="pro",
-        plan_source=subscription.plan_code or "pro_independant",
+        right=right,
+        plan_source=plan_code,
         status="active",
         current_period_start=subscription.current_period_start,
         current_period_end=subscription.current_period_end,
@@ -751,6 +791,71 @@ def upsert_pro_entitlement(
     return entitlement
 
 
+def upsert_laz_entitlement(
+    artisan_id,
+    *,
+    status,
+    plan_code=None,
+    period_start=None,
+    period_end=None,
+    stripe_subscription_id=None,
+    cancel_at_period_end=False,
+    stripe_event_id=None,
+    commit=False,
+):
+    """Unique write for a standalone Laz subscription in the central registry."""
+    entitlement = (
+        Entitlement.query.filter_by(artisan_id=artisan_id, right="laz")
+        .order_by(Entitlement.id)
+        .first()
+    )
+    is_new = entitlement is None
+    if is_new:
+        entitlement = Entitlement(artisan_id=artisan_id, right="laz")
+        db.session.add(entitlement)
+    entitlement.plan_source = plan_code or entitlement.plan_source or "laz_solo"
+    entitlement.status = status
+    if period_start is not None:
+        entitlement.current_period_start = period_start
+    if period_end is not None:
+        entitlement.current_period_end = period_end
+    elif status == "active":
+        entitlement.current_period_end = None
+    if stripe_subscription_id:
+        entitlement.stripe_subscription_id = stripe_subscription_id
+    entitlement.cancel_at_period_end = bool(cancel_at_period_end)
+
+    if status == "active":
+        for other in Entitlement.query.filter_by(
+            artisan_id=artisan_id, right="laz", status="active"
+        ).all():
+            if other.id != entitlement.id:
+                other.status = "canceled"
+                record_subscription_event(
+                    artisan_id,
+                    "laz_deduplicated",
+                    plan_code=other.plan_source,
+                    details={"kept_entitlement_id": entitlement.id},
+                )
+
+    event_type = "laz_started" if is_new else (
+        "laz_canceled" if status == "canceled" else "laz_updated"
+    )
+    details = {"status": status, "plan": entitlement.plan_source}
+    if period_end is not None:
+        details["current_period_end"] = period_end.isoformat()
+    record_subscription_event(
+        artisan_id,
+        event_type,
+        plan_code=entitlement.plan_source,
+        stripe_event_id=stripe_event_id,
+        details=details,
+    )
+    if commit:
+        db.session.commit()
+    return entitlement
+
+
 def upsert_ai_module_entitlement(
     artisan_id,
     module_id,
@@ -888,10 +993,9 @@ def register_entitlement_routes(app, user_rate_limit=None):
         (secrets.compare_digest) : 401 si absente/incorrecte, 503 si la cle
         n'est pas configuree (fail-closed, notamment en production).
 
-        L'artisan est designate par `artisan_id` (entier) ou, en alternative,
-        par `laz_company_id` : la connexion Lazy (table LazConnection)
-        resout alors l'artisan associe. 404 si aucune connexion Lazy ne
-        correspond. Aucun jeton Lazy n'est jamais expose dans la reponse.
+        L'artisan est désigné par `artisan_id`, par `laz_company_id` via la
+        connexion déléguée existante, ou par le couple Auth0 vérifié
+        `auth0_issuer`/`auth0_sub`. Aucun jeton Lazy n'est exposé.
         """
         expected = os.environ.get("ECOSYSTEM_API_KEY", "").strip()
         if not expected:
@@ -901,6 +1005,24 @@ def register_entitlement_routes(app, user_rate_limit=None):
             return jsonify({"error": "Cle ecosysteme invalide."}), 401
         raw_artisan_id = (request.args.get("artisan_id") or "").strip()
         raw_laz_company_id = (request.args.get("laz_company_id") or "").strip()
+        raw_auth0_issuer = (request.args.get("auth0_issuer") or "").strip()
+        raw_auth0_sub = (request.args.get("auth0_sub") or "").strip()
+        identity_requested = bool(raw_auth0_issuer or raw_auth0_sub)
+        if identity_requested and not (raw_auth0_issuer and raw_auth0_sub):
+            return jsonify({
+                "error": "auth0_issuer et auth0_sub doivent être fournis ensemble."
+            }), 400
+        selector_count = sum(
+            bool(value)
+            for value in (raw_artisan_id, raw_laz_company_id, identity_requested)
+        )
+        if selector_count != 1:
+            return jsonify({
+                "error": (
+                    "Fournissez un seul sélecteur : artisan_id, laz_company_id "
+                    "ou identité Auth0."
+                )
+            }), 400
 
         if raw_artisan_id:
             if not raw_artisan_id.isdigit():
@@ -915,9 +1037,21 @@ def register_entitlement_routes(app, user_rate_limit=None):
             if connection is None:
                 return jsonify({"error": "Connexion Lazy introuvable."}), 404
             artisan_id = connection.artisan_id
+        elif identity_requested:
+            artisan = Artisan.query.filter_by(
+                auth0_issuer=raw_auth0_issuer,
+                auth0_sub=raw_auth0_sub,
+            ).first()
+            if artisan is None:
+                return jsonify({"error": "Identité BâtiSwift introuvable."}), 404
+            artisan_id = artisan.id
         else:
             return jsonify(
-                {"error": "artisan_id ou laz_company_id requis."}
+                {
+                    "error": (
+                        "artisan_id, laz_company_id ou identité Auth0 requis."
+                    )
+                }
             ), 400
         rights = get_effective_rights(artisan_id)
         return jsonify({"artisan_id": artisan_id, **rights})
