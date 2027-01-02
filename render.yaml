@@ -44,14 +44,13 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.6-flash
-      # Cloudflare Workers AI (agent central Pro). Opt-in : sans ces variables,
-      # les appels Pro renvoient 503 (aucun repli automatique, par conception).
-      - key: CLOUDFLARE_API_TOKEN
+      # Scaleway Generative APIs - Serverless (agent central Pro). Opt-in :
+      # sans SCALEWAY_API_KEY, les appels Pro renvoient 503 (aucun repli
+      # automatique vers Gemini, qui reste dédié aux flux multimodaux).
+      - key: SCALEWAY_API_KEY
         sync: false
-      - key: CLOUDFLARE_ACCOUNT_ID
-        sync: false
-      - key: CLOUDFLARE_AI_MODEL
-        sync: false
+      - key: SCALEWAY_MODEL
+        value: llama-3.3-70b-instruct
       - key: OPENAI_COMPATIBLE_BASE_URL
         sync: false
       - key: OPENAI_COMPATIBLE_API_KEY
@@ -103,7 +102,7 @@ services:
       - key: PRO_TOKEN_ENC_KEY
         sync: false
       - key: PRO_AI_PROVIDER
-        value: cloudflare
+        value: scaleway
       - key: ECOSYSTEM_API_KEY
         sync: false
       - key: RUN_SCHEDULER

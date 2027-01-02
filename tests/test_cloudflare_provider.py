@@ -260,14 +260,14 @@ def test_run_text_provider_cloudflare_500_message_genrique():
             ai_services.run_text("Test", provider="cloudflare")
 
 
-def test_pro_routes_agent_central_route_vers_cloudflare():
-    """Les 4 appels de pro_chat passent par Cloudflare (3 principaux + 1 synthèse Laz) ;
+def test_pro_routes_agent_central_route_vers_scaleway():
+    """Les 4 appels de pro_chat passent par PRO_AI_PROVIDER (Scaleway par défaut) ;
     l'extraction de documents Pro (multimodal) reste sur la chaîne par défaut."""
     from pathlib import Path
     source = Path("pro_routes.py").read_text(encoding="utf-8")
     assert source.count("provider=PRO_AI_PROVIDER") == 4
     import ai_services
-    assert ai_services.PRO_AI_PROVIDER == "cloudflare"
+    assert ai_services.PRO_AI_PROVIDER == "scaleway"
     assert "run_text(prompt, [(mime_type, data)])" in source  # documents inchangés
 
 
