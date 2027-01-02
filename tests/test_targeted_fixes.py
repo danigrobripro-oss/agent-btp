@@ -363,7 +363,7 @@ class TargetedFixesTests(unittest.TestCase):
         fake_scheduler.start.assert_called_once()
 
     def test_ai_provider_constants_separate_text_and_multimodal(self):
-        self.assertEqual(ai_services.PRO_AI_PROVIDER, "cloudflare")
+        self.assertEqual(ai_services.PRO_AI_PROVIDER, "scaleway")
         self.assertIsNone(ai_services.PRO_MULTIMODAL_AI_PROVIDER)
 
     def test_qualification_routes_text_to_pro_provider_and_file_to_multimodal(self):
